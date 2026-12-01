@@ -1,9 +1,11 @@
 import { AlertCircle, Play, SlidersHorizontal, TerminalSquare } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
+import { LightGBMParamForm } from "./LightGBMParamForm";
 import { NodeOutputPanel } from "./NodeOutputPanel";
 import { QlibParamForm } from "./QlibParamForm";
 import { TimesFMParamForm } from "./TimesFMParamForm";
 import type {
+  LightGBMNodeParamsMap,
   QlibNodeParamsMap,
   TimesFMNodeParamsMap,
   WorkflowNodeDefinition,
@@ -19,6 +21,7 @@ interface NodeInspectorPanelProps {
   busy: boolean;
   timesfmParams: TimesFMNodeParamsMap;
   qlibParams: QlibNodeParamsMap;
+  lightgbmParams: LightGBMNodeParamsMap;
   linkedHints: Record<string, string | null | undefined>;
   onUpdateTimesFMParams: <K extends keyof TimesFMNodeParamsMap>(
     nodeId: K,
@@ -27,6 +30,10 @@ interface NodeInspectorPanelProps {
   onUpdateQlibParams: <K extends keyof QlibNodeParamsMap>(
     nodeId: K,
     patch: Partial<QlibNodeParamsMap[K]>
+  ) => void;
+  onUpdateLightGBMParams: <K extends keyof LightGBMNodeParamsMap>(
+    nodeId: K,
+    patch: Partial<LightGBMNodeParamsMap[K]>
   ) => void;
   onRunNode: (nodeId: string) => void;
 }
@@ -38,9 +45,11 @@ export function NodeInspectorPanel({
   busy,
   timesfmParams,
   qlibParams,
+  lightgbmParams,
   linkedHints,
   onUpdateTimesFMParams,
   onUpdateQlibParams,
+  onUpdateLightGBMParams,
   onRunNode,
 }: NodeInspectorPanelProps) {
   const [tab, setTab] = useState<"params" | "output">("params");
@@ -52,16 +61,16 @@ export function NodeInspectorPanel({
     }
   }, [runtime.status, runtime.updatedAt]);
 
-  // 切换选中节点时默认回到参数配置（若尚未运行）
+  // 切换选中节点时默认回到参数配置（若尚未运行且非运行中）
   useEffect(() => {
-    if (runtime.output === null && runtime.error === null) {
+    if (runtime.status !== "running" && runtime.output === null && runtime.error === null) {
       setTab("params");
     }
-  }, [nodeDef.id, pipeline, runtime.output, runtime.error]);
+  }, [nodeDef.id, pipeline, runtime.status, runtime.output, runtime.error]);
 
   const validationError = useMemo(
-    () => validateWorkflowNodeParams(pipeline, nodeDef.id, timesfmParams, qlibParams),
-    [pipeline, nodeDef.id, timesfmParams, qlibParams]
+    () => validateWorkflowNodeParams(pipeline, nodeDef.id, timesfmParams, qlibParams, lightgbmParams),
+    [pipeline, nodeDef.id, timesfmParams, qlibParams, lightgbmParams]
   );
 
   return (
@@ -85,9 +94,11 @@ export function NodeInspectorPanel({
       </div>
 
       {/* n8n 风格双 Tab：参数配置 / 输出数据 */}
-      <div className="grid grid-cols-2 border-b border-white/[0.06] bg-[#101722] p-1 text-xs">
+      <div className="grid grid-cols-2 border-b border-white/[0.06] bg-[#101722] p-1 text-xs" role="tablist">
         <button
           type="button"
+          role="tab"
+          aria-selected={tab === "params"}
           onClick={() => setTab("params")}
           className={`inline-flex items-center justify-center gap-1.5 rounded-md py-1.5 font-medium transition-colors ${
             tab === "params" ? "bg-[#f0d5a0]/15 text-[#f0d5a0]" : "text-slate-400 hover:text-slate-200"
@@ -98,6 +109,8 @@ export function NodeInspectorPanel({
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={tab === "output"}
           onClick={() => setTab("output")}
           className={`inline-flex items-center justify-center gap-1.5 rounded-md py-1.5 font-medium transition-colors ${
             tab === "output" ? "bg-[#f0d5a0]/15 text-[#f0d5a0]" : "text-slate-400 hover:text-slate-200"
@@ -125,17 +138,27 @@ export function NodeInspectorPanel({
             )}
             {pipeline === "timesfm" ? (
               <TimesFMParamForm
+                key={nodeDef.id}
                 nodeId={nodeDef.id}
                 params={timesfmParams}
                 linkedHints={linkedHints}
                 onUpdate={onUpdateTimesFMParams}
               />
-            ) : (
+            ) : pipeline === "qlib" ? (
               <QlibParamForm
+                key={nodeDef.id}
                 nodeId={nodeDef.id}
                 params={qlibParams}
                 linkedHints={linkedHints}
                 onUpdate={onUpdateQlibParams}
+              />
+            ) : (
+              <LightGBMParamForm
+                key={nodeDef.id}
+                nodeId={nodeDef.id}
+                params={lightgbmParams}
+                linkedHints={linkedHints}
+                onUpdate={onUpdateLightGBMParams}
               />
             )}
           </div>

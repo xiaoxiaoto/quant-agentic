@@ -10,12 +10,15 @@
 其余细粒度查询、提醒审批、行情管理与分析网关统一由 HTTP API（/api/v1/*）提供。
 """
 
+from __future__ import annotations
+
 import argparse
 import asyncio
 import json
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import uvicorn
 
@@ -24,8 +27,11 @@ from src.clients.jd_gold import JDGoldError, JDGoldLoginRequiredError
 from src.configs.settings import Settings
 from src.contracts.domains.account import BankStatementItem
 from src.contracts.enums.trading import PaperEngine, TradeDirection
-from src.runtime.dependencies import RuntimeDependencies
+from src.runtime.bootstrap import RuntimeBootstrap
 from src.runtime.jd_auth import JDGoldAuthCommand
+
+if TYPE_CHECKING:
+    from src.runtime.dependencies import RuntimeDependencies
 
 
 class QuantCLI:
@@ -277,6 +283,9 @@ class QuantCLI:
     @classmethod
     async def _dispatch_async(cls, args: argparse.Namespace, settings: Settings) -> int:
         """在受管依赖生命周期内分发异步命令，并统一处理常见业务异常。"""
+        RuntimeBootstrap.prepare_native_runtime()
+        from src.runtime.dependencies import RuntimeDependencies
+
         runtime: RuntimeDependencies | None = None
         try:
             runtime = RuntimeDependencies(settings)

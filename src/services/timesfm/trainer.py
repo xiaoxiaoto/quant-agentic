@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import statistics
+import sys
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -72,7 +73,7 @@ class TimesFMTrainer:
     ) -> tuple[lgb.Booster, lgb.Booster]:
         params = {
             "verbosity": -1,
-            "num_threads": 2,
+            "num_threads": 1 if sys.platform == "darwin" else 2,
             "seed": 42,
             "deterministic": True,
             "force_col_wise": True,
@@ -121,9 +122,10 @@ class TimesFMTrainer:
         if head == "lgb":
             regressor = lgb.Booster(model_str=entry["regressor"])
             classifier = lgb.Booster(model_str=entry["classifier"])
+            lgb_threads = 1 if sys.platform == "darwin" else 2
             return (
-                np.asarray(regressor.predict(features, num_threads=2), dtype=np.float64),
-                np.asarray(classifier.predict(features, raw_score=True, num_threads=2), dtype=np.float64),
+                np.asarray(regressor.predict(features, num_threads=lgb_threads), dtype=np.float64),
+                np.asarray(classifier.predict(features, raw_score=True, num_threads=lgb_threads), dtype=np.float64),
             )
         means = np.asarray(entry["feature_means"], dtype=np.float64)
         stds = np.asarray(entry["feature_stds"], dtype=np.float64)
@@ -163,8 +165,11 @@ class TimesFMTrainer:
             raise ValueError("训练集与校准集必须各自包含盈利与亏损样本")
         if head == "lgb":
             regressor, classifier = self._train_lgb_pair(train_x, train_y, feature_names, rounds)
-            cal_pred = np.asarray(regressor.predict(cal_x, num_threads=2), dtype=np.float64)
-            cal_scores = np.asarray(classifier.predict(cal_x, raw_score=True, num_threads=2), dtype=np.float64)
+            lgb_threads = 1 if sys.platform == "darwin" else 2
+            cal_pred = np.asarray(regressor.predict(cal_x, num_threads=lgb_threads), dtype=np.float64)
+            cal_scores = np.asarray(
+                classifier.predict(cal_x, raw_score=True, num_threads=lgb_threads), dtype=np.float64
+            )
             extra: dict[str, Any] = {
                 "regressor": regressor.model_to_string(),
                 "classifier": classifier.model_to_string(),
@@ -477,6 +482,9 @@ class TimesFMTrainer:
                 "freq": manifest.freq,
                 "factor_preset": manifest.factor_preset,
                 "context_length": manifest.context_length,
+                "spread_pct": manifest.spread_pct,
+                "buy_fee_rate": manifest.buy_fee_rate,
+                "sell_fee_rate": manifest.sell_fee_rate,
                 "train_mode": request.train_mode,
                 "use_covariates": request.use_covariates,
                 "holdout_start_at": holdout_start_at.isoformat() if holdout_start_at else None,

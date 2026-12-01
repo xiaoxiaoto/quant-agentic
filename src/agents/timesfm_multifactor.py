@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar, Literal
@@ -329,8 +330,9 @@ class TimesFMMultiFactorAgent:
 
         vector = self._vector(factor_values)
         if regressor is not None and classifier is not None:
-            expected = float(np.asarray(regressor.predict(vector, num_threads=2))[0])
-            raw_score = float(np.asarray(classifier.predict(vector, raw_score=True, num_threads=2))[0])
+            lgb_threads = 1 if sys.platform == "darwin" else 2
+            expected = float(np.asarray(regressor.predict(vector, num_threads=lgb_threads))[0])
+            raw_score = float(np.asarray(classifier.predict(vector, raw_score=True, num_threads=lgb_threads))[0])
             raw_imp = regressor.feature_importance(importance_type="gain")
             total = float(np.sum(raw_imp))
             importance = {

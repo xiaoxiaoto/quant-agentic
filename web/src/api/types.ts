@@ -247,9 +247,28 @@ export interface BaselineMetric {
   total_fee_cny: number;
 }
 
+export interface BacktestTradeRecord {
+  timestamp: string;
+  action: "BUY" | "SELL";
+  price: number;
+  grams: number;
+  fee: number;
+  realized_pnl?: number | null;
+}
+
+export interface BacktestKLineBar {
+  bar_time: string;
+  open_price: number;
+  high_price: number;
+  low_price: number;
+  close_price: number;
+}
+
 export interface BacktestSummary {
   product_code: string;
   quote_count: number;
+  kline_interval?: string | null;
+  kline_bars?: BacktestKLineBar[];
   shadow_report: {
     initial_cash: number;
     final_equity: number;
@@ -261,6 +280,7 @@ export interface BacktestSummary {
     win_rate: number;
     total_fees_cny: number;
     summary: string;
+    trades?: BacktestTradeRecord[];
   };
   baseline_report: {
     metrics: BaselineMetric[];
@@ -349,16 +369,77 @@ export interface WalkForwardFoldReport {
   lcb_coverage: number;
 }
 
-export interface TrainingPipelineReport {
+export interface LightGBMSamplesRequest {
+  product_code?: string;
+  reference_product_code?: string;
+  spread_pct?: number;
+  horizons?: HoldingPeriod[];
+  export_samples_path?: string;
+  exclude_synthetic?: boolean;
+}
+
+export interface LightGBMSamplesReport {
   product_code: string;
   source_mode: "quotes" | "reference";
-  horizons: string[];
+  horizons: HoldingPeriod[];
   sample_counts: Record<string, number>;
-  samples_output_path: string | null;
-  model_output_dir: string | null;
+  samples_output_path: string;
+}
+
+export interface LightGBMValidateRequest {
+  samples_path?: string;
+  product_code?: string;
+  reference_product_code?: string;
+  spread_pct?: number;
+  horizons?: HoldingPeriod[];
+  n_splits?: number;
+  num_boost_round?: number;
+  confidence_level?: number;
+  exclude_synthetic?: boolean;
+}
+
+export interface LightGBMValidateReport {
+  product_code: string;
+  source_mode: "quotes" | "reference" | "jsonl";
+  horizons: HoldingPeriod[];
+  sample_counts: Record<string, number>;
+  samples_path: string | null;
   walk_forward_folds: Record<string, WalkForwardFoldReport[]>;
   oos_summary: Record<string, Record<string, number>>;
-  trained_model_info: Record<string, unknown> | null;
+}
+
+export interface LightGBMTrainRequest {
+  samples_path?: string;
+  product_code?: string;
+  reference_product_code?: string;
+  spread_pct?: number;
+  horizons?: HoldingPeriod[];
+  num_boost_round?: number;
+  confidence_level?: number;
+  output_model_dir?: string;
+  exclude_synthetic?: boolean;
+}
+
+export interface LightGBMTrainReport {
+  product_code: string;
+  source_mode: "quotes" | "reference" | "jsonl";
+  horizons: HoldingPeriod[];
+  sample_counts: Record<string, number>;
+  samples_path: string | null;
+  model_output_dir: string;
+  trained_model_info: Record<string, unknown>;
+}
+
+export interface LightGBMBacktestRequest {
+  product_code?: string;
+  allow_cross_source?: boolean;
+  initial_cash?: number;
+  trade_grams?: number;
+  dca_step_interval?: number;
+  model_dir?: string;
+  edge_threshold?: number;
+  use_lcb_gate?: boolean;
+  apply_news_risk?: boolean;
 }
 
 export type KLineInterval = "m1" | "m5" | "m15" | "m30" | "m60" | "day" | "week" | "month" | "year";
@@ -519,6 +600,9 @@ export interface TimesFMBacktestRequest {
   trade_grams_per_order?: number;
   dca_step_interval?: number;
   batch_size?: number;
+  edge_threshold?: number;
+  use_lcb_gate?: boolean;
+  apply_news_risk?: boolean;
 }
 
 export interface TimesFMBacktestReport {
@@ -533,7 +617,7 @@ export interface TimesFMBacktestReport {
 
 export interface TimesFMExportRequest {
   run_id?: string;
-  output_model_dir: string;
+  output_model_dir?: string;
 }
 
 export interface TimesFMExportReport {
@@ -555,6 +639,7 @@ export interface TimesFMExperimentListResponse {
 // ============================================================================
 
 export type QlibExportFrequency = "1min" | "5min" | "15min" | "30min" | "1h" | "day";
+export type QlibModelFrequency = "1min" | "5min" | "15min" | "30min" | "1h" | "day";
 export type QlibFactorPreset = "gold_core" | "alpha158_lite" | "au9999_timing" | "custom";
 export type QlibWindowMode = "expanding" | "rolling";
 export type QlibLabelMode = "net" | "gross";
@@ -577,6 +662,7 @@ export interface QlibDatasetManifest {
 
 export interface QlibFactorMetric {
   factor_name: string;
+  description?: string;
   expression: string;
   sample_count: number;
   coverage_ratio: number;
@@ -693,7 +779,7 @@ export interface QlibFactorEvaluateRequest {
   source_type?: "local_sqlite" | "external_qlib";
   provider_uri?: string;
   instruments?: string[];
-  freq?: "1h" | "day";
+  freq?: QlibModelFrequency;
   horizon?: HoldingPeriod;
   factor_preset?: QlibFactorPreset;
   label_mode?: QlibLabelMode;
@@ -715,7 +801,7 @@ export interface QlibTrainRequest {
   source_type?: "local_sqlite" | "external_qlib";
   provider_uri?: string;
   instruments?: string[];
-  freq?: "1h" | "day";
+  freq?: QlibModelFrequency;
   model_type?: "lgb" | "linear";
   factor_preset?: QlibFactorPreset;
   label_mode?: QlibLabelMode;
@@ -752,7 +838,7 @@ export interface QlibBacktestRequest {
   source_type?: "local_sqlite" | "external_qlib";
   provider_uri?: string;
   instrument?: string;
-  freq?: "1h" | "day";
+  freq?: QlibModelFrequency;
   model_type?: "lgb" | "linear";
   factor_preset?: QlibFactorPreset;
   label_mode?: QlibLabelMode;
@@ -781,10 +867,13 @@ export interface QlibBacktestReport {
   horizon: HoldingPeriod;
   factor_preset: QlibFactorPreset;
   window_mode: QlibWindowMode;
+  currency?: "CNY" | "USD";
+  quantity_unit?: "g" | "oz";
   summary: QlibBacktestSummary;
   walk_forward_folds: WalkForwardFoldReport[];
   trades: QlibBacktestTrade[];
   equity_curve: QlibBacktestEquityPoint[];
+  kline_bars?: BacktestKLineBar[];
 }
 
 export interface QlibSignalRequest {
@@ -792,7 +881,7 @@ export interface QlibSignalRequest {
   provider_uri?: string;
   model_dir?: string;
   instrument?: string;
-  freq?: "1h" | "day";
+  freq?: QlibModelFrequency;
   horizon?: HoldingPeriod;
   buy_thresh?: number;
   sell_thresh?: number;
@@ -803,4 +892,27 @@ export interface QlibSignalRequest {
 
 export interface QlibSignalResponse {
   signal: QlibSignalRecord;
+}
+
+
+export type KronosNode = "prepare" | "train" | "backtest" | "export";
+
+export interface KronosExperiment {
+  dataset_dir: string;
+  run_id: string;
+  experiment_name: string;
+  exported_model_dir?: string;
+}
+
+export interface KronosNodeReport {
+  manifest?: { dataset_dir: string; days: string[]; coverage: Record<string, number> };
+  experiment?: KronosExperiment;
+  output_model_dir?: string;
+  run_id?: string;
+  sample_count?: number;
+  validation_level?: string;
+  passed?: boolean;
+  prediction?: { mae: number | null; timesfm_mae: number | null };
+  trading?: { net_return: number; coverage: number; max_drawdown: number; round_trips: number };
+  verified?: boolean;
 }

@@ -80,48 +80,175 @@ class WalkForwardFoldReport(BaseModel):
 
 
 class TrainingPipelineRequest(BaseModel):
-    """PIT 训练样本生成、Walk-Forward 评估与 LightGBM 训练闭环请求。"""
+    """PIT 训练样本生成、滚动样本外评估与 LightGBM 训练闭环请求。"""
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    product_code: str | None = Field(default=None, min_length=1, description="双边报价标的编码")
+    product_code: str | None = Field(default=None, min_length=1, description="标的代码（盘口双边报价模式）")
     reference_product_code: str | None = Field(
         default=None,
         min_length=1,
-        description="可选：改用已持久化的 CNY/g 参考行情按估算点差构造研究样本",
+        description="标的代码（参考行情模式，按买卖点差比例构造研究样本）",
     )
-    spread_pct: float = Field(default=0.002, gt=0.0, lt=0.05, allow_inf_nan=False, description="参考行情估算点差比例")
+    spread_pct: float = Field(default=0.002, gt=0.0, lt=0.05, allow_inf_nan=False, description="买卖点差比例")
     horizons: list[HoldingPeriod] = Field(
         default_factory=lambda: [HoldingPeriod.D1, HoldingPeriod.W1],
         min_length=1,
-        description="目标预测持有期列表",
+        description="持仓周期列表",
     )
-    n_splits: int = Field(default=3, ge=1, le=10, description="Walk-Forward 时间滚动验证折数")
-    num_boost_round: int = Field(default=80, ge=10, le=500, description="LightGBM 迭代轮数")
-    confidence_level: float = Field(default=0.9, gt=0.5, lt=1.0, allow_inf_nan=False, description="残差下界置信水平")
-    export_samples_path: str | None = Field(default=None, min_length=1, description="可选导出 PIT 样本 JSONL 路径")
-    output_model_dir: str | None = Field(default=None, min_length=1, description="可选输出最终 LightGBM 模型产物目录")
-    exclude_synthetic: bool = Field(default=True, description="使用双边报价库时是否排除模拟合成报价")
+    n_splits: int = Field(default=3, ge=1, le=10, description="滚动验证折数")
+    num_boost_round: int = Field(default=80, ge=10, le=500, description="迭代轮数")
+    confidence_level: float = Field(default=0.9, gt=0.5, lt=1.0, allow_inf_nan=False, description="收益下界置信度")
+    export_samples_path: str | None = Field(default=None, min_length=1, description="样本导出路径（可选，.jsonl）")
+    output_model_dir: str | None = Field(
+        default=None, min_length=1, description="模型导出目录（留空自动生成带版本号目录）"
+    )
+    exclude_synthetic: bool = Field(default=True, description="是否排除模拟合成报价")
 
 
 class TrainingPipelineReport(BaseModel):
     """PIT 样本构建、样本外滚动验证与模型训练综合报告。"""
 
-    product_code: str = Field(description="样本来源标的编码")
-    source_mode: Literal["quotes", "reference"] = Field(description="行情来源模式：双边报价库或参考行情库")
-    horizons: list[HoldingPeriod] = Field(description="本次构建与评估的持有期列表")
-    sample_counts: dict[str, int] = Field(default_factory=dict, description="各持有期生成的有效 PIT 样本数")
-    samples_output_path: str | None = Field(default=None, description="导出的 JSONL 样本文件路径")
-    model_output_dir: str | None = Field(default=None, description="最终训练落盘的模型产物目录")
+    product_code: str = Field(description="标的代码")
+    source_mode: Literal["quotes", "reference"] = Field(description="行情数据源：盘口双边报价或参考行情")
+    horizons: list[HoldingPeriod] = Field(description="持仓周期列表")
+    sample_counts: dict[str, int] = Field(default_factory=dict, description="各持仓周期有效 PIT 样本数")
+    samples_output_path: str | None = Field(default=None, description="样本导出路径")
+    model_output_dir: str | None = Field(default=None, description="模型导出目录")
     walk_forward_folds: dict[str, list[WalkForwardFoldReport]] = Field(
         default_factory=dict,
-        description="各持有期时间滚动样本外验证各折详细指标",
+        description="各持仓周期滚动样本外验证各折详细指标",
     )
     oos_summary: dict[str, dict[str, float]] = Field(
         default_factory=dict,
-        description="各持有期样本外验证聚合指标摘要",
+        description="各持仓周期样本外验证聚合指标摘要",
     )
     trained_model_info: dict[str, object] | None = Field(
         default=None,
         description="若输出了最终模型产物，则返回模型元信息与校准摘要",
     )
+
+
+class LightGBMSamplesRequest(BaseModel):
+    """LightGBM 工作流节点 1：构建并导出 PIT 训练样本请求。"""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    product_code: str | None = Field(default=None, min_length=1, description="标的代码（盘口双边报价模式）")
+    reference_product_code: str | None = Field(
+        default=None,
+        min_length=1,
+        description="标的代码（参考行情模式，按买卖点差比例构造研究样本）",
+    )
+    spread_pct: float = Field(default=0.002, gt=0.0, lt=0.05, allow_inf_nan=False, description="买卖点差比例")
+    horizons: list[HoldingPeriod] = Field(
+        default_factory=lambda: [HoldingPeriod.D1, HoldingPeriod.W1],
+        min_length=1,
+        description="持仓周期列表",
+    )
+    export_samples_path: str | None = Field(
+        default=None,
+        min_length=1,
+        description="样本导出路径（可选，留空自动生成 .jsonl）",
+    )
+    exclude_synthetic: bool = Field(default=True, description="是否排除模拟合成报价")
+
+
+class LightGBMSamplesReport(BaseModel):
+    """LightGBM 工作流节点 1：PIT 样本构建与导出报告。"""
+
+    product_code: str = Field(description="标的代码")
+    source_mode: Literal["quotes", "reference"] = Field(description="行情数据源：盘口双边报价或参考行情")
+    horizons: list[HoldingPeriod] = Field(description="持仓周期列表")
+    sample_counts: dict[str, int] = Field(default_factory=dict, description="各持仓周期有效 PIT 样本数")
+    samples_output_path: str = Field(description="样本导出路径")
+
+
+class LightGBMValidateRequest(BaseModel):
+    """LightGBM 工作流节点 2：滚动样本外验证请求。"""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    samples_path: str | None = Field(
+        default=None,
+        min_length=1,
+        description="样本文件路径（留空继承上游或实时构建）",
+    )
+    product_code: str | None = Field(default=None, min_length=1, description="标的代码（实时构建时生效）")
+    reference_product_code: str | None = Field(
+        default=None,
+        min_length=1,
+        description="参考行情标的代码（实时构建时生效）",
+    )
+    spread_pct: float = Field(default=0.002, gt=0.0, lt=0.05, allow_inf_nan=False, description="买卖点差比例")
+    horizons: list[HoldingPeriod] = Field(
+        default_factory=lambda: [HoldingPeriod.D1, HoldingPeriod.W1],
+        min_length=1,
+        description="持仓周期列表",
+    )
+    n_splits: int = Field(default=3, ge=1, le=10, description="滚动验证折数")
+    num_boost_round: int = Field(default=80, ge=10, le=500, description="迭代轮数")
+    confidence_level: float = Field(default=0.9, gt=0.5, lt=1.0, allow_inf_nan=False, description="收益下界置信度")
+    exclude_synthetic: bool = Field(default=True, description="是否排除模拟合成报价")
+
+
+class LightGBMValidateReport(BaseModel):
+    """LightGBM 工作流节点 2：滚动样本外验证报告。"""
+
+    product_code: str = Field(description="标的代码")
+    source_mode: Literal["quotes", "reference", "jsonl"] = Field(description="行情数据源或样本文件模式")
+    horizons: list[HoldingPeriod] = Field(description="持仓周期列表")
+    sample_counts: dict[str, int] = Field(default_factory=dict, description="各持仓周期有效 PIT 样本数")
+    samples_path: str | None = Field(default=None, description="样本文件路径")
+    walk_forward_folds: dict[str, list[WalkForwardFoldReport]] = Field(
+        default_factory=dict,
+        description="各持仓周期滚动样本外验证各折详细指标",
+    )
+    oos_summary: dict[str, dict[str, float]] = Field(
+        default_factory=dict,
+        description="各持仓周期样本外验证聚合指标摘要",
+    )
+
+
+class LightGBMTrainRequest(BaseModel):
+    """LightGBM 工作流节点 3：最终模型训练、校准与导出请求。"""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    samples_path: str | None = Field(
+        default=None,
+        min_length=1,
+        description="样本文件路径（留空继承上游或实时构建）",
+    )
+    product_code: str | None = Field(default=None, min_length=1, description="标的代码（实时构建时生效）")
+    reference_product_code: str | None = Field(
+        default=None,
+        min_length=1,
+        description="参考行情标的代码（实时构建时生效）",
+    )
+    spread_pct: float = Field(default=0.002, gt=0.0, lt=0.05, allow_inf_nan=False, description="买卖点差比例")
+    horizons: list[HoldingPeriod] = Field(
+        default_factory=lambda: [HoldingPeriod.D1, HoldingPeriod.W1],
+        min_length=1,
+        description="持仓周期列表",
+    )
+    num_boost_round: int = Field(default=80, ge=10, le=500, description="迭代轮数")
+    confidence_level: float = Field(default=0.9, gt=0.5, lt=1.0, allow_inf_nan=False, description="收益下界置信度")
+    output_model_dir: str | None = Field(
+        default=None,
+        min_length=1,
+        description="模型导出目录（位于 DATA_DIR 内，留空自动生成带版本号目录）",
+    )
+    exclude_synthetic: bool = Field(default=True, description="是否排除模拟合成报价")
+
+
+class LightGBMTrainReport(BaseModel):
+    """LightGBM 工作流节点 3：最终模型训练与导出报告。"""
+
+    product_code: str = Field(description="标的代码")
+    source_mode: Literal["quotes", "reference", "jsonl"] = Field(description="行情数据源或样本文件模式")
+    horizons: list[HoldingPeriod] = Field(description="持仓周期列表")
+    sample_counts: dict[str, int] = Field(default_factory=dict, description="各持仓周期训练样本数")
+    samples_path: str | None = Field(default=None, description="样本文件路径")
+    model_output_dir: str = Field(description="模型导出目录")
+    trained_model_info: dict[str, object] = Field(description="模型元信息与校准摘要")

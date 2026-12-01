@@ -1,16 +1,19 @@
 """应用级共享业务依赖。"""
 
+import asyncio
 import hmac
 import logging
 from collections import OrderedDict
 from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, asynccontextmanager
+from datetime import UTC, datetime, time, timedelta
 from fcntl import LOCK_EX, LOCK_NB, flock
 from math import isfinite
 from pathlib import Path
 from threading import Lock
-from typing import ClassVar
+from typing import ClassVar, Literal
 from urllib.parse import urlparse
+from uuid import uuid4
 
 import httpx
 from fastapi import HTTPException, Request
@@ -23,14 +26,17 @@ from src.agents.news import NewsAgent
 from src.agents.qlib import QlibAgent
 from src.agents.timesfm import TimesFMAgent
 from src.agents.timesfm_multifactor import TimesFMMultiFactorAgent
+from src.clients.external_bars import ExternalBarClient
 from src.clients.fx_rate import FXRateClient
 from src.configs.settings import Settings
 from src.contracts.domains.decision import RiskBudget
 from src.contracts.domains.feature import NetReturnModelProtocol
+from src.contracts.domains.kronos import KronosClock
 from src.contracts.domains.product import FeeRule
 from src.contracts.domains.reference_quote import ReferenceQuote
 from src.contracts.schemas.jd_auth import JDAuthStatusResponse
 from src.repositories.jd_collection import JDCollectionRepository
+from src.repositories.kronos import KronosRepository
 from src.repositories.market_bar import MarketBarRepository
 from src.repositories.product import ProductRepository
 from src.repositories.qlib_experiment import QlibExperimentRepository
@@ -48,17 +54,25 @@ from src.services.execution.rfq_execution import RFQExecutionEngine
 from src.services.execution.shadow_ledger import ShadowLedger
 from src.services.jd_gold.gateway import JDGoldGateway
 from src.services.jd_gold.holdings import JDHoldingsCollector
+from src.services.kronos.backtest_engine import KronosBacktestEngine
+from src.services.kronos.dataset_builder import KronosDatasetBuilder
+from src.services.kronos.execution import KronosExecution
+from src.services.kronos.market import KronosMarket
+from src.services.kronos.pipeline_service import KronosPipelineService
+from src.services.kronos.trading_service import KronosTradingService
+from src.services.kronos.trainer import KronosTrainer
 from src.services.market.bar_collector import MarketBarCollector
 from src.services.market.collector_quality import CollectorQualityAnalyzer
 from src.services.market.data_quality import DataQualityGuard
+from src.services.market.external_bars import ExternalBarSync
 from src.services.market.live_quotes import LiveQuoteCollector
 from src.services.market.session_calendar import SessionCalendar
 from src.services.prediction.feature_engine import FeatureEngine
-from src.services.prediction.predictor import ModelPredictor
+from src.services.prediction.predictor import HorizonMappedModel, ModelPredictor
 from src.services.prediction.training_pipeline import TrainingPipelineService
-from src.services.qlib.backtest_service import QlibBacktestService
-from src.services.qlib.data_exporter import QlibDataExporter
-from src.services.qlib.research_service import QlibResearchService
+from src.services.qlib.backtest_engine import QlibBacktestEngine
+from src.services.qlib.dataset_builder import QlibDatasetBuilder
+from src.services.qlib.pipeline_service import QlibPipelineService
 from src.services.qlib.runtime_bridge import QlibRuntimeBridge
 from src.services.qlib.signal_service import QlibSignalService
 from src.services.risk.alert_service import AlertService
@@ -82,9 +96,10 @@ class RuntimeDependencies:
         self.training_lock = Lock()
         self.qlib_lock = Lock()
         self.timesfm_lock = Lock()
+        self.backtest_lock = Lock()
         self.state_store = RuntimeStateRepository(settings.database_path)
         self.products = ProductRepository()
-        self.calendar = SessionCalendar()
+        self.calendar = SessionCalendar(holidays=list(settings.trading_holidays))
         self.collector_quality = CollectorQualityAnalyzer(calendar=self.calendar)
         fee_rule = FeeRule(buy_fee_rate=settings.buy_fee_rate, sell_fee_rate=settings.sell_fee_rate)
         self.ledger = ShadowLedger(
@@ -160,15 +175,16 @@ class RuntimeDependencies:
             kline_intervals=settings.market_kline_intervals,
             timesharing_intervals=settings.market_timesharing_intervals,
         )
-        self.features = FeatureEngine(timesfm_agent=self.timesfm, news_engine=self.news)
+        self.features = FeatureEngine(calendar=self.calendar, timesfm_agent=self.timesfm, news_engine=self.news)
         self.training_pipeline = TrainingPipelineService(
             quotes=self.quotes,
             feature_engine=self.features,
             live_quotes=self.live_quotes,
             fee_rule=fee_rule,
             basis_reference_product=settings.basis_reference_product,
+            default_product_code=settings.default_product_code,
         )
-        qlib_exporter = QlibDataExporter(
+        qlib_exporter = QlibDatasetBuilder(
             quotes=self.quotes,
             calendar=self.calendar,
             live_quotes=self.live_quotes,
@@ -180,7 +196,7 @@ class RuntimeDependencies:
         )
         qlib_bridge = QlibRuntimeBridge(region=settings.qlib_region)
         qlib_experiment_dir = settings.resolved_qlib_experiment_dir
-        self.qlib_research = QlibResearchService(
+        self.qlib_research = QlibPipelineService(
             exporter=qlib_exporter,
             bridge=qlib_bridge,
             provider_uri=settings.resolved_qlib_provider_uri,
@@ -194,9 +210,11 @@ class RuntimeDependencies:
         )
         self.predictor = ModelPredictor(fee_rule=fee_rule, model=self.model)
         self.decision = DecisionEngine(
+            calendar=self.calendar,
             fee_rule=fee_rule,
             news_engine=self.news,
             cooldown_seconds=settings.signal_cooldown_seconds,
+            max_spread_pct=settings.spread_anomaly_threshold,
         )
         risk_budget = RiskBudget(
             daily_loss_trigger_pct=settings.daily_loss_trigger_pct,
@@ -232,6 +250,7 @@ class RuntimeDependencies:
                 self.risk,
                 fee_rule,
                 agent_factory=self._create_offline_timesfm_agent,
+                execution_delay_seconds=settings.backtest_rfq_delay_seconds,
             ),
             experiment_repo=timesfm_repo,
             data_root=settings.resolved_data_dir,
@@ -240,9 +259,10 @@ class RuntimeDependencies:
             timesfm_enabled=settings.timesfm_enabled,
             predictor_backend=settings.predictor_backend,
             active_model_dir=str(settings.resolved_timesfm_model_dir) if settings.resolved_timesfm_model_dir else None,
+            default_model_output_dir=lambda: self.default_model_output_dir("timesfm"),
         )
         self.alerts = AlertService(fee_rule=fee_rule, state_store=self.state_store)
-        self.qlib_backtest = QlibBacktestService(self.qlib_research)
+        self.qlib_backtest = QlibBacktestEngine(self.qlib_research, calendar=self.calendar)
         self.qlib_signal = QlibSignalService(
             self.qlib_research,
             alerts=self.alerts,
@@ -269,6 +289,10 @@ class RuntimeDependencies:
             decision_engine=self.decision,
             risk_engine=self.risk,
             fee_rule=fee_rule,
+            calendar=self.calendar,
+            training_pipeline=self.training_pipeline,
+            default_product_code=settings.default_product_code,
+            execution_delay_seconds=settings.backtest_rfq_delay_seconds,
         )
         self.paper = PaperTradingService(
             quotes=self.quotes,
@@ -308,6 +332,66 @@ class RuntimeDependencies:
             default_initial_cash=settings.default_initial_cash,
             timesfm_enabled=settings.timesfm_enabled,
             timesfm_context_length=self.timesfm.context_length,
+        )
+        kronos_state = KronosRepository(settings.resolved_data_dir / "kronos")
+        kronos_market = KronosMarket(
+            kronos_state,
+            MarketBarRepository(settings.database_path),
+            self.quotes,
+            ReferenceQuoteRepository(
+                storage_dir=settings.resolved_data_dir / "references",
+                database_path=settings.database_path,
+                import_jsonl_on_read=False,
+            ),
+            self.calendar,
+            KronosClock(
+                freeze=settings.kronos_freeze,
+                execution_start=settings.kronos_execution_start,
+                execution_end=settings.kronos_execution_end,
+            ),
+            max_age=settings.stale_quote_threshold_seconds,
+            spread=settings.synthetic_paper_spread_pct,
+            max_spread=settings.spread_anomaly_threshold,
+        )
+        kronos_execution = KronosExecution(
+            fee_rule,
+            self.risk,
+            settings.default_initial_cash,
+            settings.default_trade_grams,
+        )
+        kronos_builder = KronosDatasetBuilder(kronos_market)
+        kronos_trainer = KronosTrainer(
+            kronos_builder,
+            kronos_market,
+            kronos_execution,
+            device=settings.kronos_device,
+        )
+        kronos_backtest = KronosBacktestEngine(
+            kronos_builder,
+            kronos_market,
+            kronos_execution,
+            timesfm=self.timesfm if settings.timesfm_enabled else None,
+        )
+        self.kronos_pipeline = KronosPipelineService(
+            builder=kronos_builder,
+            trainer=kronos_trainer,
+            backtest=kronos_backtest,
+            market=kronos_market,
+            execution=kronos_execution,
+            device=settings.kronos_device,
+        )
+        self.kronos_trading = KronosTradingService(
+            self.kronos_pipeline,
+            self.state_store,
+            self.reconciliation,
+            self.alerts,
+            model_dir=self.resolve_data_path(settings.kronos_model_dir) if settings.kronos_model_dir else None,
+            shadow_enabled=settings.kronos_shadow_enabled,
+            live_enabled=settings.kronos_live_enabled,
+            synthetic=settings.kronos_synthetic_enabled,
+            live_account=settings.kronos_live_account,
+            live_grams=settings.kronos_live_grams,
+            kill_switch=self.execution.is_kill_switch_active,
         )
         self._quality_guards_lock = Lock()
         self.quality_guards: OrderedDict[tuple[str, str], DataQualityGuard] = OrderedDict()
@@ -395,6 +479,39 @@ class RuntimeDependencies:
             spread_pct=self.settings.synthetic_paper_spread_pct,
         )
         self.quotes.save_quote(synthetic)
+
+    def _sync_kronos_bars(self, now: datetime) -> None:
+        with self.kronos_pipeline.state.locked("capture"), ExternalBarClient.create_http_client() as http:
+            sync = ExternalBarSync(MarketBarRepository(self.settings.database_path), ExternalBarClient(http))
+            reports = sync.run(["sge_daily"], start=now.date() - timedelta(days=5))
+            if any(report.error for report in reports.values()):
+                raise RuntimeError("Kronos 上金所日线采集失败")
+            self.kronos_pipeline.market.capture(start=now.date() - timedelta(days=5), end=now.date())
+
+    async def _poll_kronos(self) -> None:
+        next_capture: datetime | None = None
+        while True:
+            now = datetime.now(KronosMarket.TZ)
+            market = self.kronos_pipeline.market
+            try:
+                if (
+                    time(15, 30) <= now.time() < self.settings.kronos_freeze
+                    and market.sessions(now.date(), now.date())
+                    and (next_capture is None or now >= next_capture)
+                ):
+                    next_capture = now + timedelta(minutes=3)
+                    await asyncio.to_thread(self._sync_kronos_bars, now)
+                await asyncio.to_thread(self.kronos_trading.step, datetime.now(KronosMarket.TZ))
+            except BlockingIOError:
+                pass
+            except Exception:
+                logging.getLogger(__name__).exception("Kronos 日频调度失败")
+            await asyncio.sleep(10)
+
+    @staticmethod
+    async def _stop_kronos(task: asyncio.Task[None]) -> None:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
     @classmethod
     def from_request(cls, request: Request) -> "RuntimeDependencies":
@@ -533,6 +650,9 @@ class RuntimeDependencies:
             stack.push_async_callback(self.news_sync.stop)
             await self.jd_holdings.start()
             stack.push_async_callback(self.jd_holdings.stop)
+            if self.settings.kronos_shadow_enabled or self.settings.kronos_live_enabled:
+                task = asyncio.create_task(self._poll_kronos())
+                stack.push_async_callback(self._stop_kronos, task)
             yield
 
     async def close(self) -> None:
@@ -600,6 +720,35 @@ class RuntimeDependencies:
         if resolved.exists():
             raise ValueError("样本导出目标文件已存在，请更换新文件名")
         return resolved
+
+    def resolve_samples_input_path(self, raw_path: str) -> Path:
+        """校验上游 PIT 样本输入路径：必须位于 DATA_DIR 内且以 .jsonl 结尾。"""
+        resolved = self.resolve_data_path(raw_path)
+        if resolved.suffix.lower() != ".jsonl":
+            raise ValueError("PIT 样本路径必须以 .jsonl 结尾")
+        return resolved
+
+    def default_lightgbm_samples_export_path(self) -> Path:
+        """生成位于 DATA_DIR/exports 下的唯一默认 PIT 样本导出路径。"""
+        stamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S")
+        return self.resolve_export_path(f"exports/lightgbm_samples_{stamp}_{uuid4().hex[:6]}.jsonl")
+
+    def default_model_output_dir(self, family: Literal["lightgbm", "qlib", "timesfm"]) -> Path:
+        """生成位于 DATA_DIR/models/<family> 下的唯一默认带版本号模型导出目录。"""
+        stamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S")
+        return self.resolve_output_subdir(f"models/{family}/v{stamp}_{uuid4().hex[:6]}")
+
+    def build_lightgbm_predictor(self, raw_model_dir: str) -> ModelPredictor:
+        """校验只读模型目录边界并构造独立 LightGBM 预测器。"""
+        resolved = self.resolve_data_path(raw_model_dir)
+        if not (resolved / "manifest.json").is_file():
+            raise ValueError(f"未在模型目录中找到有效 manifest.json：{resolved.name}")
+        fee_rule = FeeRule(
+            buy_fee_rate=self.settings.buy_fee_rate,
+            sell_fee_rate=self.settings.sell_fee_rate,
+        )
+        agent = LightGBMAgent(resolved)
+        return ModelPredictor(model=HorizonMappedModel.wrap_if_needed(agent), fee_rule=fee_rule)
 
     async def refresh_jd_after_auth(self, action_label: str) -> JDAuthStatusResponse:
         """在京东授权或续约完成后尽力同步一次持仓快照，并返回最新授权状态。"""

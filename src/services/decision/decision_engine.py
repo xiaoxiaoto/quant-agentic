@@ -7,6 +7,7 @@
 import math
 import uuid
 from datetime import UTC, datetime
+from typing import Self
 
 from src.contracts.domains.account import AccountSnapshot
 from src.contracts.domains.decision import Decision
@@ -31,25 +32,51 @@ class DecisionEngine:
         fusion_engine: MultiWindowFusion | None = None,
         fee_rule: FeeRule | None = None,
         cooldown_seconds: float = 0.0,
+        use_lcb_gate: bool = True,
+        max_spread_pct: float = 0.01,
     ) -> None:
+        self._fee_rule: FeeRule | None = fee_rule
         self._calculator = CostCalculator(fee_rule)
         self._edge_th: float = edge_threshold
         self._calendar: SessionCalendar = calendar or SessionCalendar()
         self._news_engine: NewsRiskEngine = news_engine or NewsRiskEngine()
         self._fusion: MultiWindowFusion = fusion_engine or MultiWindowFusion()
         self._cooldown_seconds: float = max(0.0, cooldown_seconds)
+        self._use_lcb_gate: bool = use_lcb_gate
+        self._max_spread_pct: float = max(0.0, max_spread_pct)
 
     def _now(self) -> datetime:
         return datetime.now(UTC)
+
+    def _to_utc(self, dt: datetime) -> datetime:
+        """将输入时间统一归一化为 UTC 时区感知时间，无时区时间默认按 UTC 解释。"""
+        return dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+    def for_backtest(
+        self,
+        *,
+        edge_threshold: float | None = None,
+        use_lcb_gate: bool | None = None,
+        apply_news_risk: bool = False,
+    ) -> Self:
+        """派生回测专用决策引擎，支持独立控制开仓门槛、LCB 门禁与实时新闻风控隔离。"""
+        return type(self)(
+            edge_threshold=self._edge_th if edge_threshold is None else edge_threshold,
+            calendar=self._calendar,
+            news_engine=self._news_engine if apply_news_risk else NewsRiskEngine(),
+            fusion_engine=self._fusion,
+            fee_rule=self._fee_rule,
+            cooldown_seconds=self._cooldown_seconds,
+            use_lcb_gate=self._use_lcb_gate if use_lcb_gate is None else use_lcb_gate,
+            max_spread_pct=self._max_spread_pct,
+        )
 
     def is_in_cooldown(self, as_of: datetime, last_signal_at: datetime | None) -> bool:
         """判断指定时点是否仍处于上次有效信号后的冷却期内。"""
         if self._cooldown_seconds <= 0 or last_signal_at is None:
             return False
-        now_utc = as_of.astimezone(UTC) if as_of.tzinfo is not None else as_of.replace(tzinfo=UTC)
-        last_utc = (
-            last_signal_at.astimezone(UTC) if last_signal_at.tzinfo is not None else last_signal_at.replace(tzinfo=UTC)
-        )
+        now_utc = self._to_utc(as_of)
+        last_utc = self._to_utc(last_signal_at)
         elapsed = (now_utc - last_utc).total_seconds()
         return 0.0 <= elapsed < self._cooldown_seconds
 
@@ -64,7 +91,7 @@ class DecisionEngine:
     ) -> Decision:
         """执行完整分层决策流水线并生成不可变决策指令契约。"""
         dec_id = f"dec_{uuid.uuid4().hex[:12]}"
-        now_dt = as_of or quote.quote_at
+        now_dt = self._to_utc(as_of or quote.quote_at)
         reasons: list[str] = []
         risk_flags: list[str] = []
 
@@ -76,12 +103,20 @@ class DecisionEngine:
         ):
             quality_state = DataQualityState.ANOMALY
 
-        # 数据与事件门禁共用弃权出口，避免各分支的持仓字段漂移。
+        # 数据、点差、交易时段与事件门禁共用弃权出口，避免各分支的持仓字段漂移。
+        mid_price = (quote.ask_price + quote.bid_price) / 2.0 if quality_state == DataQualityState.NORMAL else 0.0
+        spread_pct = (quote.ask_price - quote.bid_price) / mid_price if mid_price > 0 else 0.0
         if quality_state != DataQualityState.NORMAL:
             reasons.append(f"DATA_QUALITY_FAIL_{quality_state.value}")
             risk_flags.append("DATA_QUALITY_BREACH")
         elif not quote.is_tradable:
             reasons.append("MARKET_NOT_TRADABLE")
+        elif not self._calendar.is_trading_time(now_dt):
+            reasons.append("MARKET_CLOSED")
+            risk_flags.append("OUTSIDE_TRADING_SESSION")
+        elif self._max_spread_pct > 0 and spread_pct > self._max_spread_pct:
+            reasons.append("SPREAD_ANOMALY_EXCEEDED")
+            risk_flags.append("SPREAD_ANOMALY")
         elif self._news_engine.is_event_locked(now_dt)[0]:
             reasons.append("EVENT_LOCK_ACTIVE")
             risk_flags.append("EVENT_LOCK")
@@ -118,8 +153,9 @@ class DecisionEngine:
         delta_g = 0.0
         target_inv = account.gold_total_g
 
-        # 开仓条件：置信下界 LCB 显著覆盖门槛阈值，且不在周末禁入窗口
-        if primary_pred.net_return_lcb > self._edge_th:
+        # 开仓条件：按配置使用置信下界 LCB 或期望净收益覆盖门槛阈值，且不在周末禁入窗口
+        entry_metric = primary_pred.net_return_lcb if self._use_lcb_gate else primary_pred.expected_net_return
+        if entry_metric > self._edge_th:
             if "WEEKEND_RISK_WINDOW" in risk_flags:
                 reasons.append("BLOCKED_BY_WEEKEND_RISK_WINDOW")
                 action = DecisionAction.ABSTAIN
@@ -127,7 +163,8 @@ class DecisionEngine:
                 action = DecisionAction.BUY
                 delta_g = target_buy_grams
                 target_inv = account.gold_total_g + delta_g
-                reasons.append(f"EDGE_EXCEEDS_THRESHOLD_LCB_{primary_pred.net_return_lcb:.4f}")
+                metric_tag = "LCB" if self._use_lcb_gate else "EXPECTED"
+                reasons.append(f"EDGE_EXCEEDS_THRESHOLD_{metric_tag}_{entry_metric:.4f}")
         elif account.gold_available_g > 0 and primary_pred.expected_net_return < -0.005:
             # 退出条件：持有持仓且预期显著恶化时触发平仓
             action = DecisionAction.SELL
@@ -138,20 +175,12 @@ class DecisionEngine:
             action = DecisionAction.HOLD
             reasons.append("NO_SIGNIFICANT_EDGE")
 
-        if action == DecisionAction.BUY and self._cooldown_seconds > 0 and last_signal_at is not None:
-            now_utc = now_dt.astimezone(UTC) if now_dt.tzinfo is not None else now_dt.replace(tzinfo=UTC)
-            last_utc = (
-                last_signal_at.astimezone(UTC)
-                if last_signal_at.tzinfo is not None
-                else last_signal_at.replace(tzinfo=UTC)
-            )
-            elapsed = (now_utc - last_utc).total_seconds()
-            if 0.0 <= elapsed < self._cooldown_seconds:
-                action = DecisionAction.HOLD
-                delta_g = 0.0
-                target_inv = account.gold_total_g
-                risk_flags.append("COOLDOWN_ACTIVE")
-                reasons.append("SIGNAL_COOLDOWN_ACTIVE")
+        if action == DecisionAction.BUY and self.is_in_cooldown(now_dt, last_signal_at):
+            action = DecisionAction.HOLD
+            delta_g = 0.0
+            target_inv = account.gold_total_g
+            risk_flags.append("COOLDOWN_ACTIVE")
+            reasons.append("SIGNAL_COOLDOWN_ACTIVE")
 
         return Decision(
             decision_id=dec_id,

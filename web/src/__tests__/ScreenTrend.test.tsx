@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { api } from "../api/client";
 import type { KLineBar } from "../api/types";
@@ -63,9 +63,9 @@ it("两张图独立切换，民生五分钟 K 线按源时间聚合有效报价"
   await screen.findByText(/民生参考报价聚合/);
 
   expect(london.getByRole("button", { name: "分时" }).getAttribute("aria-pressed")).toBe("true");
-  expect(setData).toHaveBeenCalledWith("candlestick", [
+  await waitFor(() => expect(setData).toHaveBeenCalledWith("candlestick", [
     { time: Date.parse(bar.bar_time) / 1000, open: 760, high: 764, low: 757, close: 762 },
-  ]);
+  ]));
 });
 
 it("快速切换时丢弃上一个周期的迟到响应", async () => {

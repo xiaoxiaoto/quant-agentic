@@ -163,3 +163,99 @@ def test_shadow_equity_includes_remaining_position_exit_fee() -> None:
     assert report.final_equity == 999.0
     assert report.total_return_pct == -0.001
     assert report.max_drawdown_pct == 0.001
+
+
+def test_shadow_runner_delayed_execution_defers_settlement_and_freezes_resources() -> None:
+    """验证延迟执行在到达可成交时点前不提前入账，且冻结资金防止重复下单。"""
+    from unittest.mock import MagicMock
+
+    from src.contracts.domains.account import AccountSnapshot
+    from src.contracts.domains.decision import Decision
+    from src.contracts.enums.trading import DecisionAction, HoldingPeriod
+    from src.services.decision.decision_engine import DecisionEngine
+    from src.services.execution.rfq_execution import RFQExecutionEngine
+
+    base = datetime(2026, 3, 2, 10, 0, tzinfo=UTC)
+    quotes = [
+        QuoteRaw(
+            quote_id="q0",
+            source_id="s",
+            bid_price=500.0,
+            ask_price=500.0,
+            quote_at=base,
+            received_at=base,
+            is_tradable=True,
+        ),
+        QuoteRaw(
+            quote_id="q1_mid",
+            source_id="s",
+            bid_price=400.0,
+            ask_price=400.0,
+            quote_at=base + timedelta(seconds=2),
+            received_at=base + timedelta(seconds=2),
+            is_tradable=True,
+        ),
+        QuoteRaw(
+            quote_id="q2_fill",
+            source_id="s",
+            bid_price=600.0,
+            ask_price=600.0,
+            quote_at=base + timedelta(seconds=5),
+            received_at=base + timedelta(seconds=5),
+            is_tradable=True,
+        ),
+    ]
+
+    observed_snapshots: list[AccountSnapshot] = []
+    decision = MagicMock(spec=DecisionEngine)
+
+    def _eval(**kwargs: object) -> Decision:
+        snap = kwargs["account"]
+        assert isinstance(snap, AccountSnapshot)
+        observed_snapshots.append(snap)
+        quote = kwargs["quote"]
+        assert isinstance(quote, QuoteRaw)
+        if quote.quote_id == "q0":
+            return Decision(
+                decision_id="buy_0",
+                decision_at=quote.received_at,
+                action=DecisionAction.BUY,
+                delta_g=2.0,
+                target_inventory_g=2.0,
+                horizon_primary=HoldingPeriod.W1,
+            )
+        return Decision(
+            decision_id=f"hold_{quote.quote_id}",
+            decision_at=quote.received_at,
+            action=DecisionAction.HOLD,
+            delta_g=0.0,
+            target_inventory_g=snap.gold_total_g,
+            horizon_primary=HoldingPeriod.W1,
+        )
+
+    decision.evaluate_decision.side_effect = _eval
+    fee = FeeRule(buy_fee_rate=0.0, sell_fee_rate=0.0)
+    rfq = RFQExecutionEngine(fee_rule=fee, prog_delay_drift_rate=0.0)
+    report = ShadowRunner(
+        initial_cash=10000.0,
+        decision_engine=decision,
+        rfq_engine=rfq,
+        fee_rule=fee,
+        execution_delay_seconds=3.0,
+    ).run_shadow_simulation(quotes)
+
+    assert len(observed_snapshots) == 3
+    # q1_mid 时点尚未到期：不可看到未来持仓，且待成交买单资金已冻结
+    assert observed_snapshots[1].gold_total_g == 0.0
+    assert observed_snapshots[1].cash_frozen == 1000.0
+    assert observed_snapshots[1].cash_available == 9000.0
+    # q2_fill 时点已到期：先按 q2_fill 成交入账并释放冻结，再评估该步决策
+    assert observed_snapshots[2].gold_total_g == 2.0
+    assert observed_snapshots[2].cash_frozen == 0.0
+    assert observed_snapshots[2].cash_available == 8800.0
+    # q0/q1_mid 期间未提前持有未来仓位，因此不会因 q1_mid=400 产生虚假回撤
+    assert report.total_trades == 1
+    assert report.trades[0].price == 600.0
+    assert report.trades[0].timestamp == quotes[2].received_at
+    assert report.max_drawdown_pct == 0.0
+    assert report.final_equity == 10000.0

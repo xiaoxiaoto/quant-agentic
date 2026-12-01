@@ -258,3 +258,38 @@ def test_decision_missing_predictions_abstains() -> None:
     assert decision.action == DecisionAction.ABSTAIN
     assert decision.target_inventory_g == 2.0
     assert decision.reason_codes == ["NO_VALID_PREDICTIONS"]
+
+
+def test_decision_naive_as_of_normalized_as_utc() -> None:
+    """无时区 as_of 在交易时段、周末风控窗口与冷却期判断中均按 UTC 统一解释。"""
+    engine = DecisionEngine(edge_threshold=0.002, cooldown_seconds=3600.0)
+    # 无时区 2024-01-01 01:00 按 UTC 解释 = 北京时间周一 09:00（开市）
+    naive_open_utc = datetime(2024, 1, 1, 1, 0)
+    quote = QuoteRaw(
+        quote_id="q_naive",
+        source_id="src",
+        bid_price=600.0,
+        ask_price=600.5,
+        quote_at=naive_open_utc,
+        received_at=naive_open_utc,
+        is_tradable=True,
+    )
+    preds = {
+        HoldingPeriod.W1: ModelPrediction(
+            horizon=HoldingPeriod.W1,
+            expected_net_return=0.015,
+            net_return_lcb=0.008,
+            win_probability=0.7,
+        )
+    }
+    snap = AccountSnapshot(cash_available=50000.0, gold_total_g=0.0)
+    dec_open = engine.evaluate_decision(quote, preds, snap, as_of=naive_open_utc)
+    assert dec_open.action == DecisionAction.BUY
+    assert dec_open.decision_at == datetime(2024, 1, 1, 1, 0, tzinfo=UTC)
+
+    # 无时区 2024-01-05 15:00 按 UTC 解释 = 北京时间周五 23:00（周末风控窗口内）
+    naive_weekend_utc = datetime(2024, 1, 5, 15, 0)
+    dec_weekend = engine.evaluate_decision(quote, preds, snap, as_of=naive_weekend_utc)
+    assert dec_weekend.action == DecisionAction.ABSTAIN
+    assert "WEEKEND_RISK_WINDOW" in dec_weekend.risk_flags
+    assert "BLOCKED_BY_WEEKEND_RISK_WINDOW" in dec_weekend.reason_codes

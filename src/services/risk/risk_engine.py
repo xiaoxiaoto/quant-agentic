@@ -7,6 +7,7 @@
 """
 
 import math
+from decimal import ROUND_HALF_UP, Decimal
 
 from src.contracts.domains.account import AccountSnapshot
 from src.contracts.domains.decision import Decision, RiskBudget
@@ -28,6 +29,13 @@ class RiskEngine:
         self._trade_rule = trade_rule or TradeRule()
         self._fee_rule = fee_rule or FeeRule()
         self._calculator = CostCalculator(self._fee_rule)
+
+    @staticmethod
+    def _exceeds_gram_precision(grams: float, precision: int) -> bool:
+        """检查克重小数位数是否超过允许精度（默认 4 位小数）。"""
+        quant = Decimal(1).scaleb(-precision)
+        dec = Decimal(str(grams))
+        return dec != dec.quantize(quant, rounding=ROUND_HALF_UP)
 
     def check_decision(
         self,
@@ -91,6 +99,9 @@ class RiskEngine:
             violations.append("INVALID_TRADE_DIRECTION")
         elif approved_decision.action == DecisionAction.BUY:
             buy_grams = approved_decision.delta_g
+            precision = self._trade_rule.gram_precision if self._trade_rule.gram_precision is not None else 4
+            if self._exceeds_gram_precision(buy_grams, precision):
+                violations.append(f"GRAM_PRECISION_EXCEEDED_MAX_{precision}")
             # 买入最小克数约束
             if buy_grams < self._trade_rule.buy_min_grams:
                 violations.append(f"BUY_GRAMS_LESS_THAN_MIN_{self._trade_rule.buy_min_grams}")
@@ -121,6 +132,9 @@ class RiskEngine:
 
         elif approved_decision.action == DecisionAction.SELL:
             sell_grams = abs(approved_decision.delta_g)
+            precision = self._trade_rule.gram_precision if self._trade_rule.gram_precision is not None else 4
+            if self._exceeds_gram_precision(sell_grams, precision):
+                violations.append(f"GRAM_PRECISION_EXCEEDED_MAX_{precision}")
             # 可用持仓核验
             if sell_grams > account.gold_available_g:
                 violations.append("INSUFFICIENT_GOLD_INVENTORY")

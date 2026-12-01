@@ -1,5 +1,6 @@
 """机器学习与大模型推理运行配置。"""
 
+from datetime import time
 from typing import Literal
 
 from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
@@ -28,6 +29,17 @@ class ModelSettings(BaseSettings):
     timesfm_model_dir: str | None = None
     timesfm_dataset_dir: str = "data/timesfm_datasets"
     timesfm_experiment_dir: str = "data/timesfm_experiments"
+
+    kronos_model_dir: str | None = None
+    kronos_device: Literal["cpu", "mps", "cuda"] = "cpu"
+    kronos_shadow_enabled: bool = False
+    kronos_synthetic_enabled: bool = False
+    kronos_live_enabled: bool = False
+    kronos_live_account: str | None = None
+    kronos_live_grams: float = Field(default=1.0, gt=0, allow_inf_nan=False)
+    kronos_freeze: time = time(16, 30)
+    kronos_execution_start: time = time(10)
+    kronos_execution_end: time = time(10, 15)
 
     openai_base_url: str = Field(
         default="https://api.openai.com/v1",
@@ -60,6 +72,8 @@ class ModelSettings(BaseSettings):
         "qlib_model_dir",
         "qlib_macro_csv_dir",
         "timesfm_model_dir",
+        "kronos_model_dir",
+        "kronos_live_account",
         mode="before",
     )
     @classmethod

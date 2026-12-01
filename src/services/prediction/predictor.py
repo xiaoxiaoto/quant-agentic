@@ -6,11 +6,65 @@
 
 import math
 from statistics import NormalDist
+from typing import ClassVar
 
 from src.contracts.domains.feature import FeatureSet, ModelPrediction, NetReturnModelProtocol
 from src.contracts.domains.product import FeeRule
 from src.contracts.enums.trading import HoldingPeriod
 from src.services.decision.cost_calculator import CostCalculator
+
+
+class HorizonMappedModel:
+    """将缺失的目标持有期映射至已训练持有期的模型适配器，供多周期回测与决策复用。"""
+
+    _FALLBACK_PRIORITY: ClassVar[tuple[HoldingPeriod, ...]] = (
+        HoldingPeriod.W1,
+        HoldingPeriod.D1,
+        HoldingPeriod.D3,
+        HoldingPeriod.W2,
+        HoldingPeriod.M1,
+        HoldingPeriod.H4,
+        HoldingPeriod.H1,
+    )
+
+    def __init__(self, model: NetReturnModelProtocol, mapping: dict[HoldingPeriod, HoldingPeriod]) -> None:
+        self._model = model
+        self._mapping = mapping
+
+    @classmethod
+    def wrap_if_needed(
+        cls,
+        model: NetReturnModelProtocol,
+        required: tuple[HoldingPeriod, ...] = (HoldingPeriod.W1, HoldingPeriod.D1),
+    ) -> NetReturnModelProtocol:
+        """若模型缺少目标持有期，按回退优先级自动包装持有期映射适配器。"""
+        raw_horizons = model.get_model_info().get("horizons")
+        trained: list[HoldingPeriod] = []
+        if isinstance(raw_horizons, list | dict):
+            for h in raw_horizons:
+                try:
+                    trained.append(HoldingPeriod(str(h)))
+                except ValueError:
+                    continue
+        if not trained or all(h in trained for h in required):
+            return model
+        primary = next((h for h in cls._FALLBACK_PRIORITY if h in trained), trained[0])
+        mapping = {h: (h if h in trained else primary) for h in required}
+        return cls(model, mapping)
+
+    def predict(self, features: FeatureSet, horizon: HoldingPeriod) -> ModelPrediction:
+        """按持有期映射调用底层模型并保留请求方指定的持有期标签。"""
+        mapped = self._mapping.get(horizon, horizon)
+        result = self._model.predict(features, mapped)
+        return result if mapped == horizon else result.model_copy(update={"horizon": horizon})
+
+    def get_model_info(self) -> dict[str, object]:
+        """透传底层模型元信息并附带持有期映射说明。"""
+        info = dict(self._model.get_model_info())
+        mapped = {k.value: v.value for k, v in self._mapping.items() if k != v}
+        if mapped:
+            info["mapped_horizons"] = mapped
+        return info
 
 
 class ModelPredictor:
@@ -32,6 +86,10 @@ class ModelPredictor:
 
     def _sigmoid(self, x: float) -> float:
         return 1.0 / (1.0 + math.exp(-max(min(x, 20.0), -20.0)))
+
+    def get_model_info(self) -> dict[str, object] | None:
+        """返回底层已挂载模型的元信息，启发式代理模式返回空。"""
+        return dict(self._model.get_model_info()) if self._model is not None else None
 
     def predict(
         self,

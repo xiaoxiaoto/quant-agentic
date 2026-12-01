@@ -179,6 +179,15 @@ class TestTimezoneConversion:
         dt = datetime(2024, 1, 1, 0, 0, tzinfo=utc)
         assert cal.is_trading_time(dt) is False
 
+    def test_naive_datetime_interpreted_as_utc(self) -> None:
+        """无时区 datetime 统一按 UTC 解释，不依赖宿主 OS 本地时区。"""
+        cal = SessionCalendar()
+        # UTC 周一 01:00 = 北京时间周一 09:00（开市），UTC 周一 00:00 = 北京时间周一 08:00（未开市）
+        assert cal.is_trading_time(datetime(2024, 1, 1, 1, 0)) is True
+        assert cal.is_trading_time(datetime(2024, 1, 1, 0, 0)) is False
+        # UTC 周五 15:00 = 北京时间周五 23:00（距周六 02:30 仅 3.5 小时，处于 4 小时风控窗口内）
+        assert cal.is_in_weekend_risk_window(datetime(2024, 1, 5, 15, 0), hours_before_close=4.0) is True
+
 
 def test_trading_hours_excludes_weekends_and_holidays() -> None:
     cal = SessionCalendar(holidays=[date(2026, 3, 10)])

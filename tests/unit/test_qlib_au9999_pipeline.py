@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from src.agents.qlib import QlibAgent
 from src.contracts.domains.market_bar import (
@@ -34,10 +35,10 @@ from src.repositories.qlib_experiment import QlibExperimentRepository
 from src.repositories.quote import QuoteRepository
 from src.services.execution.shadow_ledger import ShadowLedger
 from src.services.market.session_calendar import SessionCalendar
-from src.services.qlib.backtest_service import QlibBacktestService
-from src.services.qlib.data_exporter import QlibDataExporter
+from src.services.qlib.backtest_engine import QlibBacktestEngine
+from src.services.qlib.dataset_builder import QlibDatasetBuilder
 from src.services.qlib.factor_library import QlibFactorLibrary
-from src.services.qlib.research_service import QlibResearchService
+from src.services.qlib.pipeline_service import QlibPipelineService
 from src.services.qlib.runtime_bridge import QlibRuntimeBridge
 from src.services.qlib.signal_service import QlibSignalService
 from src.services.risk.alert_service import AlertService
@@ -164,7 +165,7 @@ def test_exporter_au9999_macro_pit_alignment_prevents_lookahead(tmp_path: Path) 
 
     bar_repo.save_klines_with_counts({"day": sge_bars + xau_bars + fx_bars + dxy_bars + us10y_bars})
 
-    exporter = QlibDataExporter(
+    exporter = QlibDatasetBuilder(
         quotes=QuoteRepository(storage_dir=tmp_path, database_path=db_path),
         calendar=SessionCalendar(),
         market_bars=_DummyBarCollector(bar_repo),  # type: ignore[arg-type]
@@ -216,6 +217,9 @@ def test_rolling_train_robust_zscore_backtest_and_signal(tmp_path: Path) -> None
     labels = signal_driver
 
     class _FakeBridge(QlibRuntimeBridge):
+        def fetch_calendar(self, **_kwargs: Any) -> list[datetime]:
+            return dates
+
         def fetch_features(
             self,
             *,
@@ -234,7 +238,12 @@ def test_rolling_train_robust_zscore_backtest_and_signal(tmp_path: Path) -> None
                 latest_idx = pd.MultiIndex.from_tuples([(instruments[0], latest_dt)])
                 latest_row = np.concatenate([[3.0] * n_feats, [float(closes[-1] * 1.01)]])
                 return pd.DataFrame([latest_row], index=latest_idx)
-            if len(expressions) == n_feats + 2:
+            if len(expressions) == n_feats + 5:
+                opens = closes * 0.998
+                highs = closes * 1.005
+                lows = closes * 0.995
+                data = np.column_stack([x_mat, labels, opens, highs, lows, closes])
+            elif len(expressions) == n_feats + 2:
                 data = np.column_stack([x_mat, labels, closes])
             else:
                 data = np.column_stack([x_mat, labels])
@@ -246,11 +255,11 @@ def test_rolling_train_robust_zscore_backtest_and_signal(tmp_path: Path) -> None
     provider_dir = tmp_path / "qlib_au9999_day"
     provider_dir.mkdir()
     exp_dir = tmp_path / "qlib_experiments"
-    exporter = QlibDataExporter(
+    exporter = QlibDatasetBuilder(
         quotes=QuoteRepository(storage_dir=tmp_path, database_path=tmp_path / "q.sqlite3"),
         calendar=SessionCalendar(),
     )
-    research = QlibResearchService(
+    research = QlibPipelineService(
         exporter=exporter,
         bridge=_FakeBridge(),
         provider_uri=provider_dir,
@@ -283,7 +292,7 @@ def test_rolling_train_robust_zscore_backtest_and_signal(tmp_path: Path) -> None
     assert (model_dir / "manifest.json").exists()
 
     # 验证单标的阈值择时回测
-    bt_service = QlibBacktestService(research)
+    bt_service = QlibBacktestEngine(research)
     bt_report = bt_service.run_backtest(
         QlibBacktestRequest(
             instrument=SGE_AU9999_PRODUCT,
@@ -305,6 +314,7 @@ def test_rolling_train_robust_zscore_backtest_and_signal(tmp_path: Path) -> None
     )
     assert bt_report.summary.bars_evaluated > 0
     assert len(bt_report.equity_curve) == bt_report.summary.bars_evaluated
+    assert len(bt_report.kline_bars) == bt_report.summary.bars_evaluated
     for tr in bt_report.trades:
         assert tr.grams % 10.0 == 0.0
 
@@ -401,14 +411,15 @@ def test_simulate_timing_limit_threshold_and_lot_rounding() -> None:
     """验证涨跌停门禁拦截、10 克/手取整与完整回合胜率统计。"""
     t0 = datetime(2026, 11, 1, tzinfo=UTC)
     oos = [
-        (t0, 0.01, 0.7, 0.005, 0.01),  # 正常买入（600）
-        (t0 + timedelta(days=1), -0.02, 0.2, -0.01, -0.10),  # 跌停 -10% -> 拦截卖出
-        (t0 + timedelta(days=2), -0.02, 0.2, -0.01, 0.05),  # 反弹至 630 -> 正常卖出盈利
+        (t0, 0.01, 0.7, 0.005, 0.01),
+        (t0 + timedelta(days=1), -0.02, 0.2, -0.01, -0.10),
+        (t0 + timedelta(days=2), -0.02, 0.2, -0.01, 0.05),
     ]
     closes = {
-        t0: 600.0,
-        t0 + timedelta(days=1): 540.0,
-        t0 + timedelta(days=2): 630.0,
+        t0: 610.0,
+        t0 + timedelta(days=1): 600.0,
+        t0 + timedelta(days=2): 540.0,
+        t0 + timedelta(days=3): 630.0,
     }
     req = QlibBacktestRequest(
         buy_thresh=0.001,
@@ -420,7 +431,7 @@ def test_simulate_timing_limit_threshold_and_lot_rounding() -> None:
         close_cost=0.0003,
         limit_threshold=0.08,
     )
-    summary, trades, _curve = QlibBacktestService.simulate_timing(
+    summary, trades, _curve = QlibBacktestEngine.simulate_timing(
         oos_predictions=oos,
         closes_by_dt=closes,
         request=req,
@@ -429,7 +440,9 @@ def test_simulate_timing_limit_threshold_and_lot_rounding() -> None:
     assert trades[0].action == "BUY"
     assert trades[0].grams == 160.0
     assert trades[1].action == "SELL"
-    assert trades[1].timestamp == t0 + timedelta(days=2)
+    assert trades[0].signal_at == t0
+    assert trades[0].timestamp == t0 + timedelta(days=1)
+    assert trades[1].timestamp == t0 + timedelta(days=3)
     assert summary.round_trip_count == 1
     assert summary.win_rate == 1.0
     assert summary.total_return > 0.0
@@ -450,7 +463,7 @@ def test_qlib_threshold_order_and_kline_source_priority(tmp_path: Path) -> None:
     with pytest.raises(ValidationError):
         ModelSettings(qlib_au9999_buy_thresh=-0.002, qlib_au9999_sell_thresh=0.001)
 
-    exporter = QlibDataExporter(
+    exporter = QlibDatasetBuilder(
         quotes=QuoteRepository(storage_dir=tmp_path, database_path=tmp_path / "prio.sqlite3"),
         calendar=SessionCalendar(),
     )
@@ -496,10 +509,7 @@ def test_simulate_timing_does_not_misclassify_gap_as_limit_move() -> None:
     t0 = datetime(2026, 10, 1, tzinfo=UTC)
     t_gap = t0 + timedelta(days=30)
     # 30 天内累计上涨 +15%，但若按单日涨跌停 8% 判定则会错误拦截买入
-    oos = [
-        (t0, 0.0, 0.5, 0.0, 0.0),
-        (t_gap, 0.02, 0.8, 0.01, 0.01),
-    ]
+    oos = [(t0, 0.02, 0.8, 0.01, 0.01)]
     closes = {t0: 600.0, t_gap: 690.0}
     req = QlibBacktestRequest(
         instrument=SGE_AU9999_PRODUCT,
@@ -507,7 +517,7 @@ def test_simulate_timing_does_not_misclassify_gap_as_limit_move() -> None:
         sell_thresh=-0.001,
         limit_threshold=0.08,
     )
-    _, trades, _ = QlibBacktestService.simulate_timing(oos_predictions=oos, closes_by_dt=closes, request=req)
+    _, trades, _ = QlibBacktestEngine.simulate_timing(oos_predictions=oos, closes_by_dt=closes, request=req)
     assert len(trades) == 1
     assert trades[0].action == "BUY"
 
@@ -538,3 +548,393 @@ def test_timesfm_backtest_request_and_repo_limit_bounds(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="limit"):
         ref_repo.query_series(SGE_AU9999_PRODUCT, limit=-1)
     assert ref_repo.query_series(SGE_AU9999_PRODUCT, limit=0) == []
+
+
+def test_qlib_uses_actual_label_end_and_excludes_labels_after_cutoff(tmp_path: Path) -> None:
+    pytest.importorskip("qlib")
+    provider = tmp_path / "provider"
+    for relative in ("calendars", "instruments", "features/test"):
+        (provider / relative).mkdir(parents=True)
+    days = ["2026-10-29", "2026-10-30", "2026-11-02", "2026-11-03"]
+    (provider / "calendars/day.txt").write_text("\n".join(days) + "\n", encoding="utf-8")
+    (provider / "instruments/all.txt").write_text(f"TEST\t{days[0]}\t{days[-1]}\n", encoding="utf-8")
+    QlibDatasetBuilder._write_qlib_bin(provider / "features/test/close.day.bin", 0, [100, 101, 110, 111])
+    research = QlibPipelineService(
+        exporter=QlibDatasetBuilder(quotes=QuoteRepository(storage_dir=tmp_path), calendar=SessionCalendar()),
+        bridge=QlibRuntimeBridge(),
+        provider_uri=provider,
+        experiment_dir=tmp_path / "experiments",
+        experiment_repo=QlibExperimentRepository(tmp_path / "experiments"),
+        fee_rule=FeeRule(),
+    )
+    kwargs = {
+        "provider_uri": provider,
+        "instruments": ["TEST"],
+        "expressions": ["$close", "Ref($close, -1) / $close - 1"],
+        "horizon": HoldingPeriod.D1,
+        "start_time": None,
+    }
+    frame, ends = research._fetch_labeled_features(**kwargs, freq="day", end_time=days[1])
+    assert float(frame.iloc[-1, -1]) == pytest.approx(110 / 101 - 1)
+    rows = research._extract_matrix_rows(frame, feature_count=1, label_end_by_entry=ends)
+    assert len(rows) == 1
+
+    frame, ends = research._fetch_labeled_features(**kwargs, freq="day", end_time=days[2])
+    rows = research._extract_matrix_rows(frame, feature_count=1, label_end_by_entry=ends)
+    assert rows[-1][:2] == (datetime(2026, 10, 30, tzinfo=UTC), datetime(2026, 11, 2, tzinfo=UTC))
+
+
+def test_qlib_fetch_labeled_features_accepts_tz_aware_and_intraday_bounds(tmp_path: Path) -> None:
+    """真实 pyqlib 下应支持带时区 ISO 起止时间与 1h/5min 日末扩展，不触发时区比较异常。"""
+    pytest.importorskip("qlib")
+    provider = tmp_path / "provider"
+    for relative in ("calendars", "instruments", "features/test"):
+        (provider / relative).mkdir(parents=True)
+
+    days = ["2026-10-29", "2026-10-30", "2026-11-02", "2026-11-03"]
+    (provider / "calendars/day.txt").write_text("\n".join(days) + "\n", encoding="utf-8")
+    QlibDatasetBuilder._write_qlib_bin(provider / "features/test/close.day.bin", 0, [100, 101, 102, 103])
+
+    h_start = datetime(2026, 10, 31, 22, 0, tzinfo=UTC)
+    hours = [(h_start + timedelta(hours=i)).strftime("%Y-%m-%d %H:%M:%S") for i in range(30)]
+    (provider / "calendars/60min.txt").write_text("\n".join(hours) + "\n", encoding="utf-8")
+    QlibDatasetBuilder._write_qlib_bin(
+        provider / "features/test/close.60min.bin",
+        0,
+        [200.0 + i for i in range(len(hours))],
+    )
+
+    m_start = datetime(2026, 10, 31, 23, 50, tzinfo=UTC)
+    mins = [(m_start + timedelta(minutes=i * 5)).strftime("%Y-%m-%d %H:%M:%S") for i in range(300)]
+    (provider / "calendars/5min.txt").write_text("\n".join(mins) + "\n", encoding="utf-8")
+    QlibDatasetBuilder._write_qlib_bin(
+        provider / "features/test/close.5min.bin",
+        0,
+        [300.0 + i for i in range(len(mins))],
+    )
+    (provider / "instruments/all.txt").write_text(f"TEST\t{days[0]}\t{days[-1]}\n", encoding="utf-8")
+
+    research = QlibPipelineService(
+        exporter=QlibDatasetBuilder(quotes=QuoteRepository(storage_dir=tmp_path), calendar=SessionCalendar()),
+        bridge=QlibRuntimeBridge(),
+        provider_uri=provider,
+        experiment_dir=tmp_path / "experiments",
+        experiment_repo=QlibExperimentRepository(tmp_path / "experiments"),
+        fee_rule=FeeRule(),
+    )
+    common = {
+        "provider_uri": provider,
+        "instruments": ["TEST"],
+        "expressions": ["$close", "Ref($close, -1) / $close - 1"],
+        "horizon": HoldingPeriod.H1,
+    }
+
+    # 1. day 周期传入带时区起止时间
+    day_frame, _ = research._fetch_labeled_features(
+        **common,
+        freq="day",
+        start_time="2026-10-30T08:00:00+08:00",
+        end_time="2026-11-02T08:00:00+08:00",
+    )
+    assert [research._coerce_utc_datetime(k[1]) for k in day_frame.index] == [
+        datetime(2026, 10, 30, tzinfo=UTC),
+        datetime(2026, 11, 2, tzinfo=UTC),
+    ]
+
+    # 2. 1h 周期传入 date-only end_time 应覆盖自然日末最后一根小时线（23:00 UTC）
+    hour_day_frame, _ = research._fetch_labeled_features(
+        **common,
+        freq="1h",
+        start_time="2026-11-01T08:00:00+08:00",
+        end_time="2026-11-01",
+    )
+    hour_day_stamps = [research._coerce_utc_datetime(k[1]) for k in hour_day_frame.index]
+    assert len(hour_day_stamps) == 24
+    assert hour_day_stamps[0] == datetime(2026, 11, 1, 0, 0, tzinfo=UTC)
+    assert hour_day_stamps[-1] == datetime(2026, 11, 1, 23, 0, tzinfo=UTC)
+
+    # 3. 1h 周期传入带时区起止时间应按 60 分钟截断至最近已收盘小时线
+    hour_tz_frame, _ = research._fetch_labeled_features(
+        **common,
+        freq="1h",
+        start_time="2026-11-01T09:00:00+08:00",
+        end_time="2026-11-01T12:00:00+08:00",
+    )
+    assert [research._coerce_utc_datetime(k[1]) for k in hour_tz_frame.index] == [
+        datetime(2026, 11, 1, 1, 0, tzinfo=UTC),
+        datetime(2026, 11, 1, 2, 0, tzinfo=UTC),
+        datetime(2026, 11, 1, 3, 0, tzinfo=UTC),
+    ]
+
+    # 4. 5min 周期传入带时区 start_time 与 date-only end_time 应精确到 23:55 UTC
+    min_frame, _ = research._fetch_labeled_features(
+        **common,
+        freq="5min",
+        start_time="2026-11-01T08:00:00+08:00",
+        end_time="2026-11-01",
+    )
+    min_stamps = [research._coerce_utc_datetime(k[1]) for k in min_frame.index]
+    assert min_stamps[0] == datetime(2026, 11, 1, 0, 0, tzinfo=UTC)
+    assert min_stamps[-1] == datetime(2026, 11, 1, 23, 55, tzinfo=UTC)
+
+
+def test_minute_reference_spot_uses_next_close_costs_and_expires_across_gaps() -> None:
+    t0 = datetime(2026, 11, 2, 10, tzinfo=UTC)
+    t1 = t0 + timedelta(minutes=1)
+    t2 = t1 + timedelta(minutes=1)
+    t3 = t2 + timedelta(minutes=5)
+    req = QlibBacktestRequest(instrument=XAUUSD_PRODUCT, freq="1min", open_cost=0.001, close_cost=0.001)
+    summary, trades, curve = QlibBacktestEngine.simulate_timing(
+        oos_predictions=[
+            (t0, 0.02, 0.8, 0.01, 0.01),
+            (t1, -0.02, 0.2, -0.03, -0.01),
+            (t2, 0.02, 0.8, 0.01, 0.01),
+            (t3, 0.02, 0.8, 0.01, 0.01),
+        ],
+        closes_by_dt={t0: 2500.0, t1: 2510.0, t2: 2520.0, t3: 2530.0},
+        request=req,
+    )
+    assert req.horizon == HoldingPeriod.D1
+    assert QlibBacktestEngine._resolve_execution_profile(req) == "reference_spot"
+    assert [trade.action for trade in trades] == ["BUY", "SELL"]
+    assert [trade.timestamp for trade in trades] == [t2, t2 + timedelta(minutes=1)]
+    assert [trade.signal_at for trade in trades] == [t1, t2]
+    assert trades[0].price == pytest.approx(2510.0 * 1.001)
+    assert trades[1].price == pytest.approx(2520.0 * 0.999)
+    assert summary.total_fees > 0
+    assert curve[0].position_grams == 0
+
+
+def test_qlib_runs_short_term_experiment_with_native_minute_data(tmp_path: Path) -> None:
+    pytest.importorskip("qlib")
+    provider = tmp_path / "provider"
+    for relative in ("calendars", "instruments", "features/wg-xauusd"):
+        (provider / relative).mkdir(parents=True)
+    start = datetime(2026, 11, 2, 8, tzinfo=UTC)
+    dates = [(start + timedelta(minutes=i)).strftime("%Y-%m-%d %H:%M:%S") for i in range(6100)]
+    closes = [2500 + math.sin(i / 13) * 40 for i in range(len(dates))]
+    (provider / "calendars/1min.txt").write_text("\n".join(dates) + "\n", encoding="utf-8")
+    (provider / "instruments/all.txt").write_text(f"{XAUUSD_PRODUCT}\t{dates[0]}\t{dates[-1]}\n", encoding="utf-8")
+    for field in ("open", "high", "low", "close"):
+        QlibDatasetBuilder._write_qlib_bin(provider / f"features/wg-xauusd/{field}.1min.bin", 0, closes)
+    research = QlibPipelineService(
+        exporter=QlibDatasetBuilder(quotes=QuoteRepository(storage_dir=tmp_path), calendar=SessionCalendar()),
+        bridge=QlibRuntimeBridge(),
+        provider_uri=provider,
+        experiment_dir=tmp_path / "experiments",
+        experiment_repo=QlibExperimentRepository(tmp_path / "experiments"),
+        fee_rule=FeeRule(),
+    )
+    result = QlibBacktestEngine(research).run_backtest(
+        QlibBacktestRequest(
+            instrument=XAUUSD_PRODUCT,
+            freq="1min",
+            model_type="linear",
+            factor_preset="alpha158_lite",
+            buy_thresh=-0.5,
+            sell_thresh=-1.0,
+            close_cost=0.0003,
+            end_time=dates[-1],
+        ),
+        provider_uri_override=provider,
+    )
+    assert result.horizon == HoldingPeriod.D1
+    assert result.currency == "USD"
+    assert result.quantity_unit == "oz"
+    assert result.walk_forward_folds
+    assert result.trades
+    assert result.trades[0].signal_at is not None
+    assert result.trades[0].timestamp - result.trades[0].signal_at == timedelta(minutes=1)
+    assert result.kline_bars[-1].bar_time == datetime.fromisoformat(dates[-1]).replace(tzinfo=UTC)
+
+
+def test_qlib_backtest_minute_freq_resets_default_step_bars_and_preserves_explicit() -> None:
+    """分钟频未显式传参时应将 train_window_bars 与 step_bars 置空，显式传参及日频则原样保留。"""
+    from unittest.mock import MagicMock
+
+    from src.runtime.qlib_research import QlibResearchCommand
+
+    cli_args = QlibResearchCommand.build_parser().parse_args(["backtest", "--freq", "1min"])
+    assert cli_args.train_window_bars is None
+    assert cli_args.step_bars is None
+
+    captured: list[tuple[int | None, int | None]] = []
+    t0 = datetime(2026, 11, 2, 8, 0, tzinfo=UTC)
+    t1 = t0 + timedelta(minutes=1)
+    t2 = t1 + timedelta(minutes=1)
+
+    def _fake_rolling(**kwargs: Any) -> tuple[Any, list[Any], list[Any], dict[datetime, float], dict[datetime, Any]]:
+        captured.append((kwargs["train_window_bars"], kwargs["step_bars"]))
+        return (
+            Path("data/qlib_test"),
+            [],
+            [(t0, 0.01, 0.7, 0.005, 0.01), (t1, -0.01, 0.3, -0.005, -0.01)],
+            {t0: 2500.0, t1: 2505.0, t2: 2502.0},
+            {t0: (2500.0, 2500.0, 2500.0, 2500.0)},
+        )
+
+    research = MagicMock()
+    research.run_rolling_predictions.side_effect = _fake_rolling
+    service = QlibBacktestEngine(research)
+
+    # 1. 分钟频省略窗口与步长时，不沿用日频默认 (240, 20)
+    service.run_backtest(QlibBacktestRequest(instrument=XAUUSD_PRODUCT, freq="1min"))
+    # 2. 分钟频显式指定步长时，应保留显式值，未传的窗口仍置空
+    service.run_backtest(QlibBacktestRequest(instrument=XAUUSD_PRODUCT, freq="1min", step_bars=480))
+    # 3. 日频默认应原样透传 (240, 20)
+    service.run_backtest(QlibBacktestRequest(instrument=SGE_AU9999_PRODUCT, freq="day"))
+
+    assert captured == [(None, None), (None, 480), (240, 20)]
+
+
+def test_walk_forward_rolling_backward_window_and_minute_fold_budget(tmp_path: Path) -> None:
+    """滚动模式应增量推进成熟游标、反向截取最近 win_size 样本并在默认步长下控制折数。"""
+    research = QlibPipelineService(
+        exporter=QlibDatasetBuilder(quotes=QuoteRepository(storage_dir=tmp_path), calendar=SessionCalendar()),
+        bridge=QlibRuntimeBridge(),
+        provider_uri=tmp_path,
+        experiment_dir=tmp_path / "experiments",
+        experiment_repo=QlibExperimentRepository(tmp_path / "experiments"),
+        fee_rule=FeeRule(),
+    )
+    rng = np.random.default_rng(7)
+    start = datetime(2026, 11, 2, 0, 0, tzinfo=UTC)
+
+    # 场景 A：win_size < horizon_steps + 80 时应通过最小堆推进游标，并反向精确截取最近 win_size 条训练样本
+    horizon_a = 40
+    win_a = 115
+    rows_a: list[tuple[datetime, datetime, np.ndarray, float]] = []
+    for i in range(600):
+        entry_dt = start + timedelta(minutes=i)
+        label_end = start + timedelta(minutes=i + horizon_a)
+        feats = rng.normal(0.0, 1.0, size=3)
+        y = float(0.5 * feats[0] - 0.2 * feats[1] + rng.normal(0.0, 0.1))
+        rows_a.append((entry_dt, label_end, feats, y))
+
+    recorded_trains: list[list[tuple[datetime, datetime, np.ndarray, float]]] = []
+    orig_fit = research.trainer.fit_and_calibrate_with_boosters
+
+    def _spy_fit(train_rows: list[tuple[datetime, datetime, np.ndarray, float]], **kwargs: Any) -> Any:
+        recorded_trains.append(train_rows)
+        return orig_fit(train_rows, **kwargs)
+
+    research.trainer.fit_and_calibrate_with_boosters = _spy_fit  # type: ignore[method-assign]
+    folds_a, _summary_a, oos_a = research.trainer.walk_forward_horizon(
+        rows_a,
+        feature_names=["f0", "f1", "f2"],
+        model_type="linear",
+        n_splits=3,
+        num_boost_round=20,
+        confidence_level=0.9,
+        window_mode="rolling",
+        train_window_bars=win_a,
+        step_bars=120,
+    )
+    assert len(folds_a) == 3
+    assert len(recorded_trains) == 4
+    assert oos_a
+    for ts, train_rows in zip((120, 240, 360, 480), recorded_trains, strict=True):
+        cutoff = rows_a[ts][0]
+        expected = [row for row in rows_a[:ts] if row[1] < cutoff][-win_a:]
+        assert [row[0] for row in train_rows] == [row[0] for row in expected]
+        assert len(train_rows) <= win_a
+        assert all(row[1] < cutoff for row in train_rows)
+
+    # 场景 B：1min D1 量级（15180 条）且 step_bars=None 时折数应控制在 n_splits 附近而非数百折
+    research.trainer.fit_and_calibrate_with_boosters = orig_fit  # type: ignore[method-assign]
+    horizon_b = 1380
+    total_b = 15180
+    rows_b = [
+        (
+            start + timedelta(minutes=i),
+            start + timedelta(minutes=i + horizon_b),
+            rng.normal(0.0, 1.0, size=2),
+            float(rng.normal(0.0, 0.01)),
+        )
+        for i in range(total_b)
+    ]
+    folds_b, _summary_b, oos_b = research.trainer.walk_forward_horizon(
+        rows_b,
+        feature_names=["f0", "f1"],
+        model_type="linear",
+        n_splits=3,
+        num_boost_round=20,
+        confidence_level=0.9,
+        window_mode="rolling",
+        train_window_bars=3000,
+        step_bars=None,
+    )
+    # 第 0 折（3000 处）成熟样本仅 1620 条，75% 切分后低于前瞻步长 1380 会被校准门禁跳过；
+    # 其余折均通过，总折数远低于数百折
+    assert 2 <= len(folds_b) <= 4
+    assert len(oos_b) == 8120
+
+
+def test_qlib_backtest_request_execution_profile_validation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """校验 WG-XAUUSD 仅在服务层缺省 execution_profile 时切换为 reference_spot，显式传 gold_accumulation 应报错。"""
+    from unittest.mock import MagicMock
+
+    from src.configs.settings import Settings
+    from src.runtime.qlib_research import QlibResearchCommand
+
+    default_req = QlibBacktestRequest()
+    assert QlibBacktestEngine._resolve_execution_profile(default_req) == "gold_accumulation"
+
+    auto_xauusd = QlibBacktestRequest(instrument=XAUUSD_PRODUCT)
+    assert "execution_profile" not in auto_xauusd.model_fields_set
+    assert QlibBacktestEngine._resolve_execution_profile(auto_xauusd) == "reference_spot"
+
+    validated_xauusd = QlibBacktestRequest.model_validate({"instrument": XAUUSD_PRODUCT})
+    assert "execution_profile" not in validated_xauusd.model_fields_set
+    assert QlibBacktestEngine._resolve_execution_profile(validated_xauusd) == "reference_spot"
+
+    explicit_spot = QlibBacktestRequest(instrument=XAUUSD_PRODUCT, execution_profile="reference_spot")
+    assert QlibBacktestEngine._resolve_execution_profile(explicit_spot) == "reference_spot"
+
+    explicit_au = QlibBacktestRequest(instrument=SGE_AU9999_PRODUCT, execution_profile="gold_accumulation")
+    assert QlibBacktestEngine._resolve_execution_profile(explicit_au) == "gold_accumulation"
+
+    conflict_req = QlibBacktestRequest(instrument=XAUUSD_PRODUCT, execution_profile="gold_accumulation")
+    with pytest.raises(ValueError, match="gold_accumulation"):
+        QlibBacktestEngine._resolve_execution_profile(conflict_req)
+
+    conflict_validated = QlibBacktestRequest.model_validate(
+        {"instrument": XAUUSD_PRODUCT, "execution_profile": "gold_accumulation"}
+    )
+    with pytest.raises(ValueError, match="gold_accumulation"):
+        QlibBacktestEngine(MagicMock()).run_backtest(conflict_validated)
+
+    # CLI 缺省未传 --execution-profile 时不得伪造显式入参，显式传入冲突口径时应由服务层拒绝
+    cli_args = QlibResearchCommand.build_parser().parse_args(["backtest", "--instrument", XAUUSD_PRODUCT])
+    assert cli_args.execution_profile is None
+
+    captured_profiles: list[str] = []
+
+    class _FakeRuntime:
+        def __init__(self, _settings: Settings) -> None:
+            self.qlib_backtest = MagicMock()
+            self.qlib_backtest.run_backtest.side_effect = self._capture
+
+        def _capture(self, request: QlibBacktestRequest) -> MagicMock:
+            profile = QlibBacktestEngine._resolve_execution_profile(request)
+            captured_profiles.append(profile)
+            result = MagicMock()
+            result.model_dump.return_value = {"execution_profile": profile}
+            return result
+
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr("src.runtime.dependencies.RuntimeDependencies", _FakeRuntime)
+    settings = Settings(data_dir=str(tmp_path), timesfm_enabled=False, news_enabled=False, live_quotes_enabled=False)
+
+    exit_ok = QlibResearchCommand.run(["backtest", "--instrument", XAUUSD_PRODUCT], settings=settings)
+    assert exit_ok == 0
+    assert captured_profiles == ["reference_spot"]
+
+    exit_conflict = QlibResearchCommand.run(
+        ["backtest", "--instrument", XAUUSD_PRODUCT, "--execution-profile", "gold_accumulation"],
+        settings=settings,
+    )
+    assert exit_conflict == 2
+    assert captured_profiles == ["reference_spot"]

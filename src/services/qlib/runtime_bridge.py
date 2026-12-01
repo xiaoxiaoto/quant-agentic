@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import importlib
 import importlib.metadata
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 from threading import RLock
 from typing import Any
@@ -98,6 +100,22 @@ class QlibRuntimeBridge:
                 raise QlibUnavailableError(f"Qlib 初始化失败：{exc}") from exc
             self._initialized_key = key
 
+    def invalidate(self, provider_uri: Path | None = None) -> None:
+        """在数据目录重导出后失效初始化缓存，确保下次读取刷新 pyqlib 内存状态。"""
+        with self._lock:
+            if provider_uri is None:
+                self._initialized_key = None
+                return
+            resolved_uri = str(provider_uri.resolve())
+            if self._initialized_key is not None and self._initialized_key[0] == resolved_uri:
+                self._initialized_key = None
+
+    @contextmanager
+    def dataset_lock(self) -> Generator[None, None, None]:
+        """提供与 Qlib 运行时读写互斥的锁上下文，供数据目录切换与缓存失效协同使用。"""
+        with self._lock:
+            yield
+
     def fetch_features(
         self,
         *,
@@ -113,6 +131,7 @@ class QlibRuntimeBridge:
         with self._lock:
             self.ensure_initialized(provider_uri, experiment_dir=experiment_dir)
             qlib_data = self._import_qlib_data()
+            # Qlib 日内日历以 Nmin 命名，1h 对应 60min
             qlib_freq = "60min" if freq == "1h" else freq
             return qlib_data.D.features(
                 instruments=instruments,
@@ -120,6 +139,26 @@ class QlibRuntimeBridge:
                 start_time=start_time,
                 end_time=end_time,
                 freq=qlib_freq,
+            )
+
+    def fetch_calendar(
+        self,
+        *,
+        provider_uri: Path,
+        freq: str,
+        end_time: str | None,
+        start_time: str | None = None,
+        experiment_dir: Path | None = None,
+    ) -> list[Any]:
+        """读取与表达式引擎一致的交易日历，截止于请求结束时间。"""
+        with self._lock:
+            self.ensure_initialized(provider_uri, experiment_dir=experiment_dir)
+            return list(
+                self._import_qlib_data().D.calendar(
+                    freq="60min" if freq == "1h" else freq,
+                    end_time=end_time,
+                    start_time=start_time,
+                )
             )
 
     def log_recorder_metrics(

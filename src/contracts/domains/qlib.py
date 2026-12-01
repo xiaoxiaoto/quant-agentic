@@ -10,6 +10,12 @@ from src.contracts.enums.trading import DecisionAction, HoldingPeriod
 QlibFactorPreset = Literal["gold_core", "alpha158_lite", "au9999_timing", "custom"]
 QlibWindowMode = Literal["expanding", "rolling"]
 QlibLabelMode = Literal["net", "gross"]
+QlibExecutionProfile = Literal["gold_accumulation", "sge_spot", "reference_spot"]
+# 因子评估、训练、回测与信号支持的 K 线周期
+QlibModelFrequency = Literal["1min", "5min", "15min", "30min", "1h", "day"]
+
+# 日内周期每小时包含的 K 线根数
+QLIB_BARS_PER_HOUR: dict[str, int] = {"1min": 60, "5min": 12, "15min": 4, "30min": 2, "1h": 1}
 
 
 class QlibFactorSpec(BaseModel):
@@ -42,6 +48,7 @@ class QlibFactorMetric(BaseModel):
     """单个表达式因子的横截面/时序预测力评估指标。"""
 
     factor_name: str = Field(description="因子名称")
+    description: str = Field(default="", description="因子中文描述")
     expression: str = Field(description="因子表达式")
     sample_count: int = Field(ge=0, description="有效配对样本数")
     coverage_ratio: float = Field(ge=0.0, le=1.0, description="非空样本覆盖率")
@@ -73,6 +80,7 @@ class QlibBacktestTrade(BaseModel):
     """单标的 Qlib 阈值择时回测中的单笔成交记录。"""
 
     timestamp: datetime = Field(description="成交时间戳")
+    signal_at: datetime | None = Field(default=None, description="触发成交的信号时间戳")
     action: Literal["BUY", "SELL"] = Field(description="交易方向")
     price: float = Field(gt=0.0, description="成交单价")
     grams: float = Field(gt=0.0, description="成交克重")

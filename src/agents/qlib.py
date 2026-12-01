@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+import sys
 from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
@@ -244,13 +245,15 @@ class QlibAgent:
             classifier = None
 
         calibrated_until = datetime.fromisoformat(str(metadata["calibrated_until"]))
-        if as_of.utcoffset() is None or as_of <= calibrated_until:
-            raise ValueError("推理时间必须晚于 Qlib 模型校准标签结束时间")
+        # 校准截止时刻为末条校准样本的标签收盘时刻；在 as_of == calibrated_until 处推理预测的是下一未来窗口，无前视泄漏
+        if as_of.utcoffset() is None or as_of < calibrated_until:
+            raise ValueError("推理时间不得早于 Qlib 模型校准标签结束时间")
 
         norm_vector = self._apply_robust_norm(vector, metadata)
         if self._model_type == "lgb" and regressor is not None and classifier is not None:
-            expected = float(np.asarray(regressor.predict(norm_vector, num_threads=2))[0])
-            raw_score = float(np.asarray(classifier.predict(norm_vector, raw_score=True, num_threads=2))[0])
+            lgb_threads = 1 if sys.platform == "darwin" else 2
+            expected = float(np.asarray(regressor.predict(norm_vector, num_threads=lgb_threads))[0])
+            raw_score = float(np.asarray(classifier.predict(norm_vector, raw_score=True, num_threads=lgb_threads))[0])
             raw_imp = regressor.feature_importance(importance_type="gain")
             total = float(np.sum(raw_imp))
             importance = {

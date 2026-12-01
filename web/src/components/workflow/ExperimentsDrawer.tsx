@@ -25,6 +25,7 @@ export function ExperimentsDrawer({
     <section className="rounded-xl border border-white/[0.08] bg-[#131b27]">
       <button
         type="button"
+        aria-expanded={expanded}
         onClick={() => setExpanded((v) => !v)}
         className="flex w-full items-center justify-between px-4 py-3 text-left text-sm font-medium text-slate-200 hover:bg-white/[0.02]"
       >

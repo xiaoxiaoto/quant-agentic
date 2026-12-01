@@ -36,7 +36,7 @@ from src.contracts.schemas.timesfm_multifactor import (
     TimesFMPrepareRequest,
     TimesFMTrainRequest,
 )
-from src.runtime.dependencies import RuntimeDependencies
+from src.runtime.bootstrap import RuntimeBootstrap
 
 
 class TimesFMPipelineCommand:
@@ -55,11 +55,11 @@ class TimesFMPipelineCommand:
     def _add_prepare_args(cls, parser: argparse.ArgumentParser) -> None:
         parser.add_argument("--source", choices=get_args(TimesFMSourceMode), default="kline")
         parser.add_argument("--product", default=None, help="标的编码，缺省随来源选择默认标的")
-        parser.add_argument("--freq", choices=get_args(TimesFMFreq), default="1h")
+        parser.add_argument("--freq", choices=get_args(TimesFMFreq), default="day")
         parser.add_argument("--kline-interval", default=None)
         parser.add_argument("--kline-source", choices=get_args(KLineSource), default=None)
         parser.add_argument("--preset", choices=get_args(TimesFMFactorPreset), default="gold_multifactor")
-        parser.add_argument("--context-length", type=int, default=512)
+        parser.add_argument("--context-length", type=int, default=64)
         parser.add_argument("--stride", type=int, default=1)
         parser.add_argument("--horizons", nargs="+", default=["1d", "1w"])
         parser.add_argument("--spread-pct", type=float, default=0.002)
@@ -89,6 +89,9 @@ class TimesFMPipelineCommand:
         parser.add_argument("--initial-cash", type=float, default=100000.0)
         parser.add_argument("--trade-grams", type=float, default=2.0)
         parser.add_argument("--dca-interval", type=int, default=5)
+        parser.add_argument("--edge-threshold", type=float, default=0.001, help="开仓净收益门槛")
+        parser.add_argument("--no-lcb-gate", action="store_true", help="关闭开仓收益置信下界（LCB）门禁")
+        parser.add_argument("--apply-news-risk", action="store_true", help="历史回测启用实时新闻风控拦截")
         parser.add_argument("--start-time", default=None)
         parser.add_argument("--end-time", default=None)
 
@@ -141,6 +144,9 @@ class TimesFMPipelineCommand:
             trade_grams_per_order=args.trade_grams,
             dca_step_interval=args.dca_interval,
             batch_size=args.batch_size,
+            edge_threshold=args.edge_threshold,
+            use_lcb_gate=not args.no_lcb_gate,
+            apply_news_risk=args.apply_news_risk,
             start_time=cls._parse_time(args.start_time),
             end_time=cls._parse_time(args.end_time),
         )
@@ -171,13 +177,13 @@ class TimesFMPipelineCommand:
 
         p_exp = sub.add_parser("export", help="导出不可变模型包并写入 SHA-256 校验")
         p_exp.add_argument("--run-id", default=None, help="缺省使用最近一次实验")
-        p_exp.add_argument("--output-dir", required=True)
+        p_exp.add_argument("--output-dir", default=None, help="导出目录（留空自动生成带版本号目录）")
 
         p_all = sub.add_parser("run-all", help="一键串联 prepare -> train -> backtest -> export")
         cls._add_prepare_args(p_all)
         cls._add_train_args(p_all)
         cls._add_backtest_args(p_all)
-        p_all.add_argument("--output-model", default=None)
+        p_all.add_argument("--output-model", default=None, help="导出目录（留空自动生成带版本号目录）")
 
         p_list = sub.add_parser("experiments", help="列出历史 TimesFM 实验记录")
         p_list.add_argument("--limit", type=int, default=20)
@@ -187,6 +193,9 @@ class TimesFMPipelineCommand:
     def run(cls, argv: Sequence[str] | None = None, *, settings: Settings | None = None) -> int:
         """执行指定子命令并输出格式化 JSON。"""
         args = cls.build_parser().parse_args(list(argv) if argv is not None else None)
+        RuntimeBootstrap.prepare_native_runtime()
+        from src.runtime.dependencies import RuntimeDependencies
+
         resolved = settings or Settings(news_enabled=False, live_quotes_enabled=False)
         runtime = RuntimeDependencies(resolved)
         pipeline = runtime.timesfm_pipeline
@@ -200,14 +209,17 @@ class TimesFMPipelineCommand:
             elif args.command == "backtest":
                 payload = pipeline.run_backtest(cls._backtest_request(args)).model_dump(mode="json")
             elif args.command == "export":
-                export_req = TimesFMExportRequest(run_id=args.run_id, output_model_dir=args.output_dir)
+                export_req = TimesFMExportRequest(
+                    run_id=args.run_id,
+                    output_model_dir=args.output_dir or str(runtime.default_model_output_dir("timesfm")),
+                )
                 payload = pipeline.export_model(export_req).model_dump(mode="json")
             elif args.command == "run-all":
                 full = TimesFMFullPipelineRequest(
                     prepare=cls._prepare_request(args),
                     train=cls._train_request(args),
                     backtest=cls._backtest_request(args),
-                    output_model_dir=args.output_model,
+                    output_model_dir=args.output_model or str(runtime.default_model_output_dir("timesfm")),
                 )
                 payload = pipeline.run_full_pipeline(full).model_dump(mode="json")
             else:

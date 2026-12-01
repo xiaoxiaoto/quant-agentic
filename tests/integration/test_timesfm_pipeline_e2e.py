@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import math
+import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -147,6 +148,28 @@ def test_timesfm_rest_api_full_pipeline_and_security(tmp_path: Path) -> None:
         assert "manifest.json" in checksums
         assert hashlib.sha256((exported_dir / "manifest.json").read_bytes()).hexdigest() == checksums["manifest.json"]
 
+        # 显式产物目录从训练记录找回数据集，并校验显式数据集的口径。
+        model_only = client.post("/api/v1/timesfm/backtest", json={"model_dir": "models/timesfm_e2e_v1"})
+        assert model_only.status_code == 200, model_only.text
+        assert model_only.json()["run_id"] == run_id
+        original = tmp_path / "timesfm_ds_e2e"
+        mismatched = tmp_path / "mismatched_dataset"
+        shutil.copytree(original, mismatched)
+        manifest_path = mismatched / "dataset_manifest.json"
+        saved_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        for key, value, expected in [
+            ("product_code", "CMBC-JCJ", "标的"),
+            ("context_length", 64, "上下文长度"),
+            ("sell_fee_rate", 0.01, "卖出费率"),
+        ]:
+            manifest_path.write_text(json.dumps({**saved_manifest, key: value}), encoding="utf-8")
+            response = client.post(
+                "/api/v1/timesfm/backtest",
+                json={"model_dir": "models/timesfm_e2e_v1", "dataset_dir": "mismatched_dataset"},
+            )
+            assert response.status_code == 400
+            assert expected in response.json()["detail"]
+
         # 3. 禁止样本内伪回测（start_time <= calibrated_until 必须返回 400）
         calibrated_at = body["train"]["trained_model_info"]["horizons"]["1h"]["calibrated_until"]
         in_sample_bt = client.post(
@@ -275,3 +298,27 @@ def test_timesfm_cli_step_by_step(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert TimesFMPipelineCommand.run(["experiments"], settings=settings) == 0
     assert TimesFMPipelineCommand.run(["experiments", "--limit", "0"], settings=settings) == 2
     assert (tmp_path / "cli_model" / "export_checksum.json").is_file()
+
+
+def test_timesfm_cli_backtest_gate_and_news_args() -> None:
+    """校验 backtest 与 run-all 子命令正确暴露并透传回测门禁与新闻风控参数。"""
+    parser = TimesFMPipelineCommand.build_parser()
+
+    default_bt = TimesFMPipelineCommand._backtest_request(parser.parse_args(["backtest"]))
+    assert default_bt.edge_threshold == pytest.approx(0.001)
+    assert default_bt.use_lcb_gate is True
+    assert default_bt.apply_news_risk is False
+
+    custom_bt = TimesFMPipelineCommand._backtest_request(
+        parser.parse_args(["backtest", "--edge-threshold", "0.0025", "--no-lcb-gate", "--apply-news-risk"])
+    )
+    assert custom_bt.edge_threshold == pytest.approx(0.0025)
+    assert custom_bt.use_lcb_gate is False
+    assert custom_bt.apply_news_risk is True
+
+    custom_all = TimesFMPipelineCommand._backtest_request(
+        parser.parse_args(["run-all", "--edge-threshold", "-0.001", "--no-lcb-gate", "--apply-news-risk"])
+    )
+    assert custom_all.edge_threshold == pytest.approx(-0.001)
+    assert custom_all.use_lcb_gate is False
+    assert custom_all.apply_news_risk is True

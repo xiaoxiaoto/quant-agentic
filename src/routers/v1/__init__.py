@@ -8,6 +8,7 @@ from src.routers.v1.alerts import router as alerts_router
 from src.routers.v1.backtest import router as backtest_router
 from src.routers.v1.decisions import router as decisions_router
 from src.routers.v1.jd import router as jd_router
+from src.routers.v1.kronos import router as kronos_router
 from src.routers.v1.ledger import router as ledger_router
 from src.routers.v1.live import router as live_router
 from src.routers.v1.models import router as models_router
@@ -41,3 +42,4 @@ api_v1_router.include_router(live_router)
 api_v1_router.include_router(jd_router)
 api_v1_router.include_router(qlib_router)
 api_v1_router.include_router(timesfm_router)
+api_v1_router.include_router(kronos_router)

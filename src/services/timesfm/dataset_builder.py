@@ -19,6 +19,7 @@ import numpy as np
 from src.contracts.domains.market_bar import XAUUSD_MERGED_SOURCE, XAUUSD_PRODUCT, KLineBar
 from src.contracts.domains.product import FeeRule
 from src.contracts.domains.quote import QuoteRaw
+from src.contracts.domains.reference_quote import ReferenceProductCatalog
 from src.contracts.domains.timesfm_multifactor import (
     TimesFMDatasetManifest,
     TimesFMFactorPreset,
@@ -42,11 +43,11 @@ class TimesFMDatasetBuilder:
         "1h": {
             HoldingPeriod.H1: 1,
             HoldingPeriod.H4: 4,
-            HoldingPeriod.D1: 24,
-            HoldingPeriod.D3: 72,
-            HoldingPeriod.W1: 168,
-            HoldingPeriod.W2: 336,
-            HoldingPeriod.M1: 720,
+            HoldingPeriod.D1: 23,
+            HoldingPeriod.D3: 68,
+            HoldingPeriod.W1: 114,
+            HoldingPeriod.W2: 227,
+            HoldingPeriod.M1: 454,
         },
         "day": {
             HoldingPeriod.H1: 1,
@@ -59,7 +60,7 @@ class TimesFMDatasetBuilder:
         },
     }
     _FREQ_SECONDS: ClassVar[dict[str, float]] = {"1h": 3600.0, "day": 86400.0}
-    _RETURN_STEPS: ClassVar[dict[str, tuple[int, int, int]]] = {"1h": (24, 72, 168), "day": (1, 3, 5)}
+    _RETURN_STEPS: ClassVar[dict[str, tuple[int, int, int]]] = {"1h": (23, 68, 114), "day": (1, 3, 5)}
     _VOL_WINDOW: ClassVar[dict[str, int]] = {"1h": 24, "day": 20}
     _VOL_SCALE: ClassVar[dict[str, float]] = {"1h": 93.5948, "day": 19.1049}
     _KLINE_DEFAULT_INTERVAL: ClassVar[dict[str, str]] = {"1h": "m60", "day": "day"}
@@ -67,7 +68,7 @@ class TimesFMDatasetBuilder:
         "1h": frozenset({"m60"}),
         "day": frozenset({"day"}),
     }
-    _KLINE_SOURCE_PRIORITY: ClassVar[dict[str, int]] = {"jd_public_kline": 2, "jd_sim_kline": 1}
+    _KLINE_SOURCE_PRIORITY: ClassVar[dict[str, int]] = {"sge_daily": 3, "jd_public_kline": 2, "jd_sim_kline": 1}
     _CALENDAR_CACHE_SIZE: ClassVar[int] = 8192
     _KLINE_DELTAS: ClassVar[dict[str, timedelta]] = {
         "m1": timedelta(minutes=1),
@@ -171,9 +172,18 @@ class TimesFMDatasetBuilder:
             return [], []
         pairs: list[tuple[datetime, float]] = []
         for item in refs:
-            if item.unit != "CNY/g" or item.price <= 0 or item.quality_state == DataQualityState.ANOMALY:
+            if (
+                item.unit != "CNY/g"
+                or item.price <= 0
+                or item.quality_state in (DataQualityState.ANOMALY, DataQualityState.STALE)
+            ):
                 continue
-            pairs.append((self._to_utc(item.available_at or item.received_at), item.price))
+            ts = max(
+                self._to_utc(item.quote_at or item.received_at),
+                self._to_utc(item.received_at),
+                self._to_utc(item.available_at or item.received_at),
+            )
+            pairs.append((ts, item.price))
         pairs.sort(key=operator.itemgetter(0))
         return [p[0] for p in pairs], [p[1] for p in pairs]
 
@@ -240,7 +250,7 @@ class TimesFMDatasetBuilder:
                 quality_state=DataQualityState.NORMAL,
             )
             for item in refs
-            if item.unit == "CNY/g"
+            if item.unit in ("CNY/g", "USD/oz")
             and item.price > 0
             and item.quality_state not in (DataQualityState.ANOMALY, DataQualityState.STALE)
         ]
@@ -299,7 +309,7 @@ class TimesFMDatasetBuilder:
             bars = self._market_bars.query_klines(
                 product_code,
                 interval,
-                source=XAUUSD_MERGED_SOURCE if merged else (source or ("jd_public_kline", "jd_sim_kline")),
+                source=XAUUSD_MERGED_SOURCE if merged else (source or ("sge_daily", "jd_public_kline", "jd_sim_kline")),
                 limit=None if merged else 100000,
             )
         except ValueError as exc:
@@ -455,7 +465,10 @@ class TimesFMDatasetBuilder:
                 if not self._calendar.is_trading_time(cursor):
                     cursor = self._calendar.next_session_start(cursor).astimezone(UTC)
             else:
-                while not self._calendar.is_trading_time(cursor):
+                # 日频先转换到交易日历本地时区，再以本地正午 12:00 判定交易日，避免跨 UTC 零点日期错位
+                while not self._calendar.is_trading_time(
+                    cursor.astimezone(self._calendar.timezone).replace(hour=12, minute=0, second=0, microsecond=0)
+                ):
                     cursor = cursor + timedelta(days=1)
             future_epochs.append(cursor.timestamp())
         matrix = self.calendar_matrix(future_epochs)
@@ -528,7 +541,11 @@ class TimesFMDatasetBuilder:
             "ask": np.array([r[7] for r in rows], dtype=np.float64),
         }
         arrays["calendar"] = self.calendar_matrix(epochs)
-        if product_code == XAUUSD_PRODUCT:
+        try:
+            is_cny_g = ReferenceProductCatalog.get(product_code).unit == "CNY/g"
+        except ValueError:
+            is_cny_g = product_code != XAUUSD_PRODUCT
+        if not is_cny_g:
             basis = np.full(len(rows), np.nan)
         else:
             basis_times, basis_prices = self._load_basis_series()

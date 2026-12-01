@@ -116,7 +116,8 @@ def test_prepare_from_quotes_and_strict_pit_causality(tmp_path: Path) -> None:
     # 扣费净收益标签必须与 CostCalculator 精确一致
     calc = CostCalculator(FeeRule(buy_fee_rate=rt_a.settings.buy_fee_rate, sell_fee_rate=rt_a.settings.sell_fee_rate))
     i0 = int(arr_a["idx_1d"][0])
-    expected_ret = calc.net_return(entry_ask=float(arr_a["ask"][i0]), exit_bid=float(arr_a["bid"][i0 + 24]))
+    step_1d = rt_a.timesfm_pipeline._builder.horizon_steps(HoldingPeriod.D1, "1h")
+    expected_ret = calc.net_return(entry_ask=float(arr_a["ask"][i0]), exit_bid=float(arr_a["bid"][i0 + step_1d]))
     assert arr_a["label_1d"][0] == pytest.approx(expected_ret)
 
 
@@ -245,3 +246,22 @@ def test_future_calendar_skips_weekend_and_validates_kline_interval_and_cache(tm
             ),
             target_dir=tmp_path / "bad_interval",
         )
+
+
+def test_future_calendar_daily_handles_utc_evening_without_date_shift(tmp_path: Path) -> None:
+    """日频 future_calendar 在 UTC 晚间（16:00-23:59 UTC）必须按本地交易日判定，不发生一天错位。"""
+    rt = _runtime(tmp_path)
+    builder = rt.timesfm_pipeline._builder
+
+    # 周四 17:00 UTC（北京时间周五 01:00）往后推 2 个交易日：
+    # - 跳过周五 17:00 UTC（北京周六）与周六 17:00 UTC（北京周日）
+    # - 第 1 步落在周日 17:00 UTC（北京周一 01:00），第 2 步落在周一 17:00 UTC（北京周二 01:00）
+    thu_utc_evening = datetime(2026, 3, 5, 17, 0, tzinfo=UTC)
+    fut = builder.future_calendar(thu_utc_evening.timestamp(), "day", 2)
+    expected = builder.calendar_matrix(
+        [
+            datetime(2026, 3, 8, 17, 0, tzinfo=UTC).timestamp(),
+            datetime(2026, 3, 9, 17, 0, tzinfo=UTC).timestamp(),
+        ]
+    )[:6].astype(np.float32)
+    np.testing.assert_allclose(fut, expected)

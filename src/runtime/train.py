@@ -13,7 +13,7 @@ from collections.abc import Sequence
 
 from src.configs.settings import Settings
 from src.contracts.enums.trading import HoldingPeriod
-from src.runtime.dependencies import RuntimeDependencies
+from src.runtime.bootstrap import RuntimeBootstrap
 
 
 class ModelTrainCommand:
@@ -39,7 +39,11 @@ class ModelTrainCommand:
         parser.add_argument("--rounds", type=int, default=80, help="LightGBM 迭代轮数（默认 80）")
         parser.add_argument("--confidence", type=float, default=0.9, help="置信下界水平（默认 0.9）")
         parser.add_argument("--export-samples", default=None, help="可选导出 PIT 样本 JSONL 路径")
-        parser.add_argument("--output-model", default=None, help="可选最终 LightGBM 产物输出目录")
+        parser.add_argument(
+            "--output-model",
+            default=None,
+            help="最终 LightGBM 产物输出目录（留空自动在 DATA_DIR/models/lightgbm 下生成带版本号目录）",
+        )
         parser.add_argument("--include-synthetic", action="store_true", help="使用双边报价库时包含模拟合成报价")
         return parser
 
@@ -47,12 +51,15 @@ class ModelTrainCommand:
     def run(cls, argv: Sequence[str] | None = None, *, settings: Settings | None = None) -> int:
         """执行训练闭环并输出中文格式化 JSON 报告。"""
         args = cls.build_parser().parse_args(list(argv) if argv is not None else None)
+        RuntimeBootstrap.prepare_native_runtime()
+        from src.runtime.dependencies import RuntimeDependencies
+
         resolved = settings or Settings(timesfm_enabled=False, news_enabled=False, live_quotes_enabled=False)
         runtime = RuntimeDependencies(resolved)
         try:
             horizons = [HoldingPeriod(h) for h in args.horizons]
             report = runtime.training_pipeline.run_pipeline(
-                product_code=args.product or resolved.default_product_code,
+                product_code=args.product,
                 reference_product_code=args.ref_product,
                 spread_pct=args.spread_pct,
                 horizons=horizons,
@@ -60,7 +67,7 @@ class ModelTrainCommand:
                 num_boost_round=args.rounds,
                 confidence_level=args.confidence,
                 export_samples_path=args.export_samples,
-                output_model_dir=args.output_model,
+                output_model_dir=args.output_model or str(runtime.default_model_output_dir("lightgbm")),
                 exclude_synthetic=not args.include_synthetic,
             )
             print(json.dumps(report.model_dump(mode="json"), ensure_ascii=False, indent=2))

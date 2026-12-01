@@ -7,11 +7,13 @@
 import math
 import uuid
 from datetime import UTC, datetime
+from decimal import ROUND_DOWN, Decimal
 
 from src.contracts.domains.benchmark import BaselineComparisonReport, BaselineMetrics
-from src.contracts.domains.product import FeeRule
+from src.contracts.domains.product import FeeRule, TradeRule
 from src.contracts.domains.quote import QuoteRaw
 from src.contracts.enums.trading import DataQualityState
+from src.services.market.session_calendar import SessionCalendar
 
 
 class BaselineEngine:
@@ -22,15 +24,28 @@ class BaselineEngine:
         initial_cash: float = 100000.0,
         fee_rule: FeeRule | None = None,
         annual_risk_free_rate: float = 0.02,
+        *,
+        trade_rule: TradeRule | None = None,
+        calendar: SessionCalendar | None = None,
     ) -> None:
         if not math.isfinite(initial_cash) or initial_cash <= 0:
             raise ValueError("初始资金必须为正且有限")
         self._initial_cash = initial_cash
         self._fee_rule = fee_rule or FeeRule()
+        self._trade_rule = trade_rule or TradeRule()
+        self._calendar = calendar
         self._rf_rate = annual_risk_free_rate
 
     def _now(self) -> datetime:
         return datetime.now(UTC)
+
+    @staticmethod
+    def _round_down_grams(grams: float, precision: int = 4) -> float:
+        """按积存金克重精度向下截断，避免超额扣款或产生非法精度。"""
+        if grams <= 0:
+            return 0.0
+        quant = Decimal(1).scaleb(-precision)
+        return float(Decimal(str(grams)).quantize(quant, rounding=ROUND_DOWN))
 
     def _valid_quotes(self, quotes: list[QuoteRaw]) -> list[QuoteRaw]:
         return sorted(
@@ -42,6 +57,7 @@ class BaselineEngine:
                 and math.isfinite(q.bid_price)
                 and math.isfinite(q.ask_price)
                 and 0 < q.bid_price <= q.ask_price
+                and (self._calendar is None or self._calendar.is_trading_time(q.available_at or q.received_at))
             ),
             key=lambda q: q.available_at or q.received_at,
         )
@@ -123,26 +139,31 @@ class BaselineEngine:
         if not tradable_quotes:
             return self.run_cash_only(quotes).model_copy(update={"strategy_name": "BUY_AND_HOLD"})
 
-        # 首个可用报价全仓买入
+        # 首个可用报价按积存金最小买入克重与精度全仓买入
         first_quote = tradable_quotes[0]
         buy_price = first_quote.ask_price
         buy_fee_rate = self._fee_rule.buy_fee_rate
         sell_fee_rate = self._fee_rule.sell_fee_rate
+        precision = self._trade_rule.gram_precision if self._trade_rule.gram_precision is not None else 4
 
-        # 可买克数 = initial_cash / (buy_price * (1 + buy_fee_rate))
         cost_per_gram = buy_price * (1.0 + buy_fee_rate)
-        grams = self._initial_cash / cost_per_gram
+        raw_grams = self._round_down_grams(self._initial_cash / cost_per_gram, precision)
+        grams = raw_grams if raw_grams >= self._trade_rule.buy_min_grams else 0.0
+        if grams <= 0.0:
+            return self.run_cash_only(quotes).model_copy(update={"strategy_name": "BUY_AND_HOLD"})
         initial_fee = grams * buy_price * buy_fee_rate
+        spent_cash = grams * buy_price + initial_fee
+        remaining_cash = max(self._initial_cash - spent_cash, 0.0)
 
         equity_curve: list[float] = [self._initial_cash]
         for q in tradable_quotes:
-            # 净值 = 变现后净残值
-            est_value = grams * q.bid_price * (1.0 - sell_fee_rate)
+            # 净值 = 剩余现金 + 变现后净残值
+            est_value = remaining_cash + grams * q.bid_price * (1.0 - sell_fee_rate)
             equity_curve.append(est_value)
 
         last_quote = tradable_quotes[-1]
         final_sell_fee = grams * last_quote.bid_price * sell_fee_rate
-        final_equity = grams * last_quote.bid_price - final_sell_fee
+        final_equity = remaining_cash + grams * last_quote.bid_price - final_sell_fee
         total_fee = initial_fee + final_sell_fee
 
         total_return = (final_equity - self._initial_cash) / self._initial_cash
@@ -189,8 +210,10 @@ class BaselineEngine:
         cash_per_step = self._initial_cash / total_steps
         buy_fee_rate = self._fee_rule.buy_fee_rate
         sell_fee_rate = self._fee_rule.sell_fee_rate
+        precision = self._trade_rule.gram_precision if self._trade_rule.gram_precision is not None else 4
 
         remaining_cash = self._initial_cash
+        pending_budget = 0.0
         accumulated_grams = 0.0
         total_fees = 0.0
         trades_count = 0
@@ -198,17 +221,26 @@ class BaselineEngine:
         equity_curve: list[float] = [self._initial_cash]
 
         for idx, q in enumerate(tradable_quotes):
-            # 每隔 step_intervals 步买入一次；最后一期投入全部剩余资金避免浮点精度漏投
+            # 每隔 step_intervals 步分配定投预算；单期不足最小起购克重时滚存至后续批次合并买入
             if idx % step_intervals == 0 and remaining_cash > 1e-9:
                 steps_done += 1
-                step_cash = remaining_cash if steps_done >= total_steps else min(cash_per_step, remaining_cash)
+                alloc = (
+                    remaining_cash - pending_budget
+                    if steps_done >= total_steps
+                    else min(cash_per_step, max(remaining_cash - pending_budget, 0.0))
+                )
+                pending_budget = min(remaining_cash, pending_budget + max(alloc, 0.0))
                 cost_per_g = q.ask_price * (1.0 + buy_fee_rate)
-                bought_g = step_cash / cost_per_g
-                fee = bought_g * q.ask_price * buy_fee_rate
-                remaining_cash = max(remaining_cash - step_cash, 0.0)
-                accumulated_grams += bought_g
-                total_fees += fee
-                trades_count += 1
+                bought_g = self._round_down_grams(pending_budget / cost_per_g, precision)
+                if bought_g >= self._trade_rule.buy_min_grams:
+                    fee = bought_g * q.ask_price * buy_fee_rate
+                    spent = bought_g * q.ask_price + fee
+                    if spent <= remaining_cash + 1e-9:
+                        remaining_cash = max(remaining_cash - spent, 0.0)
+                        pending_budget = max(pending_budget - spent, 0.0)
+                        accumulated_grams += bought_g
+                        total_fees += fee
+                        trades_count += 1
 
             # 计算当前时点总资产净值
             est_gold_value = accumulated_grams * q.bid_price * (1.0 - sell_fee_rate)

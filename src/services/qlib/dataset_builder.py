@@ -6,9 +6,16 @@ import bisect
 import json
 import math
 import operator
+import shutil
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
+from threading import Lock, RLock
+from types import TracebackType
 from typing import ClassVar, Literal
+from uuid import uuid4
+from weakref import WeakValueDictionary
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -35,11 +42,40 @@ from src.services.market.live_quotes import LiveQuoteCollector
 from src.services.market.session_calendar import SessionCalendar
 
 
-class QlibDataExporter:
+class _WeakTargetLock:
+    """支持弱引用的可重入目录锁包装器，供 WeakValueDictionary 自动回收闲置条目。"""
+
+    __slots__ = ("__weakref__", "_lock")
+
+    def __init__(self) -> None:
+        self._lock = RLock()
+
+    def __enter__(self) -> bool:
+        return self._lock.__enter__()
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        self._lock.__exit__(exc_type, exc_val, exc_tb)
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        """获取底层可重入锁。"""
+        return self._lock.acquire(blocking, timeout)
+
+    def release(self) -> None:
+        """释放底层可重入锁。"""
+        self._lock.release()
+
+
+class QlibDatasetBuilder:
     """将本地 SQLite 双边报价/参考行情/K 线按 PIT 导出为标准 Qlib 二进制目录，并支持外部目录校验。"""
 
     _SHANGHAI: ClassVar[ZoneInfo] = ZoneInfo("Asia/Shanghai")
     _KLINE_SOURCE_PRIORITY: ClassVar[dict[str, int]] = {
+        "sge_daily": 3,
         "jd_public_kline": 2,
         "jd_sim_kline": 1,
     }
@@ -54,6 +90,8 @@ class QlibDataExporter:
         "month": timedelta(days=30),
         "year": timedelta(days=365),
     }
+    _TARGET_LOCKS_GUARD: ClassVar[Lock] = Lock()
+    _TARGET_LOCKS: ClassVar[WeakValueDictionary[Path, _WeakTargetLock]] = WeakValueDictionary()
 
     def __init__(
         self,
@@ -110,6 +148,14 @@ class QlibDataExporter:
         arr = np.hstack([float(start_index), np.asarray(values, dtype=np.float32)]).astype("<f")
         arr.tofile(path)
 
+    @staticmethod
+    def _is_cny_per_g_instrument(instrument: str) -> bool:
+        """判断标的是否为人民币/克计价（未知本地产品默认按 CNY/g 处理）。"""
+        try:
+            return ReferenceProductCatalog.get(instrument).unit == "CNY/g"
+        except ValueError:
+            return True
+
     def _load_basis_series(self) -> tuple[list[datetime], list[float]]:
         if self._live_quotes is None:
             return [], []
@@ -119,9 +165,17 @@ class QlibDataExporter:
             return [], []
         pairs: list[tuple[datetime, float]] = []
         for item in refs:
-            if item.unit != "CNY/g" or item.price <= 0 or item.quality_state == DataQualityState.ANOMALY:
+            if (
+                item.unit != "CNY/g"
+                or item.price <= 0
+                or item.quality_state in (DataQualityState.ANOMALY, DataQualityState.STALE)
+            ):
                 continue
-            ts = self._to_utc(item.available_at or item.received_at)
+            ts = max(
+                self._to_utc(item.quote_at or item.received_at),
+                self._to_utc(item.received_at),
+                self._to_utc(item.available_at or item.received_at),
+            )
             pairs.append((ts, item.price))
         pairs.sort(key=operator.itemgetter(0))
         return [p[0] for p in pairs], [p[1] for p in pairs]
@@ -276,7 +330,11 @@ class QlibDataExporter:
                 self._to_utc(last_q.received_at),
                 self._to_utc(last_q.available_at or last_q.received_at),
             )
-            basis_ref = self._lookup_basis(basis_times, basis_prices, last_pit)
+            basis_ref = (
+                self._lookup_basis(basis_times, basis_prices, last_pit)
+                if self._is_cny_per_g_instrument(last_q.product_code)
+                else float("nan")
+            )
             bank_basis = (last_mid / basis_ref) - 1.0 if math.isfinite(basis_ref) and basis_ref > 0 else float("nan")
             h_close, h_open, risk_win = self._calendar_features(last_pit)
             rows[key] = {
@@ -333,9 +391,9 @@ class QlibDataExporter:
             bid = bar.close_price * (1.0 - half)
             ask = bar.close_price * (1.0 + half)
             basis_ref = (
-                float("nan")
-                if bar.product_code == XAUUSD_PRODUCT
-                else self._lookup_basis(basis_times, basis_prices, bar_end_dt)
+                self._lookup_basis(basis_times, basis_prices, bar_end_dt)
+                if self._is_cny_per_g_instrument(bar.product_code)
+                else float("nan")
             )
             bank_basis = (
                 (bar.close_price / basis_ref) - 1.0 if math.isfinite(basis_ref) and basis_ref > 0 else float("nan")
@@ -425,7 +483,7 @@ class QlibDataExporter:
                     quality_state=DataQualityState.NORMAL,
                 )
                 for item in refs
-                if item.unit == "CNY/g"
+                if item.unit in ("CNY/g", "USD/oz")
                 and item.price > 0
                 and item.quality_state not in (DataQualityState.ANOMALY, DataQualityState.STALE)
             ]
@@ -453,7 +511,7 @@ class QlibDataExporter:
                 bars = self._market_bars.query_klines(
                     instrument,
                     interval,
-                    source=source if merged or source else ("jd_public_kline", "jd_sim_kline"),
+                    source=source if merged or source else ("sge_daily", "jd_public_kline", "jd_sim_kline"),
                     limit=None if merged else 100000,
                 )
             except ValueError:
@@ -469,7 +527,25 @@ class QlibDataExporter:
             macro_series=macro_series,
         )
 
-    def export_local_dataset(self, request: QlibExportRequest, *, target_dir: Path) -> QlibExportReport:
+    @classmethod
+    def get_target_lock(cls, target_dir: Path) -> _WeakTargetLock:
+        """按解析后的目标目录获取进程内可重入互斥锁，闲置释放后自动从缓存回收。"""
+        resolved = target_dir.resolve()
+        with cls._TARGET_LOCKS_GUARD:
+            lock = cls._TARGET_LOCKS.get(resolved)
+            if lock is None:
+                lock = _WeakTargetLock()
+                cls._TARGET_LOCKS[resolved] = lock
+            return lock
+
+    def export_local_dataset(
+        self,
+        request: QlibExportRequest,
+        *,
+        target_dir: Path,
+        swap_lock: AbstractContextManager[object] | None = None,
+        on_swapped: Callable[[], None] | None = None,
+    ) -> QlibExportReport:
         """将本地 SQLite 行情导出为标准 Qlib 二进制目录并生成清单文件。"""
         candidates = self._resolve_instruments(request)
         if request.freq.endswith("min") and (
@@ -481,7 +557,7 @@ class QlibDataExporter:
         if not candidates:
             raise QlibDatasetError("未指定可导出的品种列表")
 
-        need_basis = request.source_mode != "kline" or any(code != XAUUSD_PRODUCT for code in candidates)
+        need_basis = any(self._is_cny_per_g_instrument(code) for code in candidates)
         basis_times, basis_prices = self._load_basis_series() if need_basis else ([], [])
         bar_cache: dict[tuple[str, str, str], list[KLineBar]] = {}
         macro_series = (
@@ -505,62 +581,88 @@ class QlibDataExporter:
         calendar_index = {ts: idx for idx, ts in enumerate(calendar)}
         qlib_freq = self._qlib_freq_name(request.freq)
 
-        target_dir.mkdir(parents=True, exist_ok=True)
-        calendars_dir = target_dir / "calendars"
-        instruments_dir = target_dir / "instruments"
-        features_dir = target_dir / "features"
-        calendars_dir.mkdir(parents=True, exist_ok=True)
-        instruments_dir.mkdir(parents=True, exist_ok=True)
-        features_dir.mkdir(parents=True, exist_ok=True)
-
+        # 先在同级临时目录完整写出再原子替换，避免中途失败破坏已有数据集
+        target_dir.parent.mkdir(parents=True, exist_ok=True)
+        staging_dir = target_dir.parent / f".{target_dir.name}.tmp_{uuid4().hex[:8]}"
+        calendars_dir = staging_dir / "calendars"
+        instruments_dir = staging_dir / "instruments"
+        features_dir = staging_dir / "features"
         written_files = 0
-        (calendars_dir / f"{qlib_freq}.txt").write_text("\n".join(calendar) + "\n", encoding="utf-8")
-        written_files += 1
+        try:
+            for subdir in (calendars_dir, instruments_dir, features_dir):
+                subdir.mkdir(parents=True, exist_ok=True)
 
-        instrument_lines: list[str] = []
-        exported_fields: set[str] = set()
-        for code, rows in rows_by_instrument.items():
-            inst_times = sorted(rows.keys())
-            start_ts = inst_times[0]
-            end_ts = inst_times[-1]
-            instrument_lines.append(f"{code}\t{start_ts}\t{end_ts}")
+            (calendars_dir / f"{qlib_freq}.txt").write_text("\n".join(calendar) + "\n", encoding="utf-8")
+            written_files += 1
 
-            start_idx = calendar_index[start_ts]
-            end_idx = calendar_index[end_ts]
-            span_keys = calendar[start_idx : end_idx + 1]
-            inst_fields = sorted({field for row in rows.values() for field in row})
-            exported_fields.update(inst_fields)
-            inst_dir = features_dir / code.lower()
-            for field in inst_fields:
-                values = [rows[ts][field] if ts in rows and field in rows[ts] else float("nan") for ts in span_keys]
-                self._write_qlib_bin(inst_dir / f"{field}.{qlib_freq}.bin", start_idx, values)
-                written_files += 1
+            instrument_lines: list[str] = []
+            exported_fields: set[str] = set()
+            for code, rows in rows_by_instrument.items():
+                inst_times = sorted(rows.keys())
+                start_ts = inst_times[0]
+                end_ts = inst_times[-1]
+                instrument_lines.append(f"{code}\t{start_ts}\t{end_ts}")
 
-        instruments_payload = "\n".join(instrument_lines) + "\n"
-        (instruments_dir / "all.txt").write_text(instruments_payload, encoding="utf-8")
-        (instruments_dir / "gold.txt").write_text(instruments_payload, encoding="utf-8")
-        written_files += 2
+                start_idx = calendar_index[start_ts]
+                end_idx = calendar_index[end_ts]
+                span_keys = calendar[start_idx : end_idx + 1]
+                inst_fields = sorted({field for row in rows.values() for field in row})
+                exported_fields.update(inst_fields)
+                inst_dir = features_dir / code.lower()
+                for field in inst_fields:
+                    values = [rows[ts][field] if ts in rows and field in rows[ts] else float("nan") for ts in span_keys]
+                    self._write_qlib_bin(inst_dir / f"{field}.{qlib_freq}.bin", start_idx, values)
+                    written_files += 1
 
-        manifest = QlibDatasetManifest(
-            source_type="local_sqlite",
-            source_mode=request.source_mode,
-            provider_uri=str(target_dir),
-            freq=request.freq,
-            instruments=list(rows_by_instrument.keys()),
-            fields=sorted(exported_fields),
-            calendar_count=len(calendar),
-            start_time=calendar[0],
-            end_time=calendar[-1],
-            spread_pct=request.spread_pct,
-            buy_fee_rate=self._fee_rule.buy_fee_rate,
-            sell_fee_rate=self._fee_rule.sell_fee_rate,
-            exported_at=datetime.now(UTC),
-        )
-        (target_dir / "dataset_manifest.json").write_text(
-            manifest.model_dump_json(indent=2),
-            encoding="utf-8",
-        )
-        written_files += 1
+            instruments_payload = "\n".join(instrument_lines) + "\n"
+            (instruments_dir / "all.txt").write_text(instruments_payload, encoding="utf-8")
+            (instruments_dir / "gold.txt").write_text(instruments_payload, encoding="utf-8")
+            written_files += 2
+
+            manifest = QlibDatasetManifest(
+                source_type="local_sqlite",
+                source_mode=request.source_mode,
+                provider_uri=str(target_dir),
+                freq=request.freq,
+                instruments=list(rows_by_instrument.keys()),
+                fields=sorted(exported_fields),
+                calendar_count=len(calendar),
+                start_time=calendar[0],
+                end_time=calendar[-1],
+                spread_pct=request.spread_pct,
+                buy_fee_rate=self._fee_rule.buy_fee_rate,
+                sell_fee_rate=self._fee_rule.sell_fee_rate,
+                exported_at=datetime.now(UTC),
+            )
+            (staging_dir / "dataset_manifest.json").write_text(
+                manifest.model_dump_json(indent=2),
+                encoding="utf-8",
+            )
+            written_files += 1
+
+            backup_dir: Path | None = None
+            swapped = False
+            guard = swap_lock if swap_lock is not None else nullcontext()
+            try:
+                with guard, self.get_target_lock(target_dir):
+                    if target_dir.exists():
+                        backup_dir = target_dir.parent / f".{target_dir.name}.bak_{uuid4().hex[:8]}"
+                        target_dir.rename(backup_dir)
+                    try:
+                        staging_dir.rename(target_dir)
+                        swapped = True
+                    except Exception:
+                        if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
+                            backup_dir.rename(target_dir)
+                        raise
+                    if on_swapped is not None:
+                        on_swapped()
+            finally:
+                if swapped and backup_dir is not None:
+                    shutil.rmtree(backup_dir, ignore_errors=True)
+        except Exception:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            raise
         return QlibExportReport(
             manifest=manifest,
             written_files=written_files,
@@ -574,54 +676,57 @@ class QlibDataExporter:
         source_type: Literal["local_sqlite", "external_qlib"],
     ) -> QlibDatasetManifest | None:
         """读取本地导出清单或校验外部标准 Qlib 目录并返回元信息，目录不存在时返回 None。"""
-        if not provider_uri.exists() or not provider_uri.is_dir():
-            return None
-        manifest_path = provider_uri / "dataset_manifest.json"
-        if source_type == "local_sqlite" and manifest_path.exists():
-            return QlibDatasetManifest.model_validate(json.loads(manifest_path.read_text(encoding="utf-8")))
+        with self.get_target_lock(provider_uri):
+            if not provider_uri.exists() or not provider_uri.is_dir():
+                return None
+            manifest_path = provider_uri / "dataset_manifest.json"
+            if source_type == "local_sqlite" and manifest_path.exists():
+                return QlibDatasetManifest.model_validate(json.loads(manifest_path.read_text(encoding="utf-8")))
 
-        calendars_dir = provider_uri / "calendars"
-        instruments_dir = provider_uri / "instruments"
-        features_dir = provider_uri / "features"
-        if not (calendars_dir.is_dir() and instruments_dir.is_dir() and features_dir.is_dir()):
-            return None
+            calendars_dir = provider_uri / "calendars"
+            instruments_dir = provider_uri / "instruments"
+            features_dir = provider_uri / "features"
+            if not (calendars_dir.is_dir() and instruments_dir.is_dir() and features_dir.is_dir()):
+                return None
 
-        cal_files = sorted(calendars_dir.glob("*.txt"))
-        if not cal_files:
-            return None
-        cal_file = cal_files[0]
-        raw_freq = cal_file.stem
-        freq = "1h" if raw_freq == "60min" else raw_freq
-        cal_lines = [line.strip() for line in cal_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+            cal_files = sorted(calendars_dir.glob("*.txt"))
+            if not cal_files:
+                return None
+            cal_file = cal_files[0]
+            raw_freq = cal_file.stem
+            freq = "1h" if raw_freq == "60min" else raw_freq
+            cal_lines = [line.strip() for line in cal_file.read_text(encoding="utf-8").splitlines() if line.strip()]
 
-        instruments: list[str] = []
-        all_inst_file = instruments_dir / "all.txt"
-        inst_file = all_inst_file if all_inst_file.exists() else next(iter(sorted(instruments_dir.glob("*.txt"))), None)
-        if inst_file is not None:
-            for line in inst_file.read_text(encoding="utf-8").splitlines():
-                clean = line.strip()
-                if clean:
-                    instruments.append(clean.split()[0])
+            instruments: list[str] = []
+            all_inst_file = instruments_dir / "all.txt"
+            inst_file = (
+                all_inst_file if all_inst_file.exists() else next(iter(sorted(instruments_dir.glob("*.txt"))), None)
+            )
+            if inst_file is not None:
+                for line in inst_file.read_text(encoding="utf-8").splitlines():
+                    clean = line.strip()
+                    if clean:
+                        instruments.append(clean.split()[0])
 
-        fields: set[str] = set()
-        for sub in sorted(features_dir.iterdir()):
-            if sub.is_dir():
-                for bin_file in sub.glob("*.bin"):
-                    parts = bin_file.name.split(".")
-                    if len(parts) >= 3:
-                        fields.add(parts[0])
-                if fields:
-                    break
+            fields: set[str] = set()
+            for sub in sorted(features_dir.iterdir()):
+                if sub.is_dir():
+                    for bin_file in sub.glob("*.bin"):
+                        parts = bin_file.name.split(".")
+                        if len(parts) >= 3:
+                            fields.add(parts[0])
+                    if fields:
+                        break
 
-        return QlibDatasetManifest(
-            source_type=source_type,
-            source_mode="external" if source_type == "external_qlib" else "quotes",
-            provider_uri=str(provider_uri),
-            freq=freq,
-            instruments=instruments,
-            fields=sorted(fields),
-            calendar_count=len(cal_lines),
-            start_time=cal_lines[0] if cal_lines else None,
-            end_time=cal_lines[-1] if cal_lines else None,
-            exported_at=datetime.now(UTC),
-        )
+            return QlibDatasetManifest(
+                source_type=source_type,
+                source_mode="external" if source_type == "external_qlib" else "quotes",
+                provider_uri=str(provider_uri),
+                freq=freq,
+                instruments=instruments,
+                fields=sorted(fields),
+                calendar_count=len(cal_lines),
+                start_time=cal_lines[0] if cal_lines else None,
+                end_time=cal_lines[-1] if cal_lines else None,
+                exported_at=datetime.now(UTC),
+            )

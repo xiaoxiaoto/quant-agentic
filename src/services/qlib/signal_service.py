@@ -17,7 +17,7 @@ from src.contracts.enums.trading import DataQualityState, DecisionAction, Holdin
 from src.contracts.exceptions import QlibDatasetError
 from src.contracts.schemas.qlib import QlibSignalRequest, QlibSignalResponse
 from src.services.execution.shadow_ledger import ShadowLedger
-from src.services.qlib.research_service import QlibResearchService
+from src.services.qlib.pipeline_service import QlibPipelineService
 from src.services.risk.alert_service import AlertService
 
 
@@ -29,7 +29,7 @@ class QlibSignalService:
 
     def __init__(
         self,
-        research: QlibResearchService,
+        research: QlibPipelineService,
         *,
         alerts: AlertService | None = None,
         ledger: ShadowLedger | None = None,
@@ -163,6 +163,8 @@ class QlibSignalService:
 
         buy_thresh = self._default_buy_thresh if request.buy_thresh is None else request.buy_thresh
         sell_thresh = self._default_sell_thresh if request.sell_thresh is None else request.sell_thresh
+        if buy_thresh < sell_thresh:
+            raise ValueError("buy_thresh 不得低于 sell_thresh")
         if prediction.expected_net_return > buy_thresh and (
             not request.use_lcb_gate or prediction.net_return_lcb > 0.0
         ):

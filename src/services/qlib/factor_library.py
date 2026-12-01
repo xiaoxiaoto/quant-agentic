@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
+import ast
+import math
+import re
 from typing import ClassVar, Literal
 
 from src.contracts.domains.product import FeeRule
-from src.contracts.domains.qlib import QlibFactorPreset, QlibFactorSpec, QlibLabelMode
+from src.contracts.domains.qlib import (
+    QLIB_BARS_PER_HOUR,
+    QlibFactorPreset,
+    QlibFactorSpec,
+    QlibLabelMode,
+    QlibModelFrequency,
+)
 from src.contracts.enums.trading import HoldingPeriod
 
 
@@ -15,11 +24,11 @@ class QlibFactorLibrary:
     _HORIZON_STEPS_1H: ClassVar[dict[HoldingPeriod, int]] = {
         HoldingPeriod.H1: 1,
         HoldingPeriod.H4: 4,
-        HoldingPeriod.D1: 24,
-        HoldingPeriod.D3: 72,
-        HoldingPeriod.W1: 168,
-        HoldingPeriod.W2: 336,
-        HoldingPeriod.M1: 720,
+        HoldingPeriod.D1: 23,
+        HoldingPeriod.D3: 68,
+        HoldingPeriod.W1: 114,
+        HoldingPeriod.W2: 227,
+        HoldingPeriod.M1: 454,
     }
     _HORIZON_STEPS_DAY: ClassVar[dict[HoldingPeriod, int]] = {
         HoldingPeriod.H1: 1,
@@ -31,13 +40,126 @@ class QlibFactorLibrary:
         HoldingPeriod.M1: 21,
     }
 
+    _CUSTOM_OPERATORS: ClassVar[frozenset[str]] = frozenset(
+        {
+            "Abs",
+            "Sign",
+            "Log",
+            "Mask",
+            "ChangeInstrument",
+            "Not",
+            "Power",
+            "Add",
+            "Sub",
+            "Mul",
+            "Div",
+            "Greater",
+            "Less",
+            "Gt",
+            "Ge",
+            "Lt",
+            "Le",
+            "Eq",
+            "Ne",
+            "And",
+            "Or",
+            "If",
+            "Ref",
+            "Mean",
+            "Sum",
+            "Std",
+            "Var",
+            "Skew",
+            "Kurt",
+            "Max",
+            "IdxMax",
+            "Min",
+            "IdxMin",
+            "Quantile",
+            "Med",
+            "Mad",
+            "Rank",
+            "Count",
+            "Delta",
+            "Slope",
+            "Rsquare",
+            "Resi",
+            "WMA",
+            "EMA",
+            "Corr",
+            "Cov",
+        }
+    )
+    _CUSTOM_SYNTAX: ClassVar[tuple[type[ast.AST], ...]] = (
+        ast.Expression,
+        ast.BinOp,
+        ast.UnaryOp,
+        ast.Compare,
+        ast.Constant,
+        ast.Call,
+        ast.Name,
+        ast.Load,
+        ast.Add,
+        ast.Sub,
+        ast.Mult,
+        ast.Div,
+        ast.Pow,
+        ast.Mod,
+        ast.BitAnd,
+        ast.BitOr,
+        ast.Invert,
+        ast.UAdd,
+        ast.USub,
+        ast.Gt,
+        ast.GtE,
+        ast.Lt,
+        ast.LtE,
+        ast.Eq,
+        ast.NotEq,
+    )
+
     @classmethod
-    def _gold_core_specs(cls, freq: Literal["1h", "day"]) -> list[QlibFactorSpec]:
-        step_1d = 24 if freq == "1h" else 1
-        step_3d = 72 if freq == "1h" else 3
-        step_1w = 168 if freq == "1h" else 5
-        vol_scale = "93.5948" if freq == "1h" else "19.1049"
-        vol_win = 24 if freq == "1h" else 20
+    def _validate_custom_expression(cls, expression: str) -> None:
+        """在表达式交给 Qlib 之前校验每个操作符和移位参数。"""
+        fields = set(re.findall(r"\$[a-zA-Z_][a-zA-Z_0-9]*", expression))
+        rewritten = re.sub(r"\$([a-zA-Z_][a-zA-Z_0-9]*)", r"__field_\1", expression)
+        try:
+            tree = ast.parse(rewritten, mode="eval")
+        except SyntaxError as exc:
+            raise ValueError(f"无效的 Qlib 因子表达式：{expression}") from exc
+        names = cls._CUSTOM_OPERATORS | {f"__field_{field[1:]}" for field in fields}
+        for node in ast.walk(tree):
+            if not isinstance(node, cls._CUSTOM_SYNTAX) or (isinstance(node, ast.Name) and node.id not in names):
+                raise ValueError(f"Qlib 自定义因子包含不支持的语法或操作符：{expression}")
+            if (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and not re.fullmatch(r"[a-zA-Z_0-9.-]+", node.value)
+            ):
+                raise ValueError(f"Qlib 自定义因子的字符串只能使用标的编码字符：{expression}")
+            if not isinstance(node, ast.Call):
+                continue
+            if not isinstance(node.func, ast.Name) or node.func.id not in cls._CUSTOM_OPERATORS:
+                raise ValueError(f"Qlib 自定义因子包含不支持的操作符：{expression}")
+            if node.func.id in {"Ref", "Delta"}:
+                shift = node.args[1] if len(node.args) == 2 else None
+                if isinstance(shift, ast.UnaryOp) and isinstance(shift.op, ast.UAdd):
+                    shift = shift.operand
+                if not isinstance(shift, ast.Constant) or type(shift.value) is not int or shift.value < 0:
+                    raise ValueError(f"Qlib 自定义因子的 Ref/Delta 位移必须为非负整数，禁止引用未来数据：{expression}")
+
+    @classmethod
+    def _gold_core_specs(cls, freq: QlibModelFrequency) -> list[QlibFactorSpec]:
+        bph = QLIB_BARS_PER_HOUR.get(freq, 0)
+        if bph > 0:
+            # 日内周期按每小时 K 线根数从 60 分钟口径等比换算
+            step_1d, step_3d, step_1w = 23 * bph, 68 * bph, 114 * bph
+            vol_scale = f"{math.sqrt(8760.0 * bph):.4f}"
+            vol_win = 24 * bph
+        else:
+            step_1d, step_3d, step_1w = 1, 3, 5
+            vol_scale = "19.1049"
+            vol_win = 20
         return [
             QlibFactorSpec(
                 name="return_1d",
@@ -146,17 +268,19 @@ class QlibFactorLibrary:
         ]
 
     @classmethod
-    def horizon_steps(cls, horizon: HoldingPeriod, freq: Literal["1h", "day"]) -> int:
+    def horizon_steps(cls, horizon: HoldingPeriod, freq: QlibModelFrequency) -> int:
         """返回目标持有期在给定数据频率下的前瞻步数。"""
-        table = cls._HORIZON_STEPS_1H if freq == "1h" else cls._HORIZON_STEPS_DAY
-        return table[horizon]
+        bph = QLIB_BARS_PER_HOUR.get(freq, 0)
+        if bph > 0:
+            return cls._HORIZON_STEPS_1H[horizon] * bph
+        return cls._HORIZON_STEPS_DAY[horizon]
 
     @classmethod
     def get_factors(
         cls,
         preset: QlibFactorPreset,
         *,
-        freq: Literal["1h", "day"],
+        freq: QlibModelFrequency,
         custom_expressions: dict[str, str] | None = None,
     ) -> list[QlibFactorSpec]:
         """根据预设名称与可选自定义表达式返回 Qlib 因子定义列表。"""
@@ -166,20 +290,23 @@ class QlibFactorLibrary:
             return cls._alpha158_lite_specs()
         if preset == "au9999_timing":
             return cls._au9999_timing_specs()
-        if not custom_expressions:
-            raise ValueError("custom 因子预设必须提供至少一个自定义表达式")
-        return [
+        specs = [
             QlibFactorSpec(name=name.strip(), expression=expr.strip(), description="用户自定义 Qlib 表达式因子")
-            for name, expr in custom_expressions.items()
+            for name, expr in (custom_expressions or {}).items()
             if name.strip() and expr.strip()
         ]
+        if not specs:
+            raise ValueError("custom 因子预设必须提供至少一个自定义表达式")
+        for spec in specs:
+            cls._validate_custom_expression(spec.expression)
+        return specs
 
     @classmethod
     def build_net_return_label_expression(
         cls,
         *,
         horizon: HoldingPeriod,
-        freq: Literal["1h", "day"],
+        freq: QlibModelFrequency,
         fee_rule: FeeRule,
         source_type: Literal["local_sqlite", "external_qlib"],
         spread_pct: float = 0.002,

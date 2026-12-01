@@ -15,10 +15,11 @@ import asyncio
 import json
 import sys
 from collections.abc import Sequence
-from typing import get_args
+from typing import Any, get_args
 
 from src.configs.settings import Settings
 from src.contracts.domains.market_bar import KLineSource
+from src.contracts.domains.qlib import QlibExecutionProfile, QlibModelFrequency
 from src.contracts.enums.trading import HoldingPeriod
 from src.contracts.exceptions import QlibDatasetError, QlibUnavailableError
 from src.contracts.schemas.qlib import (
@@ -29,7 +30,7 @@ from src.contracts.schemas.qlib import (
     QlibSignalRequest,
     QlibTrainRequest,
 )
-from src.runtime.dependencies import RuntimeDependencies
+from src.runtime.bootstrap import RuntimeBootstrap
 
 
 class QlibResearchCommand:
@@ -77,7 +78,7 @@ class QlibResearchCommand:
         p_factors.add_argument("--source", choices=["local_sqlite", "external_qlib"], default="local_sqlite")
         p_factors.add_argument("--provider-uri", default=None)
         p_factors.add_argument("--instruments", nargs="+", default=None)
-        p_factors.add_argument("--freq", choices=["1h", "day"], default="1h")
+        p_factors.add_argument("--freq", choices=get_args(QlibModelFrequency), default="1h")
         p_factors.add_argument("--horizon", default="1d")
         p_factors.add_argument("--preset", choices=preset_choices, default="gold_core")
         p_factors.add_argument("--label-mode", choices=["net", "gross"], default="net")
@@ -90,12 +91,12 @@ class QlibResearchCommand:
         p_train.add_argument("--source", choices=["local_sqlite", "external_qlib"], default="local_sqlite")
         p_train.add_argument("--provider-uri", default=None)
         p_train.add_argument("--instruments", nargs="+", default=None)
-        p_train.add_argument("--freq", choices=["1h", "day"], default="1h")
+        p_train.add_argument("--freq", choices=get_args(QlibModelFrequency), default="1h")
         p_train.add_argument("--model", choices=["lgb", "linear"], default="lgb")
         p_train.add_argument("--preset", choices=preset_choices, default="gold_core")
         p_train.add_argument("--label-mode", choices=["net", "gross"], default="net")
         p_train.add_argument("--expr", action="append", default=None, help="自定义表达式 name=expression，可重复")
-        p_train.add_argument("--horizons", nargs="+", default=["1d", "1w"])
+        p_train.add_argument("--horizons", nargs="+", default=None)
         p_train.add_argument("--window-mode", choices=["expanding", "rolling"], default="expanding")
         p_train.add_argument("--train-window-bars", type=int, default=None)
         p_train.add_argument("--step-bars", type=int, default=None)
@@ -104,45 +105,55 @@ class QlibResearchCommand:
         p_train.add_argument("--rounds", type=int, default=80)
         p_train.add_argument("--max-depth", type=int, default=4)
         p_train.add_argument("--num-leaves", type=int, default=12)
-        p_train.add_argument("--reg-alpha", type=float, default=1.0)
-        p_train.add_argument("--reg-lambda", type=float, default=5.0)
+        p_train.add_argument("--reg-alpha", type=float, default=0.0)
+        p_train.add_argument("--reg-lambda", type=float, default=1.0)
         p_train.add_argument("--confidence", type=float, default=0.9)
         p_train.add_argument("--spread-pct", type=float, default=0.002)
         p_train.add_argument("--output-model", default=None)
         p_train.add_argument("--start-time", default=None)
         p_train.add_argument("--end-time", default=None)
 
+        bt_fields = QlibBacktestRequest.model_fields
         p_bt = sub.add_parser("backtest", help="运行单标的 Au99.99 滚动样本外阈值择时回测")
-        p_bt.add_argument("--source", choices=["local_sqlite", "external_qlib"], default="local_sqlite")
-        p_bt.add_argument("--provider-uri", default=None)
-        p_bt.add_argument("--instrument", default="SGE-Au99.99")
-        p_bt.add_argument("--freq", choices=["1h", "day"], default="day")
-        p_bt.add_argument("--model", choices=["lgb", "linear"], default="lgb")
-        p_bt.add_argument("--preset", choices=preset_choices, default="au9999_timing")
-        p_bt.add_argument("--label-mode", choices=["net", "gross"], default="net")
+        p_bt.add_argument(
+            "--source", choices=["local_sqlite", "external_qlib"], default=bt_fields["source_type"].default
+        )
+        p_bt.add_argument("--provider-uri", default=bt_fields["provider_uri"].default)
+        p_bt.add_argument("--instrument", default=bt_fields["instrument"].default)
+        p_bt.add_argument("--freq", choices=get_args(QlibModelFrequency), default=bt_fields["freq"].default)
+        p_bt.add_argument("--model", choices=["lgb", "linear"], default=bt_fields["model_type"].default)
+        p_bt.add_argument("--preset", choices=preset_choices, default=bt_fields["factor_preset"].default)
+        p_bt.add_argument("--label-mode", choices=["net", "gross"], default=bt_fields["label_mode"].default)
         p_bt.add_argument("--expr", action="append", default=None)
-        p_bt.add_argument("--horizon", default="1d")
-        p_bt.add_argument("--window-mode", choices=["expanding", "rolling"], default="rolling")
-        p_bt.add_argument("--train-window-bars", type=int, default=750)
-        p_bt.add_argument("--step-bars", type=int, default=63)
+        p_bt.add_argument("--horizon", default=None)
+        p_bt.add_argument("--window-mode", choices=["expanding", "rolling"], default=bt_fields["window_mode"].default)
+        p_bt.add_argument("--train-window-bars", type=int, default=None)
+        p_bt.add_argument("--step-bars", type=int, default=None)
         p_bt.add_argument("--no-robust-zscore", action="store_true")
-        p_bt.add_argument("--buy-thresh", type=float, default=0.001)
-        p_bt.add_argument("--sell-thresh", type=float, default=-0.0005)
+        p_bt.add_argument("--buy-thresh", type=float, default=bt_fields["buy_thresh"].default)
+        p_bt.add_argument("--sell-thresh", type=float, default=bt_fields["sell_thresh"].default)
         p_bt.add_argument("--use-lcb-gate", action="store_true")
-        p_bt.add_argument("--trade-unit", type=float, default=10.0)
-        p_bt.add_argument("--open-cost", type=float, default=0.0003)
-        p_bt.add_argument("--close-cost", type=float, default=0.0003)
-        p_bt.add_argument("--limit-threshold", type=float, default=0.08)
-        p_bt.add_argument("--initial-cash", type=float, default=100000.0)
-        p_bt.add_argument("--start-time", default=None)
-        p_bt.add_argument("--end-time", default=None)
+        p_bt.add_argument(
+            "--execution-profile",
+            choices=get_args(QlibExecutionProfile),
+            default=None,
+            help="模拟执行口径：gold_accumulation、sge_spot 或 reference_spot（留空按标的自动适配）",
+        )
+        p_bt.add_argument("--trade-unit", type=float, default=bt_fields["trade_unit_grams"].default)
+        p_bt.add_argument("--open-cost", type=float, default=bt_fields["open_cost"].default)
+        p_bt.add_argument("--close-cost", type=float, default=bt_fields["close_cost"].default)
+        p_bt.add_argument("--limit-threshold", type=float, default=bt_fields["limit_threshold"].default)
+        p_bt.add_argument("--spread-pct", type=float, default=bt_fields["spread_pct"].default)
+        p_bt.add_argument("--initial-cash", type=float, default=bt_fields["initial_cash"].default)
+        p_bt.add_argument("--start-time", default=bt_fields["start_time"].default)
+        p_bt.add_argument("--end-time", default=bt_fields["end_time"].default)
 
         p_sig = sub.add_parser("signal", help="生成最新盘前择时信号（可选推送人工复核队列）")
         p_sig.add_argument("--source", choices=["local_sqlite", "external_qlib"], default="local_sqlite")
         p_sig.add_argument("--provider-uri", default=None)
         p_sig.add_argument("--model-dir", default=None)
         p_sig.add_argument("--instrument", default="SGE-Au99.99")
-        p_sig.add_argument("--freq", choices=["1h", "day"], default="day")
+        p_sig.add_argument("--freq", choices=get_args(QlibModelFrequency), default="day")
         p_sig.add_argument("--horizon", default="1d")
         p_sig.add_argument("--buy-thresh", type=float, default=None)
         p_sig.add_argument("--sell-thresh", type=float, default=None)
@@ -158,6 +169,9 @@ class QlibResearchCommand:
     def run(cls, argv: Sequence[str] | None = None, *, settings: Settings | None = None) -> int:
         """执行指定 Qlib 子命令并输出格式化 JSON。"""
         args = cls.build_parser().parse_args(list(argv) if argv is not None else None)
+        RuntimeBootstrap.prepare_native_runtime()
+        from src.runtime.dependencies import RuntimeDependencies
+
         resolved = settings or Settings(timesfm_enabled=False, news_enabled=False, live_quotes_enabled=False)
         runtime = RuntimeDependencies(resolved)
         try:
@@ -191,6 +205,7 @@ class QlibResearchCommand:
                 )
                 payload = runtime.qlib_research.evaluate_factors(req).model_dump(mode="json")
             elif args.command == "train":
+                default_horizons = ["1d"] if args.freq.endswith("min") else ["1d", "1w"]
                 req = QlibTrainRequest(
                     experiment_name=args.experiment_name,
                     source_type=args.source,
@@ -201,7 +216,7 @@ class QlibResearchCommand:
                     factor_preset=args.preset,
                     label_mode=args.label_mode,
                     custom_expressions=cls._parse_custom_expressions(args.expr),
-                    horizons=[HoldingPeriod(h) for h in args.horizons],
+                    horizons=[HoldingPeriod(h) for h in (args.horizons or default_horizons)],
                     window_mode=args.window_mode,
                     train_window_bars=args.train_window_bars,
                     step_bars=args.step_bars,
@@ -214,12 +229,21 @@ class QlibResearchCommand:
                     lgb_reg_lambda=args.reg_lambda,
                     confidence_level=args.confidence,
                     spread_pct=args.spread_pct,
-                    output_model_dir=args.output_model,
+                    output_model_dir=args.output_model or str(runtime.default_model_output_dir("qlib")),
                     start_time=args.start_time,
                     end_time=args.end_time,
                 )
                 payload = runtime.qlib_research.train_and_record(req).model_dump(mode="json")
             elif args.command == "backtest":
+                train_window = args.train_window_bars
+                if train_window is None and not args.freq.endswith("min"):
+                    train_window = QlibBacktestRequest.model_fields["train_window_bars"].default
+                step_bars = args.step_bars
+                if step_bars is None and not args.freq.endswith("min"):
+                    step_bars = QlibBacktestRequest.model_fields["step_bars"].default
+                extra_kwargs: dict[str, Any] = (
+                    {"execution_profile": args.execution_profile} if args.execution_profile is not None else {}
+                )
                 req = QlibBacktestRequest(
                     source_type=args.source,
                     provider_uri=args.provider_uri,
@@ -229,10 +253,10 @@ class QlibResearchCommand:
                     factor_preset=args.preset,
                     label_mode=args.label_mode,
                     custom_expressions=cls._parse_custom_expressions(args.expr),
-                    horizon=HoldingPeriod(args.horizon),
+                    horizon=HoldingPeriod(args.horizon or "1d"),
                     window_mode=args.window_mode,
-                    train_window_bars=args.train_window_bars,
-                    step_bars=args.step_bars,
+                    train_window_bars=train_window,
+                    step_bars=step_bars,
                     use_robust_zscore=not args.no_robust_zscore,
                     buy_thresh=args.buy_thresh,
                     sell_thresh=args.sell_thresh,
@@ -241,9 +265,11 @@ class QlibResearchCommand:
                     open_cost=args.open_cost,
                     close_cost=args.close_cost,
                     limit_threshold=args.limit_threshold,
+                    spread_pct=args.spread_pct,
                     initial_cash=args.initial_cash,
                     start_time=args.start_time,
                     end_time=args.end_time,
+                    **extra_kwargs,
                 )
                 payload = runtime.qlib_backtest.run_backtest(req).model_dump(mode="json")
             elif args.command == "signal":

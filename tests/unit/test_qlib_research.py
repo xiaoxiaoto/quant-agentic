@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Event, Thread
 from typing import Any
 
 import numpy as np
@@ -10,14 +11,15 @@ import pytest
 from src.agents.qlib import QlibAgent
 from src.contracts.domains.feature import FeatureSet
 from src.contracts.domains.product import FeeRule
-from src.contracts.enums.trading import HoldingPeriod
+from src.contracts.domains.quote import QuoteRaw
+from src.contracts.enums.trading import DataQualityState, HoldingPeriod
 from src.contracts.exceptions import QlibUnavailableError
-from src.contracts.schemas.qlib import QlibFactorEvaluateRequest, QlibTrainRequest
+from src.contracts.schemas.qlib import QlibExportRequest, QlibFactorEvaluateRequest, QlibTrainRequest
 from src.repositories.quote import QuoteRepository
 from src.services.market.session_calendar import SessionCalendar
-from src.services.qlib.data_exporter import QlibDataExporter
+from src.services.qlib.dataset_builder import QlibDatasetBuilder
 from src.services.qlib.factor_library import QlibFactorLibrary
-from src.services.qlib.research_service import QlibResearchService
+from src.services.qlib.pipeline_service import QlibPipelineService
 from src.services.qlib.runtime_bridge import QlibRuntimeBridge
 
 
@@ -41,7 +43,7 @@ class _UnavailableBridge(QlibRuntimeBridge):
     def get_version(self) -> str | None:
         return None
 
-    def fetch_features(self, **_kwargs: Any) -> Any:
+    def fetch_calendar(self, **_kwargs: Any) -> list[datetime]:
         raise QlibUnavailableError("未安装可选依赖 pyqlib")
 
 
@@ -57,6 +59,10 @@ class _FakeQlibBridge(QlibRuntimeBridge):
 
     def get_version(self) -> str | None:
         return "0.9.6-mock"
+
+    def fetch_calendar(self, **_kwargs: Any) -> list[datetime]:
+        start = datetime(2026, 1, 1, tzinfo=UTC)
+        return [start + timedelta(hours=i * 6) for i in range(self._n_rows)]
 
     def fetch_features(
         self,
@@ -117,7 +123,7 @@ def test_factor_library_and_fee_adjusted_labels() -> None:
     ext_label = QlibFactorLibrary.build_net_return_label_expression(
         horizon=HoldingPeriod.D1, freq="day", fee_rule=fee, source_type="external_qlib", spread_pct=0.002
     )
-    assert "Ref($bid, -24)" in local_label
+    assert "Ref($bid, -23)" in local_label
     assert "$ask" in local_label
     assert "Ref($close, -1)" in ext_label
     assert "$close" in ext_label
@@ -127,8 +133,8 @@ def test_research_service_graceful_degradation_when_pyqlib_missing(tmp_path: Pat
     """未安装 pyqlib 时状态查询应返回 false，触发因子评估应抛出 QlibUnavailableError。"""
     ds_dir = _prepare_mock_dataset_dir(tmp_path)
     repo = QuoteRepository(storage_dir=tmp_path / "quotes", database_path=tmp_path / "test.sqlite3")
-    service = QlibResearchService(
-        exporter=QlibDataExporter(quotes=repo, calendar=SessionCalendar()),
+    service = QlibPipelineService(
+        exporter=QlibDatasetBuilder(quotes=repo, calendar=SessionCalendar()),
         bridge=_UnavailableBridge(),
         provider_uri=ds_dir,
         experiment_dir=tmp_path / "exps",
@@ -146,8 +152,8 @@ def test_research_service_evaluate_and_train_with_artifact_export(tmp_path: Path
     """模拟 Qlib 引擎下应完整跑通因子评估、Walk-Forward 训练、实验登记与 QlibAgent 加载推理。"""
     ds_dir = _prepare_mock_dataset_dir(tmp_path)
     repo = QuoteRepository(storage_dir=tmp_path / "quotes", database_path=tmp_path / "test.sqlite3")
-    service = QlibResearchService(
-        exporter=QlibDataExporter(quotes=repo, calendar=SessionCalendar()),
+    service = QlibPipelineService(
+        exporter=QlibDatasetBuilder(quotes=repo, calendar=SessionCalendar()),
         bridge=_FakeQlibBridge(n_rows=240),
         provider_uri=ds_dir,
         experiment_dir=tmp_path / "exps",
@@ -178,7 +184,7 @@ def test_research_service_evaluate_and_train_with_artifact_export(tmp_path: Path
     )
     assert train_report.experiment.serving_compatible is True
     assert train_report.experiment.qlib_recorder_id == "rec_mock_001"
-    assert train_report.sample_counts["1d"] == 240
+    assert train_report.sample_counts["1d"] == 217
     assert len(train_report.walk_forward_folds["1d"]) >= 1
     assert train_report.trained_model_info is not None
 
@@ -208,3 +214,148 @@ def test_research_service_evaluate_and_train_with_artifact_export(tmp_path: Path
     )
     assert pred.model_version == "qlib_v1"
     assert pred.is_calibrated is True
+
+
+def test_export_dataset_coordinates_bridge_lock_and_invalidate(tmp_path: Path) -> None:
+    """export_dataset 应在 QlibRuntimeBridge 锁保护下完成目录切换并同步失效缓存。"""
+    repo = QuoteRepository(storage_dir=tmp_path / "quotes", database_path=tmp_path / "test.sqlite3")
+    monday = datetime(2026, 11, 23, 2, 0, tzinfo=UTC)
+    for i in range(4):
+        dt = monday + timedelta(hours=i)
+        repo.save_quote(
+            QuoteRaw(
+                quote_id=f"q_lock_{i}",
+                source_id="CMBC",
+                product_code="GOLD_ACCUMULATION",
+                bid_price=610.0 + i,
+                ask_price=611.0 + i,
+                quote_at=dt,
+                received_at=dt,
+                available_at=dt,
+                is_tradable=True,
+                is_synthetic=False,
+                payload_hash=f"hash_lock_{i}",
+                quality_state=DataQualityState.NORMAL,
+            )
+        )
+
+    out_dir = tmp_path / "qlib_locked"
+    bridge = _FakeQlibBridge(n_rows=10)
+    bridge._initialized_key = (str(out_dir.resolve()), "cn", "")
+    service = QlibPipelineService(
+        exporter=QlibDatasetBuilder(quotes=repo, calendar=SessionCalendar()),
+        bridge=bridge,
+        provider_uri=out_dir,
+        experiment_dir=tmp_path / "exps",
+        fee_rule=FeeRule(),
+    )
+
+    export_finished = Event()
+    errors: list[Exception] = []
+
+    def _run_export() -> None:
+        try:
+            service.export_dataset(
+                QlibExportRequest(source_mode="quotes", instruments=["GOLD_ACCUMULATION"], freq="1h"),
+                target_dir=out_dir,
+            )
+        except Exception as exc:  # pragma: no cover - 失败路径断言
+            errors.append(exc)
+        finally:
+            export_finished.set()
+
+    # 先持有 bridge 锁，确认 export_dataset 在切换目录前被互斥阻塞，释放后立即完成切换并失效缓存
+    with bridge.dataset_lock():
+        worker = Thread(target=_run_export)
+        worker.start()
+        assert export_finished.wait(timeout=0.15) is False
+    worker.join(timeout=5.0)
+
+    assert export_finished.is_set()
+    assert errors == []
+    assert bridge._initialized_key is None
+    assert (out_dir / "dataset_manifest.json").exists()
+
+
+@pytest.mark.parametrize("expression", ["Ref($close,-1)", "Mean(Delta($close, -2), 5)", "Ref($close, 0-1)"])
+def test_custom_factor_rejects_future_dependencies(expression: str) -> None:
+    with pytest.raises(ValueError, match="禁止引用未来数据"):
+        QlibFactorLibrary.get_factors("custom", freq="day", custom_expressions={"forward": expression})
+    valid = QlibFactorLibrary.get_factors(
+        "custom", freq="day", custom_expressions={"lagged": "Mean($close / Ref($close, 1) - 1, 5)"}
+    )
+    assert valid[0].name == "lagged"
+
+
+@pytest.mark.parametrize(
+    ("freq", "start_time", "end_time", "expected_start", "expected_end"),
+    [
+        ("day", "2026-11-01T08:00:00+08:00", "2026-11-02T08:00:00+08:00", "2026-11-01 00:00:00", "2026-11-02 00:00:00"),
+        ("day", "2026-11-01", "2026-11-02", "2026-11-01", "2026-11-02"),
+        ("day", "   ", None, None, None),
+        ("1h", "2026-11-01T08:00:00+08:00", "2026-11-02T08:00:00+08:00", "2026-11-01 00:00:00", "2026-11-01 23:00:00"),
+        ("1h", "2026-11-01", "2026-11-01", "2026-11-01 00:00:00", "2026-11-01 23:00:00"),
+        ("5min", "2026-11-01T08:00:00+08:00", "2026-11-01", "2026-11-01 00:00:00", "2026-11-01 23:55:00"),
+        ("5min", "2026-11-01T00:00:00Z", "2026-11-01T10:00:00+08:00", "2026-11-01 00:00:00", "2026-11-01 01:55:00"),
+    ],
+)
+def test_fetch_labeled_features_normalizes_timezone_and_date_bounds(
+    tmp_path: Path,
+    freq: str,
+    start_time: str | None,
+    end_time: str | None,
+    expected_start: str | None,
+    expected_end: str | None,
+) -> None:
+    """_fetch_labeled_features 应对全周期统一归一化起止时间为无时区 UTC 字符串。"""
+    recorded_calendar: list[tuple[str | None, str | None]] = []
+    recorded_features: list[tuple[str | None, str | None]] = []
+
+    class _SpyBridge(_FakeQlibBridge):
+        def fetch_calendar(self, **kwargs: Any) -> list[datetime]:
+            recorded_calendar.append((kwargs.get("start_time"), kwargs.get("end_time")))
+            return super().fetch_calendar(**kwargs)
+
+        def fetch_features(
+            self,
+            *,
+            provider_uri: Path,
+            instruments: list[str],
+            expressions: list[str],
+            freq: str,
+            start_time: str | None = None,
+            end_time: str | None = None,
+            experiment_dir: Path | None = None,
+        ) -> Any:
+            recorded_features.append((start_time, end_time))
+            return super().fetch_features(
+                provider_uri=provider_uri,
+                instruments=instruments,
+                expressions=expressions,
+                freq=freq,
+                start_time=start_time,
+                end_time=end_time,
+                experiment_dir=experiment_dir,
+            )
+
+    ds_dir = _prepare_mock_dataset_dir(tmp_path)
+    repo = QuoteRepository(storage_dir=tmp_path / "quotes", database_path=tmp_path / "test.sqlite3")
+    service = QlibPipelineService(
+        exporter=QlibDatasetBuilder(quotes=repo, calendar=SessionCalendar()),
+        bridge=_SpyBridge(n_rows=40),
+        provider_uri=ds_dir,
+        experiment_dir=tmp_path / "exps",
+        fee_rule=FeeRule(),
+    )
+
+    service._fetch_labeled_features(
+        provider_uri=ds_dir,
+        instruments=["CMBC-JCJ"],
+        expressions=["$open", "$close", "Ref($close, -1) / $close - 1"],
+        freq=freq,  # type: ignore[arg-type]
+        horizon=HoldingPeriod.H1,
+        start_time=start_time,
+        end_time=end_time,
+    )
+    assert recorded_calendar == [(expected_start, expected_end)]
+    assert recorded_features == [(expected_start, expected_end)]

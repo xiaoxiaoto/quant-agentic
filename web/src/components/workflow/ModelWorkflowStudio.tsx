@@ -1,7 +1,10 @@
-import { AlertTriangle, Cpu, Layers, Play, RefreshCw, RotateCcw, Square } from "lucide-react";
+import { AlertTriangle, BrainCircuit, Cpu, Layers, Play, RefreshCw, RotateCcw, Square } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../../api/client";
 import type {
+  LightGBMSamplesReport,
+  LightGBMTrainReport,
+  ModelStatusResponse,
   QlibExperimentRecord,
   QlibExportReport,
   QlibStatusResponse,
@@ -12,16 +15,25 @@ import type {
   TimesFMTrainReport,
 } from "../../api/types";
 import { ExperimentsDrawer } from "./ExperimentsDrawer";
+import { executeWorkflowNode, type WorkflowNodeOverrides } from "./executors";
+import { KronosWorkflow } from "./KronosWorkflow";
 import { NodeInspectorPanel } from "./NodeInspectorPanel";
 import { WorkflowCanvas } from "./WorkflowCanvas";
 import {
+  LIGHTGBM_EDGE_DEFS,
+  LIGHTGBM_NODE_DEFS,
   QLIB_EDGE_DEFS,
+  QLIB_MODEL_FREQS,
   QLIB_NODE_DEFS,
   TIMESFM_EDGE_DEFS,
   TIMESFM_NODE_DEFS,
+  applyQlibResearchPreset,
+  createInitialLightGBMParams,
   createInitialNodeRuntime,
   createInitialQlibParams,
   createInitialTimesFMParams,
+  generateVersionedModelDir,
+  type LightGBMNodeParamsMap,
   type QlibNodeParamsMap,
   type TimesFMNodeParamsMap,
   type WorkflowNodeRuntime,
@@ -38,24 +50,30 @@ function buildInitialRuntimes(ids: string[]): Record<string, WorkflowNodeRuntime
 }
 
 export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
+  const [kronosActive, setKronosActive] = useState(false);
+  const [kronosBusy, setKronosBusy] = useState(false);
   const [pipeline, setPipeline] = useState<WorkflowPipelineId>("timesfm");
   const [selectedByPipeline, setSelectedByPipeline] = useState<Record<WorkflowPipelineId, string>>({
     timesfm: "prepare",
     qlib: "export",
+    lightgbm: "samples",
   });
 
   const [timesfmStatus, setTimesfmStatus] = useState<TimesFMStatusResponse | null>(null);
   const [qlibStatus, setQlibStatus] = useState<QlibStatusResponse | null>(null);
+  const [modelStatus, setModelStatus] = useState<ModelStatusResponse | null>(null);
   const [timesfmExperiments, setTimesfmExperiments] = useState<TimesFMExperimentRecord[]>([]);
   const [qlibExperiments, setQlibExperiments] = useState<QlibExperimentRecord[]>([]);
   const [loadingStatus, setLoadingStatus] = useState(false);
   const [metadataErrors, setMetadataErrors] = useState<Record<WorkflowPipelineId, string | null>>({
     timesfm: null,
     qlib: null,
+    lightgbm: null,
   });
 
   const [timesfmParams, setTimesfmParams] = useState<TimesFMNodeParamsMap>(createInitialTimesFMParams);
   const [qlibParams, setQlibParams] = useState<QlibNodeParamsMap>(createInitialQlibParams);
+  const [lightgbmParams, setLightgbmParams] = useState<LightGBMNodeParamsMap>(createInitialLightGBMParams);
 
   const [timesfmRuntimes, setTimesfmRuntimes] = useState<Record<string, WorkflowNodeRuntime>>(() =>
     buildInitialRuntimes(TIMESFM_NODE_DEFS.map((n) => n.id))
@@ -63,17 +81,46 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
   const [qlibRuntimes, setQlibRuntimes] = useState<Record<string, WorkflowNodeRuntime>>(() =>
     buildInitialRuntimes(QLIB_NODE_DEFS.map((n) => n.id))
   );
+  const [lightgbmRuntimes, setLightgbmRuntimes] = useState<Record<string, WorkflowNodeRuntime>>(() =>
+    buildInitialRuntimes(LIGHTGBM_NODE_DEFS.map((n) => n.id))
+  );
 
   const [runningPipeline, setRunningPipeline] = useState(false);
+  const [stoppingPipeline, setStoppingPipeline] = useState(false);
   const [runningNodeId, setRunningNodeId] = useState<string | null>(null);
+  const runningLockRef = useRef(false);
   const stopRequestedRef = useRef(false);
+  const unmountedRef = useRef(false);
   const metadataAbortRef = useRef<AbortController | null>(null);
   const metadataSeqRef = useRef(0);
   const runtimesByPipelineRef = useRef({
     timesfm: timesfmRuntimes,
     qlib: qlibRuntimes,
+    lightgbm: lightgbmRuntimes,
   });
-  runtimesByPipelineRef.current = { timesfm: timesfmRuntimes, qlib: qlibRuntimes };
+  runtimesByPipelineRef.current = {
+    timesfm: timesfmRuntimes,
+    qlib: qlibRuntimes,
+    lightgbm: lightgbmRuntimes,
+  };
+  const paramsByPipelineRef = useRef({
+    timesfm: timesfmParams,
+    qlib: qlibParams,
+    lightgbm: lightgbmParams,
+  });
+  paramsByPipelineRef.current = {
+    timesfm: timesfmParams,
+    qlib: qlibParams,
+    lightgbm: lightgbmParams,
+  };
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      stopRequestedRef.current = true;
+    };
+  }, []);
 
   const refreshMetadata = useCallback(async (target: WorkflowPipelineId) => {
     metadataAbortRef.current?.abort();
@@ -92,7 +139,7 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
         if (controller.signal.aborted || seq !== metadataSeqRef.current) return;
         setTimesfmStatus(status);
         setTimesfmExperiments(expRes.experiments);
-      } else {
+      } else if (target === "qlib") {
         const [status, expRes] = await Promise.all([
           api.getQlibStatus(controller.signal),
           api.listQlibExperiments(20, controller.signal),
@@ -100,6 +147,10 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
         if (controller.signal.aborted || seq !== metadataSeqRef.current) return;
         setQlibStatus(status);
         setQlibExperiments(expRes.experiments);
+      } else {
+        const status = await api.getModelStatus(controller.signal);
+        if (controller.signal.aborted || seq !== metadataSeqRef.current) return;
+        setModelStatus(status);
       }
     } catch (err) {
       if (controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
@@ -123,9 +174,12 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
     };
   }, [pipeline, refreshMetadata]);
 
-  const nodeDefs = pipeline === "timesfm" ? TIMESFM_NODE_DEFS : QLIB_NODE_DEFS;
-  const edgeDefs = pipeline === "timesfm" ? TIMESFM_EDGE_DEFS : QLIB_EDGE_DEFS;
-  const runtimes = pipeline === "timesfm" ? timesfmRuntimes : qlibRuntimes;
+  const nodeDefs =
+    pipeline === "timesfm" ? TIMESFM_NODE_DEFS : pipeline === "qlib" ? QLIB_NODE_DEFS : LIGHTGBM_NODE_DEFS;
+  const edgeDefs =
+    pipeline === "timesfm" ? TIMESFM_EDGE_DEFS : pipeline === "qlib" ? QLIB_EDGE_DEFS : LIGHTGBM_EDGE_DEFS;
+  const runtimes =
+    pipeline === "timesfm" ? timesfmRuntimes : pipeline === "qlib" ? qlibRuntimes : lightgbmRuntimes;
   const selectedNodeId = selectedByPipeline[pipeline];
   const selectedNodeDef = useMemo(
     () => nodeDefs.find((d) => d.id === selectedNodeId) ?? nodeDefs[0],
@@ -142,17 +196,30 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
         run_id: trainOut?.experiment.run_id ?? timesfmExperiments[0]?.run_id ?? null,
       };
     }
-    const exportOut = qlibRuntimes.export?.output as QlibExportReport | null;
-    const trainOut = qlibRuntimes.train?.output as QlibTrainReport | null;
+    if (pipeline === "qlib") {
+      const exportOut = qlibRuntimes.export?.output as QlibExportReport | null;
+      const trainOut = qlibRuntimes.train?.output as QlibTrainReport | null;
+      return {
+        provider_uri: exportOut?.manifest.provider_uri ?? qlibStatus?.local_dataset?.provider_uri ?? null,
+        model_dir: trainOut?.experiment.model_output_dir ?? qlibStatus?.active_model_dir ?? null,
+      };
+    }
+    const samplesOut = lightgbmRuntimes.samples?.output as LightGBMSamplesReport | null;
+    const trainOut = lightgbmRuntimes.train?.output as LightGBMTrainReport | null;
     return {
-      provider_uri: exportOut?.manifest.provider_uri ?? qlibStatus?.local_dataset?.provider_uri ?? null,
-      model_dir: trainOut?.experiment.model_output_dir ?? qlibStatus?.active_model_dir ?? null,
+      samples_path: samplesOut?.samples_output_path ?? null,
+      model_dir: trainOut?.model_output_dir ?? null,
     };
-  }, [pipeline, timesfmRuntimes, qlibRuntimes, timesfmStatus, qlibStatus, timesfmExperiments]);
+  }, [pipeline, timesfmRuntimes, qlibRuntimes, lightgbmRuntimes, timesfmStatus, qlibStatus, timesfmExperiments]);
 
   const setNodeRuntime = useCallback(
     (targetPipeline: WorkflowPipelineId, nodeId: string, patch: Partial<WorkflowNodeRuntime>) => {
-      const setter = targetPipeline === "timesfm" ? setTimesfmRuntimes : setQlibRuntimes;
+      const setter =
+        targetPipeline === "timesfm"
+          ? setTimesfmRuntimes
+          : targetPipeline === "qlib"
+            ? setQlibRuntimes
+            : setLightgbmRuntimes;
       setter((prev) => ({
         ...prev,
         [nodeId]: { ...(prev[nodeId] ?? createInitialNodeRuntime()), ...patch },
@@ -165,7 +232,7 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
     async (
       targetPipeline: WorkflowPipelineId,
       nodeId: string,
-      overrides?: { dataset_dir?: string; run_id?: string; provider_uri?: string; model_dir?: string }
+      overrides?: WorkflowNodeOverrides
     ): Promise<unknown> => {
       const started = performance.now();
       setRunningNodeId(nodeId);
@@ -173,154 +240,143 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
       setNodeRuntime(targetPipeline, nodeId, { status: "running", error: null });
 
       try {
-        let result: unknown;
-        if (targetPipeline === "timesfm") {
-          if (nodeId === "prepare") {
-            result = await api.prepareTimesfm(timesfmParams.prepare);
-          } else if (nodeId === "train") {
-            const prepareOut = timesfmRuntimes.prepare?.output as TimesFMPrepareReport | null;
-            const datasetDir =
-              timesfmParams.train.dataset_dir ?? overrides?.dataset_dir ?? prepareOut?.manifest.dataset_dir;
-            result = await api.trainTimesfm({
-              ...timesfmParams.train,
-              dataset_dir: datasetDir,
-            });
-          } else if (nodeId === "backtest") {
-            const trainOut = timesfmRuntimes.train?.output as TimesFMTrainReport | null;
-            const runId = timesfmParams.backtest.run_id ?? overrides?.run_id ?? trainOut?.experiment.run_id;
-            result = await api.backtestTimesfm({
-              ...timesfmParams.backtest,
-              run_id: runId,
-            });
-          } else if (nodeId === "export") {
-            const trainOut = timesfmRuntimes.train?.output as TimesFMTrainReport | null;
-            const runId = timesfmParams.export.run_id ?? overrides?.run_id ?? trainOut?.experiment.run_id;
-            result = await api.exportTimesfm({
-              ...timesfmParams.export,
-              run_id: runId,
-            });
-          }
-        } else {
-          if (nodeId === "export") {
-            result = await api.exportQlib(qlibParams.export);
-          } else if (nodeId === "factors") {
-            const exportOut = qlibRuntimes.export?.output as QlibExportReport | null;
-            const providerUri =
-              qlibParams.factors.provider_uri ?? overrides?.provider_uri ?? exportOut?.manifest.provider_uri;
-            result = await api.evaluateQlibFactors({
-              ...qlibParams.factors,
-              provider_uri: providerUri,
-            });
-          } else if (nodeId === "train") {
-            const exportOut = qlibRuntimes.export?.output as QlibExportReport | null;
-            const providerUri =
-              qlibParams.train.provider_uri ?? overrides?.provider_uri ?? exportOut?.manifest.provider_uri;
-            result = await api.trainQlib({
-              ...qlibParams.train,
-              provider_uri: providerUri,
-            });
-          } else if (nodeId === "backtest") {
-            const exportOut = qlibRuntimes.export?.output as QlibExportReport | null;
-            const providerUri =
-              qlibParams.backtest.provider_uri ?? overrides?.provider_uri ?? exportOut?.manifest.provider_uri;
-            result = await api.backtestQlib({
-              ...qlibParams.backtest,
-              provider_uri: providerUri,
-            });
-          } else if (nodeId === "signal") {
-            const exportOut = qlibRuntimes.export?.output as QlibExportReport | null;
-            const trainOut = qlibRuntimes.train?.output as QlibTrainReport | null;
-            const providerUri =
-              qlibParams.signal.provider_uri ?? overrides?.provider_uri ?? exportOut?.manifest.provider_uri;
-            const modelDir =
-              qlibParams.signal.model_dir ?? overrides?.model_dir ?? trainOut?.experiment.model_output_dir ?? undefined;
-            result = await api.generateQlibSignal({
-              ...qlibParams.signal,
-              provider_uri: providerUri,
-              model_dir: modelDir,
-            });
-          }
-        }
+        const result = await executeWorkflowNode({
+          pipeline: targetPipeline,
+          nodeId,
+          params: paramsByPipelineRef.current,
+          runtimes: runtimesByPipelineRef.current,
+          overrides,
+        });
 
         const durationMs = Math.round(performance.now() - started);
-        setNodeRuntime(targetPipeline, nodeId, {
-          status: "success",
-          output: result,
-          error: null,
-          durationMs,
-          updatedAt: new Date().toISOString(),
-        });
+        if (!unmountedRef.current) {
+          setNodeRuntime(targetPipeline, nodeId, {
+            status: "success",
+            output: result,
+            error: null,
+            durationMs,
+            updatedAt: new Date().toISOString(),
+          });
+          // 导出/训练写入新模型目录成功后自动滚动下一版本号，避免重复运行报目录已存在
+          if (targetPipeline === "timesfm" && nodeId === "export") {
+            setTimesfmParams((prev) => ({
+              ...prev,
+              export: { ...prev.export, output_model_dir: generateVersionedModelDir("timesfm") },
+            }));
+          } else if (targetPipeline === "qlib" && nodeId === "train") {
+            setQlibParams((prev) => ({
+              ...prev,
+              train: { ...prev.train, output_model_dir: generateVersionedModelDir("qlib") },
+            }));
+          } else if (targetPipeline === "lightgbm" && nodeId === "train") {
+            setLightgbmParams((prev) => ({
+              ...prev,
+              train: { ...prev.train, output_model_dir: generateVersionedModelDir("lightgbm") },
+            }));
+          }
+        }
         return result;
       } catch (err) {
         const message = err instanceof Error ? err.message : "节点执行失败";
         const durationMs = Math.round(performance.now() - started);
-        setNodeRuntime(targetPipeline, nodeId, {
-          status: "error",
-          error: message,
-          durationMs,
-          updatedAt: new Date().toISOString(),
-        });
+        if (!unmountedRef.current) {
+          setNodeRuntime(targetPipeline, nodeId, {
+            status: "error",
+            error: message,
+            durationMs,
+            updatedAt: new Date().toISOString(),
+          });
+        }
         throw err;
       } finally {
-        setRunningNodeId(null);
+        if (!unmountedRef.current) {
+          setRunningNodeId(null);
+        }
       }
     },
-    [timesfmParams, qlibParams, timesfmRuntimes, qlibRuntimes, setNodeRuntime]
+    [setNodeRuntime]
   );
 
   const handleRunSingleNode = useCallback(
     async (nodeId: string) => {
-      if (runningPipeline || runningNodeId !== null) return;
-      const validationError = validateWorkflowNodeParams(pipeline, nodeId, timesfmParams, qlibParams);
+      if (runningLockRef.current) return;
+      const latestParams = paramsByPipelineRef.current;
+      const validationError = validateWorkflowNodeParams(
+        pipeline,
+        nodeId,
+        latestParams.timesfm,
+        latestParams.qlib,
+        latestParams.lightgbm
+      );
       if (validationError) {
+        setSelectedByPipeline((prev) => ({ ...prev, [pipeline]: nodeId }));
         onNotify("error", validationError);
         return;
       }
       const def = nodeDefs.find((n) => n.id === nodeId);
+      runningLockRef.current = true;
       try {
         await executeNode(pipeline, nodeId);
-        onNotify("ok", `节点「${def?.title ?? nodeId}」执行完成`);
-        void refreshMetadata(pipeline);
+        if (!unmountedRef.current) {
+          onNotify("ok", `节点「${def?.title ?? nodeId}」执行完成`);
+          void refreshMetadata(pipeline);
+        }
       } catch (err) {
-        onNotify("error", err instanceof Error ? err.message : "节点执行失败");
+        if (!unmountedRef.current) {
+          onNotify("error", err instanceof Error ? err.message : "节点执行失败");
+        }
+      } finally {
+        runningLockRef.current = false;
       }
     },
-    [
-      runningPipeline,
-      runningNodeId,
-      pipeline,
-      timesfmParams,
-      qlibParams,
-      nodeDefs,
-      executeNode,
-      onNotify,
-      refreshMetadata,
-    ]
+    [pipeline, nodeDefs, executeNode, onNotify, refreshMetadata]
   );
 
   const handleRunAllNodes = useCallback(async () => {
-    if (runningPipeline || runningNodeId !== null) return;
-    const orderedIds = nodeDefs.map((n) => n.id);
+    if (runningLockRef.current) return;
+
     const activeRuntimes = runtimesByPipelineRef.current[pipeline];
+    const latestParams = paramsByPipelineRef.current;
+    const exportEnabled = activeRuntimes.export?.enabled ?? true;
+    const researchFrequency = exportEnabled ? latestParams.qlib.export.freq : latestParams.qlib.backtest.freq;
+    const instruments = exportEnabled ? latestParams.qlib.export.instruments : [latestParams.qlib.backtest.instrument];
+    const intradayExperiment = pipeline === "qlib" && (
+      (researchFrequency ?? "").endsWith("min") ||
+      (researchFrequency === "1h" && instruments?.length === 1 && instruments[0] === "WG-XAUUSD")
+    );
+    const orderedIds = nodeDefs.map((n) => n.id).filter((id) => !intradayExperiment || id !== "signal");
     for (const id of orderedIds) {
       if (!(activeRuntimes[id]?.enabled ?? true)) continue;
-      const validationError = validateWorkflowNodeParams(pipeline, id, timesfmParams, qlibParams);
+      const validationError = validateWorkflowNodeParams(
+        pipeline,
+        id,
+        latestParams.timesfm,
+        latestParams.qlib,
+        latestParams.lightgbm
+      );
       if (validationError) {
         const def = nodeDefs.find((n) => n.id === id);
+        setSelectedByPipeline((prev) => ({ ...prev, [pipeline]: id }));
         onNotify("error", `节点「${def?.title ?? id}」参数无效：${validationError}`);
         return;
       }
     }
 
+    if (intradayExperiment) setNodeRuntime("qlib", "signal", { status: "skipped", error: null, output: null });
+
+    runningLockRef.current = true;
     stopRequestedRef.current = false;
+    setStoppingPipeline(false);
     setRunningPipeline(true);
 
-    const context: { dataset_dir?: string; run_id?: string; provider_uri?: string; model_dir?: string } = {};
+    const context: WorkflowNodeOverrides = {};
 
     try {
       for (const id of orderedIds) {
-        if (stopRequestedRef.current) {
-          onNotify("ok", "已按请求停止后续节点执行");
+        if (stopRequestedRef.current || unmountedRef.current) {
+          if (!unmountedRef.current) {
+            onNotify("ok", "已按请求停止后续节点执行");
+          }
           break;
         }
         const latestRuntimes = runtimesByPipelineRef.current[pipeline];
@@ -335,41 +391,52 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
           } else if (id === "train" && out) {
             context.run_id = (out as TimesFMTrainReport).experiment.run_id;
           }
-        } else {
+        } else if (pipeline === "qlib") {
           if (id === "export" && out) {
-            context.provider_uri = (out as QlibExportReport).manifest.provider_uri;
+            context.qlib_export = out as QlibExportReport;
+            context.provider_uri = context.qlib_export.manifest.provider_uri;
           } else if (id === "train" && out) {
             const dir = (out as QlibTrainReport).experiment.model_output_dir;
             if (dir) context.model_dir = dir;
           }
+        } else {
+          if (id === "samples" && out) {
+            context.samples_path = (out as LightGBMSamplesReport).samples_output_path;
+          } else if (id === "train" && out) {
+            context.model_dir = (out as LightGBMTrainReport).model_output_dir;
+          }
         }
       }
-      if (!stopRequestedRef.current) {
-        onNotify("ok", `${pipeline === "timesfm" ? "TimesFM 3.0" : "Qlib"} 工作流执行完成`);
+      if (!stopRequestedRef.current && !unmountedRef.current) {
+        const label =
+          pipeline === "timesfm" ? "TimesFM 3.0" : pipeline === "qlib" ? "Qlib" : "LightGBM PIT";
+        onNotify("ok", `${label} 工作流执行完成`);
       }
-      void refreshMetadata(pipeline);
+      if (!unmountedRef.current) {
+        void refreshMetadata(pipeline);
+      }
     } catch (err) {
-      onNotify("error", err instanceof Error ? err.message : "工作流执行中止");
+      if (!unmountedRef.current) {
+        onNotify("error", err instanceof Error ? err.message : "工作流执行中止");
+      }
     } finally {
-      setRunningPipeline(false);
+      runningLockRef.current = false;
+      if (!unmountedRef.current) {
+        setRunningPipeline(false);
+        setStoppingPipeline(false);
+      }
     }
-  }, [
-    runningPipeline,
-    runningNodeId,
-    nodeDefs,
-    pipeline,
-    timesfmParams,
-    qlibParams,
-    setNodeRuntime,
-    executeNode,
-    onNotify,
-    refreshMetadata,
-  ]);
+  }, [nodeDefs, pipeline, setNodeRuntime, executeNode, onNotify, refreshMetadata]);
 
   const handleToggleEnabled = useCallback(
     (nodeId: string) => {
       if (runningPipeline || runningNodeId !== null) return;
-      const setter = pipeline === "timesfm" ? setTimesfmRuntimes : setQlibRuntimes;
+      const setter =
+        pipeline === "timesfm"
+          ? setTimesfmRuntimes
+          : pipeline === "qlib"
+            ? setQlibRuntimes
+            : setLightgbmRuntimes;
       setter((prev) => {
         const cur = prev[nodeId] ?? createInitialNodeRuntime();
         const nextEnabled = !cur.enabled;
@@ -390,8 +457,10 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
     if (runningPipeline || runningNodeId !== null) return;
     if (pipeline === "timesfm") {
       setTimesfmRuntimes(buildInitialRuntimes(TIMESFM_NODE_DEFS.map((n) => n.id)));
-    } else {
+    } else if (pipeline === "qlib") {
       setQlibRuntimes(buildInitialRuntimes(QLIB_NODE_DEFS.map((n) => n.id)));
+    } else {
+      setLightgbmRuntimes(buildInitialRuntimes(LIGHTGBM_NODE_DEFS.map((n) => n.id)));
     }
   }, [pipeline, runningPipeline, runningNodeId]);
 
@@ -399,8 +468,8 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
     (exp: TimesFMExperimentRecord) => {
       setTimesfmParams((prev) => ({
         ...prev,
-        train: { ...prev.train, dataset_dir: exp.dataset_dir },
-        backtest: { ...prev.backtest, run_id: exp.run_id, dataset_dir: exp.dataset_dir },
+        train: { ...prev.train, dataset_dir: exp.dataset_dir, horizons: undefined },
+        backtest: { ...prev.backtest, run_id: exp.run_id, dataset_dir: undefined },
         export: { ...prev.export, run_id: exp.run_id },
       }));
       setSelectedByPipeline((prev) => ({ ...prev, timesfm: "backtest" }));
@@ -411,22 +480,48 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
 
   const handleLoadQlibExperiment = useCallback(
     (exp: QlibExperimentRecord) => {
+      const nextFreq = QLIB_MODEL_FREQS.find((freq) => freq === exp.freq);
+      const nextInst = exp.instruments[0];
+      const nextHorizon = exp.horizons[0];
+      const isCustomPreset = exp.factor_preset === "custom";
       setQlibParams((prev) => ({
         ...prev,
-        factors: { ...prev.factors, provider_uri: exp.provider_uri },
-        backtest: { ...prev.backtest, provider_uri: exp.provider_uri },
+        factors: {
+          ...prev.factors,
+          provider_uri: exp.provider_uri,
+          ...(nextFreq ? { freq: nextFreq } : {}),
+          factor_preset: exp.factor_preset,
+          ...(nextHorizon ? { horizon: nextHorizon } : {}),
+        },
+        backtest: {
+          ...prev.backtest,
+          provider_uri: exp.provider_uri,
+          ...(nextInst ? { instrument: nextInst } : {}),
+          ...(nextFreq ? { freq: nextFreq } : {}),
+          ...(exp.model_type ? { model_type: exp.model_type } : {}),
+          factor_preset: isCustomPreset
+            ? prev.backtest.factor_preset === "custom" || !prev.backtest.factor_preset
+              ? "au9999_timing"
+              : prev.backtest.factor_preset
+            : exp.factor_preset,
+          ...(nextHorizon ? { horizon: nextHorizon } : {}),
+        },
         signal: {
           ...prev.signal,
           provider_uri: exp.provider_uri,
           model_dir: exp.model_output_dir ?? undefined,
+          ...(nextInst ? { instrument: nextInst } : {}),
+          ...(nextFreq ? { freq: nextFreq } : {}),
+          ...(nextHorizon ? { horizon: nextHorizon } : {}),
         },
       }));
       setSelectedByPipeline((prev) => ({ ...prev, qlib: "signal" }));
+      const customNote = isCustomPreset ? "（回测节点不支持 custom 预设，已保留标准因子预设）" : "";
       onNotify(
         "ok",
         exp.model_output_dir
-          ? `已将实验 ${exp.run_id} 载入下游研究与信号节点`
-          : `已将实验 ${exp.run_id} 载入下游节点（该实验尚未导出模型目录，已清除旧模型路径）`
+          ? `已将实验 ${exp.run_id} 载入下游研究与信号节点${customNote}`
+          : `已将实验 ${exp.run_id} 载入下游节点（该实验尚未导出模型目录，已清除旧模型路径）${customNote}`
       );
     },
     [onNotify]
@@ -448,20 +543,58 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
 
   const handleUpdateTimesFMParams = useCallback(
     <K extends keyof TimesFMNodeParamsMap>(nodeId: K, patch: Partial<TimesFMNodeParamsMap[K]>) => {
-      setTimesfmParams((prev) => ({
-        ...prev,
-        [nodeId]: { ...prev[nodeId], ...patch },
-      }));
+      setTimesfmParams((prev) => {
+        const next = {
+          ...prev,
+          [nodeId]: { ...prev[nodeId], ...patch },
+        };
+        if (nodeId === "prepare" && "horizons" in patch) {
+          next.train = { ...next.train, horizons: undefined };
+        }
+        return next;
+      });
     },
     []
   );
 
   const handleUpdateQlibParams = useCallback(
     <K extends keyof QlibNodeParamsMap>(nodeId: K, patch: Partial<QlibNodeParamsMap[K]>) => {
-      setQlibParams((prev) => ({
-        ...prev,
-        [nodeId]: { ...prev[nodeId], ...patch },
-      }));
+      setQlibParams((prev) => {
+        const next = {
+          ...prev,
+          [nodeId]: { ...prev[nodeId], ...patch },
+        };
+        if (nodeId === "export" && ("freq" in patch || "instruments" in patch)) {
+          const instruments = next.export.instruments ?? [];
+          const freq = next.export.freq ?? "day";
+          return applyQlibResearchPreset(next, freq, instruments[0]);
+        }
+        if (nodeId === "backtest" && ("freq" in patch || "instrument" in patch)) {
+          const { freq = "day", instrument } = next.backtest;
+          return { ...next, backtest: applyQlibResearchPreset(next, freq, instrument).backtest };
+        }
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleUpdateLightGBMParams = useCallback(
+    <K extends keyof LightGBMNodeParamsMap>(nodeId: K, patch: Partial<LightGBMNodeParamsMap[K]>) => {
+      setLightgbmParams((prev) => {
+        const next = {
+          ...prev,
+          [nodeId]: { ...prev[nodeId], ...patch },
+        };
+        if (nodeId === "samples" && "horizons" in patch) {
+          const samplesPatch = patch as Partial<LightGBMNodeParamsMap["samples"]>;
+          if (samplesPatch.horizons && samplesPatch.horizons.length > 0) {
+            next.validate = { ...next.validate, horizons: [...samplesPatch.horizons] };
+            next.train = { ...next.train, horizons: [...samplesPatch.horizons] };
+          }
+        }
+        return next;
+      });
     },
     []
   );
@@ -478,10 +611,9 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
             <button
               type="button"
               role="tab"
-              disabled={busy}
-              aria-selected={pipeline === "timesfm"}
-              aria-pressed={pipeline === "timesfm"}
-              onClick={() => setPipeline("timesfm")}
+              disabled={busy || kronosBusy}
+              aria-selected={!kronosActive && pipeline === "timesfm"}
+              onClick={() => { setKronosActive(false); setPipeline("timesfm"); }}
               className="segment disabled:opacity-50"
             >
               <Cpu className="size-3.5" />
@@ -490,19 +622,33 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
             <button
               type="button"
               role="tab"
-              disabled={busy}
-              aria-selected={pipeline === "qlib"}
-              aria-pressed={pipeline === "qlib"}
-              onClick={() => setPipeline("qlib")}
+              disabled={busy || kronosBusy}
+              aria-selected={!kronosActive && pipeline === "qlib"}
+              onClick={() => { setKronosActive(false); setPipeline("qlib"); }}
               className="segment disabled:opacity-50"
             >
               <Layers className="size-3.5" />
               Qlib 量化研究
             </button>
+            <button
+              type="button"
+              role="tab"
+              disabled={busy || kronosBusy}
+              aria-selected={!kronosActive && pipeline === "lightgbm"}
+              onClick={() => { setKronosActive(false); setPipeline("lightgbm"); }}
+              className="segment disabled:opacity-50"
+            >
+              <BrainCircuit className="size-3.5" />
+              LightGBM PIT
+            </button>
+            <button type="button" role="tab" disabled={busy || kronosBusy} aria-selected={kronosActive}
+              onClick={() => setKronosActive(true)} className="segment disabled:opacity-50">
+              <Cpu className="size-3.5" />Kronos 积存金日频
+            </button>
           </div>
 
           {/* 引擎状态徽章 */}
-          <div className="flex flex-wrap items-center gap-2 text-xs">
+          {!kronosActive && <div className="flex flex-wrap items-center gap-2 text-xs">
             {pipeline === "timesfm" ? (
               <>
                 <span className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-slate-300">
@@ -519,7 +665,7 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
                   实验 {timesfmStatus?.experiment_count ?? timesfmExperiments.length}
                 </span>
               </>
-            ) : (
+            ) : pipeline === "qlib" ? (
               <>
                 <span
                   className={`rounded-md border px-2 py-1 ${
@@ -543,22 +689,48 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
                   实验 {qlibStatus?.experiment_count ?? qlibExperiments.length}
                 </span>
               </>
+            ) : (
+              <>
+                <span
+                  className={`rounded-md border px-2 py-1 ${
+                    activeMetadataError
+                      ? "border-rose-400/30 bg-rose-500/10 text-rose-200"
+                      : modelStatus?.predictor.is_calibrated
+                        ? "border-emerald-400/30 bg-emerald-500/10 text-emerald-200"
+                        : "border-white/10 bg-white/[0.04] text-slate-300"
+                  }`}
+                >
+                  当前预测器：
+                  {activeMetadataError
+                    ? "状态获取失败"
+                    : modelStatus
+                      ? (modelStatus.predictor.model_version ?? "未知")
+                      : "检测中"}
+                </span>
+                {!activeMetadataError && modelStatus && (
+                  <span className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-slate-400">
+                    {modelStatus.predictor.is_calibrated ? "已校准" : "启发式 / 未校准"}
+                  </span>
+                )}
+              </>
             )}
-          </div>
+          </div>}
         </div>
 
         {/* 右侧运行控制条 */}
-        <div className="flex flex-wrap items-center gap-2">
+        {!kronosActive && <div className="flex flex-wrap items-center gap-2">
           {runningPipeline ? (
             <button
               type="button"
+              disabled={stoppingPipeline}
               onClick={() => {
                 stopRequestedRef.current = true;
+                setStoppingPipeline(true);
               }}
-              className="secondary-button !min-h-9 border-rose-400/40 bg-rose-500/15 px-3 text-xs text-rose-200"
+              className="secondary-button !min-h-9 border-rose-400/40 bg-rose-500/15 px-3 text-xs text-rose-200 disabled:opacity-60"
             >
               <Square className="size-3.5 fill-current" />
-              停止后续节点
+              {stoppingPipeline ? "等待当前节点结束..." : "停止后续节点"}
             </button>
           ) : (
             <button
@@ -575,7 +747,7 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
             type="button"
             disabled={busy}
             onClick={handleReset}
-            title="重置当前画布状态"
+            title="清空当前画布运行结果"
             className="secondary-button !min-h-9 px-2.5 text-xs"
           >
             <RotateCcw className="size-3.5" />
@@ -586,13 +758,15 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
             disabled={loadingStatus}
             onClick={() => void refreshMetadata(pipeline)}
             title="刷新运行时状态与实验记录"
+            aria-label="刷新运行时状态与实验记录"
             className="secondary-button !min-h-9 px-2.5 text-xs"
           >
             <RefreshCw className={`size-3.5 ${loadingStatus ? "animate-spin" : ""}`} />
           </button>
-        </div>
+        </div>}
       </section>
 
+      {kronosActive ? <KronosWorkflow onNotify={onNotify} onBusy={setKronosBusy} /> : <>
       {activeMetadataError && (
         <div
           role="alert"
@@ -616,6 +790,7 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
         <div className="lg:col-span-7 xl:col-span-8">
           <WorkflowCanvas
+            key={pipeline}
             pipeline={pipeline}
             nodeDefs={nodeDefs}
             edgeDefs={edgeDefs}
@@ -636,22 +811,27 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
             busy={busy}
             timesfmParams={timesfmParams}
             qlibParams={qlibParams}
+            lightgbmParams={lightgbmParams}
             linkedHints={linkedHints}
             onUpdateTimesFMParams={handleUpdateTimesFMParams}
             onUpdateQlibParams={handleUpdateQlibParams}
+            onUpdateLightGBMParams={handleUpdateLightGBMParams}
             onRunNode={handleRunNodeCallback}
           />
         </div>
       </div>
 
-      {/* 底部可折叠历史实验记录 */}
-      <ExperimentsDrawer
-        pipeline={pipeline}
-        timesfmExperiments={timesfmExperiments}
-        qlibExperiments={qlibExperiments}
-        onLoadTimesFMExperiment={handleLoadTimesFMExperiment}
-        onLoadQlibExperiment={handleLoadQlibExperiment}
-      />
+      {/* 底部可折叠历史实验记录（TimesFM / Qlib） */}
+      {pipeline !== "lightgbm" && (
+        <ExperimentsDrawer
+          pipeline={pipeline}
+          timesfmExperiments={timesfmExperiments}
+          qlibExperiments={qlibExperiments}
+          onLoadTimesFMExperiment={handleLoadTimesFMExperiment}
+          onLoadQlibExperiment={handleLoadQlibExperiment}
+        />
+      )}
+      </>}
     </div>
   );
 }

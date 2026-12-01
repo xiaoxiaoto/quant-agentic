@@ -1,5 +1,9 @@
 from contextlib import asynccontextmanager
 
+from src.runtime.bootstrap import RuntimeBootstrap
+
+RuntimeBootstrap.prepare_native_runtime()
+
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 

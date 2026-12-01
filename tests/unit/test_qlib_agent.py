@@ -75,6 +75,23 @@ def test_qlib_agent_rejects_pit_leakage_and_offline_artifact(tmp_path: Path) -> 
     """推理时间早于校准边界或加载非线上兼容产物时必须抛出 ValueError。"""
     model_dir = _save_linear_artifact(tmp_path / "qlib_pit", serving_compatible=True)
     agent = QlibAgent(model_dir)
+    calibrated_boundary = datetime(2026, 11, 1, 0, 0, tzinfo=UTC)
+    exact_boundary_features = FeatureSet(
+        quote_id="q_exact_boundary",
+        as_of=calibrated_boundary,
+        return_1d=0.01,
+        return_3d=0.01,
+        spread_pct=0.002,
+    )
+    boundary_pred = agent.predict(exact_boundary_features, horizon=HoldingPeriod.D1)
+    assert boundary_pred.model_version == "qlib_v1"
+
+    one_sec_early = exact_boundary_features.model_copy(
+        update={"quote_id": "q_early_1s", "as_of": calibrated_boundary - timedelta(seconds=1)}
+    )
+    with pytest.raises(ValueError, match="校准标签结束时间"):
+        agent.predict(one_sec_early, horizon=HoldingPeriod.D1)
+
     past_features = FeatureSet(
         quote_id="q_past",
         as_of=datetime(2026, 10, 15, 0, 0, tzinfo=UTC) - timedelta(days=1),

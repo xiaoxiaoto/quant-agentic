@@ -219,14 +219,25 @@ class AlertService:
                 raise
             return alert
 
-    def mark_executed(self, alert_id: str, *, current_time: datetime | None = None) -> AlertPayload:
+    def mark_executed(
+        self,
+        alert_id: str,
+        *,
+        current_time: datetime | None = None,
+        allow_historical_fill: bool = False,
+    ) -> AlertPayload:
         """用户标记已在银行界面完成实际下单。"""
         now_dt = current_time or self._now()
         with self._lock:
             alert = self._alerts.get(alert_id)
             if not alert:
                 raise KeyError(f"未找到指定的提醒条目：{alert_id}")
-            if alert.state not in (AlertState.ALERT_SENT, AlertState.USER_CONFIRMED):
+            if allow_historical_fill and alert.state == AlertState.USER_EXECUTED:
+                return alert.model_copy(deep=True)
+            allowed = (AlertState.ALERT_SENT, AlertState.USER_CONFIRMED)
+            if allow_historical_fill:
+                allowed += (AlertState.EXPIRED,)
+            if alert.state not in allowed:
                 raise ValueError(f"当前提醒状态不可标记为已执行：{alert.state.value}")
 
             if self.is_expired(alert, now_dt):

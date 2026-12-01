@@ -6,9 +6,12 @@
 
 import math
 import uuid
-from datetime import UTC, datetime
+from collections import deque
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 
-from src.contracts.domains.benchmark import ShadowRunReport
+from src.contracts.domains.account import AccountSnapshot
+from src.contracts.domains.benchmark import BacktestTradeRecord, ShadowRunReport
 from src.contracts.domains.execution import RFQRequest
 from src.contracts.domains.feature import ModelPrediction
 from src.contracts.domains.product import FeeRule
@@ -23,6 +26,16 @@ from src.services.prediction.predictor import ModelPredictor
 from src.services.risk.risk_engine import RiskEngine
 
 
+@dataclass(slots=True)
+class _PendingExecutionOrder:
+    """延迟执行待成交挂单上下文。"""
+
+    order_index: int
+    request: RFQRequest
+    reserved_cash: float = 0.0
+    reserved_gold_g: float = 0.0
+
+
 class ShadowRunner:
     """全链路影子运行仿真引擎。"""
 
@@ -35,9 +48,12 @@ class ShadowRunner:
         risk_engine: RiskEngine | None = None,
         rfq_engine: RFQExecutionEngine | None = None,
         fee_rule: FeeRule | None = None,
+        execution_delay_seconds: float = 0.0,
     ) -> None:
         if not math.isfinite(initial_cash) or initial_cash <= 0:
             raise ValueError("初始资金必须为正且有限")
+        if not math.isfinite(execution_delay_seconds) or execution_delay_seconds < 0:
+            raise ValueError("执行延迟秒数必须为非负有限值")
         self._initial_cash = initial_cash
         self._fee_rule = fee_rule or FeeRule()
         self._calculator = CostCalculator(self._fee_rule)
@@ -46,9 +62,108 @@ class ShadowRunner:
         self._decision = decision_engine or DecisionEngine(fee_rule=self._fee_rule)
         self._risk = risk_engine or RiskEngine(fee_rule=self._fee_rule)
         self._rfq = rfq_engine or RFQExecutionEngine(fee_rule=self._fee_rule)
+        self._execution_delay_seconds = execution_delay_seconds
 
     def _now(self) -> datetime:
         return datetime.now(UTC)
+
+    def _apply_pending_reservations(
+        self,
+        snapshot: AccountSnapshot,
+        pending_orders: deque[_PendingExecutionOrder],
+    ) -> AccountSnapshot:
+        """将待成交延迟挂单的资金与克重冻结叠加到账本快照，防止重复下单。"""
+        if not pending_orders:
+            return snapshot
+        reserved_cash = min(sum(item.reserved_cash for item in pending_orders), snapshot.cash_available)
+        reserved_gold = min(sum(item.reserved_gold_g for item in pending_orders), snapshot.gold_available_g)
+        if reserved_cash <= 0.0 and reserved_gold <= 0.0:
+            return snapshot
+        return snapshot.model_copy(
+            update={
+                "cash_available": round(max(snapshot.cash_available - reserved_cash, 0.0), 2),
+                "cash_frozen": round(snapshot.cash_frozen + reserved_cash, 2),
+                "gold_available_g": round(max(snapshot.gold_available_g - reserved_gold, 0.0), 4),
+                "gold_frozen_g": round(snapshot.gold_frozen_g + reserved_gold, 4),
+            }
+        )
+
+    def _execute_order(
+        self,
+        *,
+        order_index: int,
+        request: RFQRequest,
+        quote: QuoteRaw,
+        current_time: datetime,
+        ledger: ShadowLedger,
+    ) -> tuple[bool, float, int, int, BacktestTradeRecord | None]:
+        """在当前可见报价上执行单笔 RFQ 撮合并写入影子账本。"""
+        fill = self._rfq.simulate_execution(request, candidate_quotes=[quote])
+        if not fill.is_filled or fill.filled_price is None:
+            return False, 0.0, 0, 0, None
+
+        fill_ts = fill.filled_at or current_time
+        previous_pnl = ledger.take_snapshot().realized_pnl
+        try:
+            self.record_trade(
+                ledger,
+                request.direction,
+                f"cid_{order_index}",
+                fill.filled_grams,
+                fill.filled_price,
+                fee=fill.fee_cny,
+                timestamp=fill_ts,
+            )
+        except ValueError:
+            # 滑点或可用持仓限制导致记账失败时按拒单处理。
+            return False, 0.0, 0, 0, None
+        if request.direction == TradeDirection.BUY:
+            return (
+                True,
+                fill.fee_cny,
+                0,
+                0,
+                BacktestTradeRecord(
+                    timestamp=fill_ts,
+                    action="BUY",
+                    price=round(fill.filled_price, 4),
+                    grams=round(fill.filled_grams, 4),
+                    fee=round(fill.fee_cny, 4),
+                ),
+            )
+
+        current_snap = ledger.take_snapshot(current_time)
+        trade_pnl = current_snap.realized_pnl - previous_pnl
+        return (
+            True,
+            fill.fee_cny,
+            1,
+            1 if trade_pnl > 0 else 0,
+            BacktestTradeRecord(
+                timestamp=fill_ts,
+                action="SELL",
+                price=round(fill.filled_price, 4),
+                grams=round(fill.filled_grams, 4),
+                fee=round(fill.fee_cny, 4),
+                realized_pnl=round(trade_pnl, 4),
+            ),
+        )
+
+    @staticmethod
+    def record_trade(
+        ledger: ShadowLedger,
+        direction: TradeDirection,
+        client_order_id: str,
+        grams: float,
+        price: float,
+        *,
+        fee: float,
+        timestamp: datetime,
+        bank_order_id: str | None = None,
+    ) -> None:
+        """按统一成交口径将已撮合或已核验的凭证写入指定账本。"""
+        record = ledger.record_buy if direction == TradeDirection.BUY else ledger.record_sell
+        record(client_order_id, grams, price, fee=fee, timestamp=timestamp, bank_order_id=bank_order_id)
 
     def run_shadow_simulation(
         self,
@@ -84,6 +199,7 @@ class ShadowRunner:
 
         ledger = ShadowLedger(initial_cash=self._initial_cash, fee_rule=self._fee_rule)
         equity_curve: list[float] = []
+        trade_records: list[BacktestTradeRecord] = []
         trades_count = 0
         winning_trades = 0
         closed_trades = 0
@@ -96,6 +212,7 @@ class ShadowRunner:
         # 增量特征提取会话，复用双周期公共特征与在线波动率统计，避免 O(n²) 重复计算
         feature_stream = self._features.create_stream() if hasattr(self._features, "create_stream") else None
         history_window: list[QuoteRaw] = []
+        pending_orders: deque[_PendingExecutionOrder] = deque()
 
         for i in range(len(sorted_quotes)):
             curr_q = sorted_quotes[i]
@@ -108,6 +225,23 @@ class ShadowRunner:
             if is_valid_quote:
                 last_valid_bid = curr_q.bid_price
             current_time = max(curr_q.quote_at, curr_q.received_at, curr_q.available_at or curr_q.received_at)
+
+            # 先结算已到达可成交时点的延迟挂单，消除前视时间穿越并保持账本时间戳单调
+            while pending_orders and pending_orders[0].request.eligible_at <= current_time:
+                pending = pending_orders.popleft()
+                filled, fee_cny, closed_delta, won_delta, record = self._execute_order(
+                    order_index=pending.order_index,
+                    request=pending.request,
+                    quote=curr_q,
+                    current_time=current_time,
+                    ledger=ledger,
+                )
+                if filled and record is not None:
+                    trades_count += 1
+                    total_fees += fee_cny
+                    closed_trades += closed_delta
+                    winning_trades += won_delta
+                    trade_records.append(record)
 
             # 上下文不足只预热并弃权；真实推理失败不得继续生成交易建议。
             preds: dict[HoldingPeriod, ModelPrediction] = {}
@@ -136,8 +270,8 @@ class ShadowRunner:
                     HoldingPeriod.D1: self._predictor.predict(day_feats, horizon=HoldingPeriod.D1),
                 }
 
-            # 3. 元决策引擎评估
-            snap = ledger.take_snapshot(current_time)
+            # 3. 元决策引擎评估（叠加在途挂单冻结，防止延迟期间重复下单）
+            snap = self._apply_pending_reservations(ledger.take_snapshot(current_time), pending_orders)
             dec = self._decision.evaluate_decision(
                 quote=curr_q,
                 predictions=preds,
@@ -163,51 +297,48 @@ class ShadowRunner:
                 weekly_pnl=weekly_pnl,
             )
 
-            # 5. RFQ 成交模型仿真
+            # 5. RFQ 成交模型仿真（延迟场景入队待到期结算，零延迟即时撮合）
             if approved_dec.action in (DecisionAction.BUY, DecisionAction.SELL):
                 last_signal_at = current_time
                 direction = TradeDirection.BUY if approved_dec.action == DecisionAction.BUY else TradeDirection.SELL
+                eligible_at = current_time + timedelta(seconds=self._execution_delay_seconds)
                 req = RFQRequest(
                     request_id=f"req_{i}",
                     direction=direction,
                     grams=abs(approved_dec.delta_g),
                     decision_time=current_time,
-                    eligible_at=current_time,
+                    eligible_at=eligible_at,
                     is_programmatic=True,
                 )
-                fill = self._rfq.simulate_execution(req, candidate_quotes=[curr_q])
-                if fill.is_filled and fill.filled_price is not None:
-                    if direction == TradeDirection.BUY:
-                        try:
-                            ledger.record_buy(
-                                client_order_id=f"cid_{i}",
-                                grams=fill.filled_grams,
-                                price=fill.filled_price,
-                                fee=fill.fee_cny,
-                                timestamp=fill.filled_at or current_time,
-                            )
-                        except ValueError:
-                            # 滑点导致实际所需资金略超可用现金时按拒单处理，不中断回放
-                            pass
-                        else:
-                            trades_count += 1
-                            total_fees += fill.fee_cny
-                    else:
-                        previous_pnl = ledger.take_snapshot().realized_pnl
-                        ledger.record_sell(
-                            client_order_id=f"cid_{i}",
-                            grams=fill.filled_grams,
-                            price=fill.filled_price,
-                            fee=fill.fee_cny,
-                            timestamp=fill.filled_at or current_time,
+                if self._execution_delay_seconds > 0:
+                    reserved_cash = (
+                        self._calculator.entry_cash_out(req.grams, curr_q.ask_price)
+                        if direction == TradeDirection.BUY and is_valid_quote
+                        else 0.0
+                    )
+                    reserved_gold_g = req.grams if direction == TradeDirection.SELL else 0.0
+                    pending_orders.append(
+                        _PendingExecutionOrder(
+                            order_index=i,
+                            request=req,
+                            reserved_cash=reserved_cash,
+                            reserved_gold_g=reserved_gold_g,
                         )
+                    )
+                else:
+                    filled, fee_cny, closed_delta, won_delta, record = self._execute_order(
+                        order_index=i,
+                        request=req,
+                        quote=curr_q,
+                        current_time=current_time,
+                        ledger=ledger,
+                    )
+                    if filled and record is not None:
                         trades_count += 1
-                        total_fees += fill.fee_cny
-                        # 检查已实现盈亏是否为正
-                        current_snap = ledger.take_snapshot(current_time)
-                        closed_trades += 1
-                        if current_snap.realized_pnl > previous_pnl:
-                            winning_trades += 1
+                        total_fees += fee_cny
+                        closed_trades += closed_delta
+                        winning_trades += won_delta
+                        trade_records.append(record)
 
             # 仅使用有效正常报价更新净值曲线，防止异常报价污染指标或崩溃
             if last_valid_bid is not None:
@@ -279,4 +410,5 @@ class ShadowRunner:
             win_rate=round(win_rate, 4),
             total_fees_cny=round(total_fees, 2),
             summary=summary,
+            trades=trade_records,
         )

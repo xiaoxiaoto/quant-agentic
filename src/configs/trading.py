@@ -1,5 +1,7 @@
 """交易、费率与行情门禁配置。"""
 
+from datetime import date
+
 from pydantic import Field
 from pydantic_settings import BaseSettings
 
@@ -24,3 +26,5 @@ class TradingSettings(BaseSettings):
     daily_loss_trigger_pct: float = Field(default=0.01, gt=0.0, lt=1.0, allow_inf_nan=False)
     weekly_loss_trigger_pct: float = Field(default=0.03, gt=0.0, lt=1.0, allow_inf_nan=False)
     signal_cooldown_seconds: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    trading_holidays: tuple[date, ...] = Field(default=())
+    backtest_rfq_delay_seconds: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)

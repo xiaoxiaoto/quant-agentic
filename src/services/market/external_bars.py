@@ -137,7 +137,7 @@ class ExternalBarSync:
                     volume=row.volume,
                     turnover=row.turnover,
                     available_at=row.end.astimezone(UTC),
-                    collected_at=self._now,
+                    collected_at=datetime.now(UTC) if source == "sge_daily" else self._now,
                 )
             except ValidationError:
                 result.rejected += 1

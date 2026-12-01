@@ -223,7 +223,7 @@ def test_decision_cooldown_allows_risk_reducing_sell() -> None:
         fee_rule=FeeRule(buy_fee_rate=0.0, sell_fee_rate=0.004),
         cooldown_seconds=3600.0,
     )
-    now = datetime(2026, 5, 10, 10, 0, tzinfo=UTC)
+    now = datetime(2026, 5, 12, 10, 0, tzinfo=UTC)
     quote = QuoteRaw(
         quote_id="q1",
         source_id="bank",

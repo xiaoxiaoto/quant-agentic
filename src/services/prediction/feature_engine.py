@@ -6,6 +6,7 @@
 import bisect
 import math
 import statistics
+from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
 
 from src.agents.timesfm import TimesFMAgent
@@ -196,6 +197,10 @@ class FeatureEngine:
         """创建增量特征提取会话，用于回测流式回放时复用公共特征与在线波动率统计。"""
         return IncrementalFeatureStream(self)
 
+    def with_warmup(self, warmup_quotes: Sequence[QuoteRaw]) -> "WarmupFeatureEngine":
+        """返回带历史行情预热能力的特征引擎适配器。"""
+        return WarmupFeatureEngine(self, warmup_quotes)
+
 
 class IncrementalFeatureStream:
     """流式增量特征提取器，将回测每步公共统计从 O(n) 降至 O(log n) / O(1)。"""
@@ -209,6 +214,20 @@ class IncrementalFeatureStream:
         self._vol_m2: float = 0.0
         self._vol_interval_sum: float = 0.0
         self._vol_dirty: bool = False
+
+    @staticmethod
+    def _to_utc(dt: datetime) -> datetime:
+        """统一补齐时区为 UTC，确保混合 naive 与 aware 时间戳比较口径一致。"""
+        return dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+    @classmethod
+    def _pit_timestamp(cls, quote: QuoteRaw) -> datetime:
+        """计算单条报价的 PIT 有效到达时间（源时间、接收时间、可用时间三者取最大）。"""
+        return max(
+            cls._to_utc(quote.quote_at),
+            cls._to_utc(quote.received_at),
+            cls._to_utc(quote.available_at or quote.received_at),
+        )
 
     def _add_return_sample(self, prev_q: QuoteRaw, curr_q: QuoteRaw) -> None:
         p0 = prev_q.bid_price
@@ -272,6 +291,39 @@ class IncrementalFeatureStream:
             raise RuntimeError("已启用的 TimesFM 未生成有效特征，请检查模型状态与连续小时行情")
         return timesfm_return
 
+    def push(self, quote: QuoteRaw, *, as_of: datetime) -> bool:
+        """追加单条按 PIT 到达的报价到内部状态，不触发特征计算与对象构建。"""
+        as_of_utc = self._to_utc(as_of)
+        q_at_utc = self._to_utc(quote.quote_at)
+        q_rec_utc = self._to_utc(quote.received_at)
+        q_avail_utc = self._to_utc(quote.available_at or quote.received_at)
+        is_valid = (
+            quote.quality_state == DataQualityState.NORMAL
+            and math.isfinite(quote.bid_price)
+            and math.isfinite(quote.ask_price)
+            and 0 < quote.bid_price <= quote.ask_price
+            and max(q_at_utc, q_rec_utc, q_avail_utc) <= as_of_utc
+        )
+        if not is_valid:
+            return False
+        ts = q_at_utc.timestamp()
+        if not self._quote_ts or ts >= self._quote_ts[-1]:
+            if self._quotes and not self._vol_dirty:
+                self._add_return_sample(self._quotes[-1], quote)
+            self._quotes.append(quote)
+            self._quote_ts.append(ts)
+        else:
+            pos = bisect.bisect_right(self._quote_ts, ts)
+            self._quotes.insert(pos, quote)
+            self._quote_ts.insert(pos, ts)
+            self._vol_dirty = True
+        return True
+
+    def warmup(self, quotes: Iterable[QuoteRaw]) -> None:
+        """按 PIT 有效到达时间预灌入历史行情，仅更新流内统计状态而不触发特征与模型计算。"""
+        for quote in quotes:
+            self.push(quote, as_of=self._pit_timestamp(quote))
+
     def push_and_extract(
         self,
         quote: QuoteRaw,
@@ -281,36 +333,9 @@ class IncrementalFeatureStream:
         intl_ref_cny: float | None = None,
     ) -> dict[HoldingPeriod, FeatureSet]:
         """追加单条按 PIT 到达的报价，并为多个持有期一次性提取共享特征向量。"""
-        as_of_utc = as_of.astimezone(UTC) if as_of.tzinfo is not None else as_of.replace(tzinfo=UTC)
-        q_at_utc = (
-            quote.quote_at.astimezone(UTC) if quote.quote_at.tzinfo is not None else quote.quote_at.replace(tzinfo=UTC)
-        )
-        q_rec_utc = (
-            quote.received_at.astimezone(UTC)
-            if quote.received_at.tzinfo is not None
-            else quote.received_at.replace(tzinfo=UTC)
-        )
-        q_avail = quote.available_at or quote.received_at
-        q_avail_utc = q_avail.astimezone(UTC) if q_avail.tzinfo is not None else q_avail.replace(tzinfo=UTC)
-        is_valid = (
-            quote.quality_state == DataQualityState.NORMAL
-            and math.isfinite(quote.bid_price)
-            and math.isfinite(quote.ask_price)
-            and 0 < quote.bid_price <= quote.ask_price
-            and max(q_at_utc, q_rec_utc, q_avail_utc) <= as_of_utc
-        )
-        if is_valid:
-            ts = q_at_utc.timestamp()
-            if not self._quote_ts or ts >= self._quote_ts[-1]:
-                if self._quotes and not self._vol_dirty:
-                    self._add_return_sample(self._quotes[-1], quote)
-                self._quotes.append(quote)
-                self._quote_ts.append(ts)
-            else:
-                pos = bisect.bisect_right(self._quote_ts, ts)
-                self._quotes.insert(pos, quote)
-                self._quote_ts.insert(pos, ts)
-                self._vol_dirty = True
+        self.push(quote, as_of=as_of)
+        if not horizons:
+            return {}
 
         if not self._quotes:
             empty = FeatureSet(quote_id="empty", as_of=as_of)
@@ -366,3 +391,32 @@ class IncrementalFeatureStream:
             tf_ret = self._predict_timesfm(horizon, as_of)
             result[horizon] = base.model_copy(update={"timesfm_forecast_return": tf_ret})
         return result
+
+
+class WarmupFeatureEngine(FeatureEngine):
+    """在增量特征流中预灌入历史行情的预热适配器，保证严格样本外首步具备完整特征上下文。"""
+
+    def __init__(self, base: FeatureEngine, warmup_quotes: Sequence[QuoteRaw]) -> None:
+        self._base = base
+        self._warmup_quotes = tuple(warmup_quotes)
+
+    def extract_features(
+        self,
+        history_quotes: list[QuoteRaw],
+        intl_ref_cny: float | None = None,
+        as_of: datetime | None = None,
+        horizon: HoldingPeriod = HoldingPeriod.W1,
+    ) -> FeatureSet:
+        """委托底层特征引擎提取全量特征向量。"""
+        return self._base.extract_features(
+            history_quotes,
+            intl_ref_cny=intl_ref_cny,
+            as_of=as_of,
+            horizon=horizon,
+        )
+
+    def create_stream(self) -> IncrementalFeatureStream:
+        """创建已按 PIT 有效到达时间预热的增量特征流。"""
+        stream = self._base.create_stream()
+        stream.warmup(self._warmup_quotes)
+        return stream

@@ -7,7 +7,7 @@
 5 分钟仅为系统数据采集与监测节拍，不代表交易执行频率。
 """
 
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from src.contracts.domains.product import SessionConfig
@@ -34,7 +34,14 @@ class SessionCalendar:
         self._holidays: set[date] = set(holidays or [])
 
     def _to_local(self, dt: datetime) -> datetime:
-        return dt.astimezone(self._tz)
+        """将输入时间转换为交易日历本地时区，无时区时间默认按 UTC 解释。"""
+        aware = dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+        return aware.astimezone(self._tz)
+
+    @property
+    def timezone(self) -> ZoneInfo:
+        """返回交易时段日历使用的本地时区。"""
+        return self._tz
 
     def is_trading_time(self, dt: datetime) -> bool:
         """检查指定时间点 dt 是否处于连续交易时段内。
@@ -117,9 +124,9 @@ class SessionCalendar:
 
     def trading_hours_between(self, start: datetime, end: datetime) -> float:
         """估算两时间点之间的交易小时数。"""
-        if end <= start:
-            return 0.0
         local_start, local_end = self._to_local(start), self._to_local(end)
+        if local_end <= local_start:
+            return 0.0
         current_date = local_start.date()
         total_seconds = 0.0
         while current_date <= local_end.date():

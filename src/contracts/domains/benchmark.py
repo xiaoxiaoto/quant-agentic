@@ -4,8 +4,78 @@
 """
 
 from datetime import datetime
+from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+
+
+class BacktestTradeRecord(BaseModel):
+    """影子回测中的单笔成交明细记录。"""
+
+    timestamp: datetime = Field(
+        description="成交时间戳",
+    )
+    action: Literal["BUY", "SELL"] = Field(
+        description="交易方向（BUY 买入 / SELL 卖出）",
+    )
+    price: float = Field(
+        gt=0.0,
+        allow_inf_nan=False,
+        description="实际成交单价（元/克）",
+    )
+    grams: float = Field(
+        gt=0.0,
+        allow_inf_nan=False,
+        description="实际成交克重",
+    )
+    fee: float = Field(
+        default=0.0,
+        ge=0.0,
+        allow_inf_nan=False,
+        description="本笔成交手续费（元）",
+    )
+    realized_pnl: float | None = Field(
+        default=None,
+        allow_inf_nan=False,
+        description="平仓卖出产生的已实现盈亏（元）",
+    )
+
+
+class BacktestKLineBar(BaseModel):
+    """回测区间对应时间周期的单根 OHLC K 线。"""
+
+    bar_time: datetime = Field(
+        description="K 线起始时间戳",
+    )
+    open_price: float = Field(
+        gt=0.0,
+        allow_inf_nan=False,
+        description="开盘价",
+    )
+    high_price: float = Field(
+        gt=0.0,
+        allow_inf_nan=False,
+        description="最高价",
+    )
+    low_price: float = Field(
+        gt=0.0,
+        allow_inf_nan=False,
+        description="最低价",
+    )
+    close_price: float = Field(
+        gt=0.0,
+        allow_inf_nan=False,
+        description="收盘价",
+    )
+
+    @model_validator(mode="after")
+    def _validate_ohlc(self) -> "BacktestKLineBar":
+        """校验 K 线最高价与最低价满足 OHLC 关系约束。"""
+        if self.low_price > min(self.open_price, self.close_price):
+            raise ValueError("最低价（low_price）不得高于开盘价或收盘价")
+        if self.high_price < max(self.open_price, self.close_price):
+            raise ValueError("最高价（high_price）不得低于开盘价或收盘价")
+        return self
 
 
 class BaselineMetrics(BaseModel):
@@ -122,6 +192,10 @@ class ShadowRunReport(BaseModel):
         default="",
         description="影子运行绩效评价总结",
     )
+    trades: list[BacktestTradeRecord] = Field(
+        default_factory=list,
+        description="回测期间逐笔成交明细（用于 K 线买卖点标注）",
+    )
 
 
 class BacktestSummary(BaseModel):
@@ -133,6 +207,14 @@ class BacktestSummary(BaseModel):
     quote_count: int = Field(
         default=0,
         description="纳入回测的有效行情条数",
+    )
+    kline_interval: str | None = Field(
+        default=None,
+        description="回测对应的 K 线时间周期（如 m1/m5/m15/m30/m60/day）",
+    )
+    kline_bars: list[BacktestKLineBar] = Field(
+        default_factory=list,
+        description="回测区间对应时间周期的 OHLC K 线序列",
     )
     shadow_report: ShadowRunReport = Field(
         description="全链路策略影子仿真绩效报告",
@@ -147,4 +229,13 @@ class BacktestSummary(BaseModel):
     excess_return_vs_dca: float | None = Field(
         default=None,
         description="相对定投基准的累计超额收益率",
+    )
+    is_proxy_cost_backtest: bool = Field(
+        default=False,
+        description="回测输入是否包含合成双边报价（代理成本回测）",
+    )
+    synthetic_quote_count: int = Field(
+        default=0,
+        ge=0,
+        description="回测输入中合成双边报价条数",
     )

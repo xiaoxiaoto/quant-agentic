@@ -1,7 +1,7 @@
 import { Link2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { HoldingPeriod } from "../../api/types";
-import { ALL_HOLDING_PERIODS } from "./types";
+import { ALL_HOLDING_PERIODS, DEFAULT_TRAINING_TARGET, TRAINING_TARGET_OPTIONS } from "./types";
 import { parseFiniteNumber } from "./validation";
 
 export function HorizonMultiSelect({
@@ -27,6 +27,7 @@ export function HorizonMultiSelect({
           <button
             key={period}
             type="button"
+            aria-pressed={active}
             onClick={() => toggle(period)}
             className={`rounded-md border px-2 py-1 text-xs font-medium transition-colors ${
               active
@@ -75,13 +76,14 @@ export function NumericInputField({
   className?: string;
 }) {
   const [draft, setDraft] = useState(value !== undefined && Number.isFinite(value) ? String(value) : "");
+  const lastValueRef = useRef(value);
 
   useEffect(() => {
-    const parsedDraft = parseFiniteNumber(draft);
-    if (value !== parsedDraft) {
+    if (!Object.is(value, lastValueRef.current)) {
+      lastValueRef.current = value;
       setDraft(value !== undefined && Number.isFinite(value) ? String(value) : "");
     }
-  }, [value, draft]);
+  }, [value]);
 
   return (
     <label className={className}>
@@ -95,10 +97,53 @@ export function NumericInputField({
         onChange={(e) => {
           const raw = e.target.value;
           setDraft(raw);
-          onChange(parseFiniteNumber(raw));
+          const parsed = parseFiniteNumber(raw);
+          lastValueRef.current = parsed;
+          onChange(parsed);
         }}
         className="field mt-1 w-full px-2.5 py-1.5"
       />
+    </label>
+  );
+}
+
+export function TargetSymbolSelect({
+  label,
+  value,
+  onChange,
+  options = TRAINING_TARGET_OPTIONS,
+  allowEmpty = false,
+  emptyLabel = "默认当前标的",
+  className = "block",
+}: {
+  label: string;
+  value: string | undefined;
+  onChange: (next: string | undefined) => void;
+  options?: ReadonlyArray<{ readonly value: string; readonly label: string }>;
+  allowEmpty?: boolean;
+  emptyLabel?: string;
+  className?: string;
+}) {
+  const fallbackValue = options[0]?.value ?? DEFAULT_TRAINING_TARGET;
+  const currentValue = allowEmpty ? (value ?? "") : value || fallbackValue;
+  const hasCurrentOption =
+    currentValue === "" || options.some((opt) => opt.value === currentValue);
+  return (
+    <label className={className}>
+      <span className="text-slate-400">{label}</span>
+      <select
+        value={currentValue}
+        onChange={(e) => onChange(e.target.value || undefined)}
+        className="field mt-1 w-full px-2.5 py-1.5"
+      >
+        {allowEmpty && <option value="">{emptyLabel}</option>}
+        {!hasCurrentOption && <option value={currentValue}>{currentValue}</option>}
+        {options.map((opt) => (
+          <option key={opt.value} value={opt.value}>
+            {opt.label}
+          </option>
+        ))}
+      </select>
     </label>
   );
 }

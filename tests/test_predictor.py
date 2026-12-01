@@ -4,9 +4,9 @@ from datetime import UTC, datetime
 
 import pytest
 
-from src.contracts.domains.feature import FeatureSet
+from src.contracts.domains.feature import FeatureSet, ModelPrediction
 from src.contracts.enums.trading import HoldingPeriod
-from src.services.prediction.predictor import ModelPredictor
+from src.services.prediction.predictor import HorizonMappedModel, ModelPredictor
 
 
 def test_predictor_confidence_bound() -> None:
@@ -84,3 +84,33 @@ def test_confidence_level_controls_normal_quantile() -> None:
             prediction.expected_net_return - NormalDist().inv_cdf(confidence) * 0.01,
             abs=1e-6,
         )
+
+
+def test_horizon_mapped_model_ignores_unknown_horizon_keys() -> None:
+    class _StubModel:
+        def __init__(self, horizons: list[str] | dict[str, object]) -> None:
+            self._horizons = horizons
+
+        def predict(self, features: FeatureSet, horizon: HoldingPeriod) -> ModelPrediction:
+            del features
+            return ModelPrediction(
+                horizon=horizon,
+                expected_net_return=0.01,
+                net_return_lcb=0.005,
+                win_probability=0.6,
+                uncertainty=0.004,
+            )
+
+        def get_model_info(self) -> dict[str, object]:
+            return {"horizons": self._horizons}
+
+    # 混合合法与非法持有期键名时，应忽略非法键并按合法持有期完成映射包装
+    mixed_model = _StubModel(["unknown_horizon", HoldingPeriod.D1.value, "deprecated_2d"])
+    wrapped = HorizonMappedModel.wrap_if_needed(mixed_model)
+    assert isinstance(wrapped, HorizonMappedModel)
+    assert wrapped.get_model_info()["mapped_horizons"] == {HoldingPeriod.W1.value: HoldingPeriod.D1.value}
+
+    # 全部为非法持有期键名时，应安全回退返回原模型而非抛出 ValueError
+    invalid_only_model = _StubModel({"bad_1": {}, "bad_2": {}})
+    unwrapped = HorizonMappedModel.wrap_if_needed(invalid_only_model)
+    assert unwrapped is invalid_only_model

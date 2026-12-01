@@ -11,6 +11,14 @@ from pydantic import BaseModel, Field
 from src.contracts.enums.trading import HoldingPeriod
 
 
+class LightGBMTrainingSource(BaseModel):
+    """训练样本与模型产物共用的行情来源。"""
+
+    product_code: str = Field(min_length=1)
+    reference_spread_pct: float | None = Field(default=None, gt=0.0, lt=0.05)
+    exclude_synthetic: bool = True
+
+
 class FeatureSet(BaseModel):
     """用于模型训练与实盘决策的复合特征集合。"""
 

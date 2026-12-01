@@ -16,7 +16,7 @@ from src.repositories.quote import QuoteRepository
 from src.services.market.bar_collector import MarketBarCollector
 from src.services.market.session_calendar import SessionCalendar
 from src.services.market.xauusd_merge import XauusdBarMerge
-from src.services.qlib.data_exporter import QlibDataExporter
+from src.services.qlib.dataset_builder import QlibDatasetBuilder
 
 
 def _hour(source: KLineSource, stamp: datetime, price: float) -> KLineBar:
@@ -124,7 +124,7 @@ def test_export_minute_bars_keeps_distinct_timestamps_and_source(tmp_path: Path)
         kline_intervals=("m5",),
         timesharing_intervals=("m1",),
     )
-    exporter = QlibDataExporter(
+    exporter = QlibDatasetBuilder(
         QuoteRepository(tmp_path / "quotes", database_path=tmp_path / "market.sqlite3"),
         SessionCalendar(),
         market_bars=collector,
@@ -201,7 +201,7 @@ def test_qlib_exporter_daily_aligns_jd_and_external_trade_dates(tmp_path: Path) 
         kline_intervals=("day",),
         timesharing_intervals=("m1",),
     )
-    exporter = QlibDataExporter(
+    exporter = QlibDatasetBuilder(
         QuoteRepository(tmp_path / "quotes", database_path=tmp_path / "market.sqlite3"),
         SessionCalendar(),
         market_bars=collector,

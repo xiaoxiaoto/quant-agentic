@@ -121,3 +121,26 @@ def test_training_cli_writes_real_artifact(tmp_path: Path) -> None:
     (output / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     with pytest.raises(ValueError, match="校准参数"):
         LightGBMAgent(output)
+
+    missing_dir = tmp_path / "missing_lightgbm_dir"
+    with pytest.raises(ValueError, match="LightGBM 模型产物读取失败") as exc_info:
+        LightGBMAgent(missing_dir)
+    assert str(tmp_path) not in str(exc_info.value)
+
+
+def test_init_rejects_corrupted_manifest_json(tmp_path: Path) -> None:
+    """损坏或截断的清单 JSON 应被包装为统一格式错误。"""
+    (tmp_path / "manifest.json").write_text("{invalid json", encoding="utf-8")
+    with pytest.raises(ValueError, match="LightGBM 模型产物损坏或格式无效") as exc_info:
+        LightGBMAgent(tmp_path)
+    assert type(exc_info.value) is ValueError
+    assert isinstance(exc_info.value.__cause__, json.JSONDecodeError)
+
+
+def test_init_rejects_non_utf8_manifest_json(tmp_path: Path) -> None:
+    """包含非法 UTF-8 字节的清单文件应被包装为统一格式错误。"""
+    (tmp_path / "manifest.json").write_bytes(b"\xff\xfe\xfd")
+    with pytest.raises(ValueError, match="LightGBM 模型产物损坏或格式无效") as exc_info:
+        LightGBMAgent(tmp_path)
+    assert type(exc_info.value) is ValueError
+    assert isinstance(exc_info.value.__cause__, UnicodeDecodeError)

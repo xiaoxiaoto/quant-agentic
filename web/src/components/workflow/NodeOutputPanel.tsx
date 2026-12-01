@@ -1,6 +1,11 @@
 import { AlertCircle, CheckCircle2, ChevronDown, ChevronRight } from "lucide-react";
 import { useMemo, useState } from "react";
 import type {
+  BacktestKLineBar,
+  BacktestSummary,
+  LightGBMSamplesReport,
+  LightGBMTrainReport,
+  LightGBMValidateReport,
   QlibBacktestReport,
   QlibExportReport,
   QlibFactorEvaluateReport,
@@ -12,7 +17,40 @@ import type {
   TimesFMTrainReport,
   WalkForwardFoldReport,
 } from "../../api/types";
+import { BacktestKLineChart, EMPTY_BARS, EMPTY_TRADES } from "../BacktestKLineChart";
 import type { WorkflowNodeRuntime, WorkflowPipelineId } from "./types";
+
+function HeaderWithTip({
+  label,
+  tip,
+  align = "left",
+}: {
+  label: string;
+  tip: string;
+  align?: "left" | "center" | "right";
+}) {
+  const justifyClass = align === "center" ? "justify-center" : align === "right" ? "justify-end" : "justify-start";
+  const tipPosClass =
+    align === "right" ? "right-0" : align === "center" ? "left-1/2 -translate-x-1/2" : "left-0";
+  return (
+    <span className={`inline-flex items-center gap-1 whitespace-nowrap ${justifyClass}`}>
+      <span>{label}</span>
+      <button
+        type="button"
+        className="group relative inline-flex shrink-0 cursor-help items-center focus:outline-none"
+        aria-label={`${label}说明`}
+      >
+        <AlertCircle className="size-3 text-slate-500 transition-colors group-hover:text-amber-300 group-focus:text-amber-300" />
+        <span
+          role="tooltip"
+          className={`pointer-events-none invisible absolute top-full ${tipPosClass} z-30 mt-1.5 w-48 whitespace-normal rounded-md border border-white/15 bg-[#0b111a]/95 px-2.5 py-1.5 text-left text-[11px] font-normal leading-relaxed text-slate-200 opacity-0 shadow-xl transition-opacity group-hover:visible group-hover:opacity-100 group-focus:visible group-focus:opacity-100`}
+        >
+          {tip}
+        </span>
+      </button>
+    </span>
+  );
+}
 
 function FoldsTable({ folds }: { folds: WalkForwardFoldReport[] }) {
   if (folds.length === 0) {
@@ -23,11 +61,25 @@ function FoldsTable({ folds }: { folds: WalkForwardFoldReport[] }) {
       <table className="data-table w-full text-left text-[11px]">
         <thead className="border-b border-white/[0.06] bg-black/40 text-slate-400">
           <tr>
-            <th className="px-2.5 py-1.5">折</th>
-            <th className="px-2.5 py-1.5">训练/测试</th>
-            <th className="px-2.5 py-1.5">MAE</th>
-            <th className="px-2.5 py-1.5">方向率</th>
-            <th className="px-2.5 py-1.5">LCB覆盖</th>
+            <th className="whitespace-nowrap px-2.5 py-1.5">
+              <HeaderWithTip label="折" tip="时间滚动样本外验证的折次编号（按时间顺序切分）。" />
+            </th>
+            <th className="whitespace-nowrap px-2.5 py-1.5">
+              <HeaderWithTip label="训练/测试" tip="该折清除跨边界标签后的训练样本数与样本外测试样本数。" />
+            </th>
+            <th className="whitespace-nowrap px-2.5 py-1.5">
+              <HeaderWithTip label="MAE" tip="平均绝对误差，衡量预测净收益率与实际净收益率的平均偏差，越小越好。" />
+            </th>
+            <th className="whitespace-nowrap px-2.5 py-1.5">
+              <HeaderWithTip label="方向率" tip="样本外盈利方向（涨跌）判定正确的比例，越高越好。" />
+            </th>
+            <th className="whitespace-nowrap px-2.5 py-1.5">
+              <HeaderWithTip
+                label="LCB覆盖"
+                tip="实际净收益不低于预测收益置信下界（LCB）的比例，理想值接近设定置信度。"
+                align="right"
+              />
+            </th>
           </tr>
         </thead>
         <tbody className="divide-y divide-white/[0.04]">
@@ -48,9 +100,14 @@ function FoldsTable({ folds }: { folds: WalkForwardFoldReport[] }) {
   );
 }
 
-function RawJsonViewer({ data }: { data: unknown }) {
+const MAX_RAW_JSON_PREVIEW_CHARS = 100_000;
+
+export function RawJsonViewer({ data }: { data: unknown }) {
   const [open, setOpen] = useState(false);
+  const [showFull, setShowFull] = useState(false);
   const formatted = useMemo(() => (open ? JSON.stringify(data, null, 2) : ""), [open, data]);
+  const isTruncated = open && !showFull && formatted.length > MAX_RAW_JSON_PREVIEW_CHARS;
+  const preview = isTruncated ? `${formatted.slice(0, MAX_RAW_JSON_PREVIEW_CHARS)}\n...（已截断，完整内容共 ${Math.ceil(formatted.length / 1024)} KB）` : formatted;
 
   return (
     <div className="rounded-lg border border-white/[0.07] bg-black/30">
@@ -63,9 +120,23 @@ function RawJsonViewer({ data }: { data: unknown }) {
         {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
       </button>
       {open && (
-        <pre className="max-h-60 overflow-auto border-t border-white/[0.06] p-3 font-mono text-[11px] text-slate-300">
-          {formatted}
-        </pre>
+        <div className="border-t border-white/[0.06]">
+          <pre className="max-h-60 overflow-auto p-3 font-mono text-[11px] text-slate-300">
+            {preview}
+          </pre>
+          {isTruncated && (
+            <div className="flex items-center justify-between border-t border-white/[0.06] px-3 py-1.5 text-[11px] text-slate-400">
+              <span>仅展示前 100 KB 以避免界面卡顿</span>
+              <button
+                type="button"
+                onClick={() => setShowFull(true)}
+                className="text-amber-300 hover:text-amber-200"
+              >
+                展开全部
+              </button>
+            </div>
+          )}
+        </div>
       )}
     </div>
   );
@@ -79,6 +150,24 @@ interface NodeOutputPanelProps {
 
 export function NodeOutputPanel({ pipeline, nodeId, runtime }: NodeOutputPanelProps) {
   const rawKey = `${pipeline}:${nodeId}`;
+  const qlibBacktestReport =
+    pipeline === "qlib" && nodeId === "backtest" && !runtime.error && runtime.status !== "running" && runtime.output
+      ? (runtime.output as QlibBacktestReport)
+      : null;
+
+  const qlibKlineBars = useMemo<BacktestKLineBar[]>(() => {
+    if (!qlibBacktestReport) return EMPTY_BARS;
+    if (qlibBacktestReport.kline_bars && qlibBacktestReport.kline_bars.length > 0) {
+      return qlibBacktestReport.kline_bars;
+    }
+    return qlibBacktestReport.equity_curve.map((pt) => ({
+      bar_time: pt.timestamp,
+      open_price: pt.close_price,
+      high_price: pt.close_price,
+      low_price: pt.close_price,
+      close_price: pt.close_price,
+    }));
+  }, [qlibBacktestReport]);
 
   if (runtime.error) {
     return (
@@ -94,10 +183,18 @@ export function NodeOutputPanel({ pipeline, nodeId, runtime }: NodeOutputPanelPr
     );
   }
 
+  if (runtime.status === "running") {
+    return (
+      <div className="rounded-lg border border-amber-400/25 bg-amber-400/5 px-4 py-10 text-center text-xs text-amber-200">
+        节点正在执行中，请稍候...
+      </div>
+    );
+  }
+
   if (!runtime.output) {
     return (
       <div className="rounded-lg border border-dashed border-white/10 bg-black/20 px-4 py-10 text-center text-xs text-slate-400">
-        尚未执行此节点。点击下方「执行此节点」或在顶部运行整条工作流。
+        尚未执行此节点。点击右上角「执行此节点」或在顶部运行整条工作流。
       </div>
     );
   }
@@ -120,7 +217,7 @@ export function NodeOutputPanel({ pipeline, nodeId, runtime }: NodeOutputPanelPr
             </div>
           </div>
           <div className="rounded-lg border border-white/[0.06] bg-black/30 p-2.5">
-            <p className="text-slate-400">各持有期有效样本</p>
+            <p className="text-slate-400">各持仓周期有效样本</p>
             <div className="mt-1.5 flex flex-wrap gap-2">
               {Object.entries(rep.manifest.sample_counts).map(([h, cnt]) => (
                 <span key={h} className="rounded border border-amber-400/25 bg-amber-400/10 px-2 py-0.5 text-amber-200">
@@ -140,7 +237,7 @@ export function NodeOutputPanel({ pipeline, nodeId, runtime }: NodeOutputPanelPr
         <div className="space-y-3 text-xs">
           <div className="rounded-lg border border-white/[0.06] bg-black/30 p-2.5">
             <p className="text-slate-400">
-              Run ID：<span className="font-mono text-cyan-300">{rep.experiment.run_id}</span>
+              实验批次号：<span className="font-mono text-cyan-300">{rep.experiment.run_id}</span>
             </p>
             <p className="mt-1 text-slate-400">
               暂存目录：<span className="font-mono text-slate-200">{rep.experiment.staging_dir}</span>
@@ -148,7 +245,7 @@ export function NodeOutputPanel({ pipeline, nodeId, runtime }: NodeOutputPanelPr
           </div>
           {Object.entries(rep.walk_forward_folds).map(([h, folds]) => (
             <div key={h} className="space-y-1.5">
-              <p className="font-semibold text-slate-200">持有期 {h}（样本 {rep.sample_counts[h] ?? 0}）</p>
+              <p className="font-semibold text-slate-200">持仓周期 {h}（样本 {rep.sample_counts[h] ?? 0}）</p>
               <FoldsTable folds={folds} />
             </div>
           ))}
@@ -165,7 +262,11 @@ export function NodeOutputPanel({ pipeline, nodeId, runtime }: NodeOutputPanelPr
             <div className="grid grid-cols-2 gap-2">
               <div className="rounded-lg border border-white/[0.06] bg-black/30 p-2.5">
                 <p className="text-slate-400">策略总收益</p>
-                <p className="mt-0.5 text-sm font-semibold text-emerald-300">
+                <p
+                  className={`mt-0.5 text-sm font-semibold ${
+                    rep.backtest_summary.shadow_report.total_return_pct >= 0 ? "text-emerald-300" : "text-rose-300"
+                  }`}
+                >
                   {(rep.backtest_summary.shadow_report.total_return_pct * 100).toFixed(2)}%
                 </p>
               </div>
@@ -178,14 +279,32 @@ export function NodeOutputPanel({ pipeline, nodeId, runtime }: NodeOutputPanelPr
               </div>
             </div>
           )}
+          {rep.backtest_summary && (rep.backtest_summary.kline_bars?.length ?? 0) > 0 && (
+            <BacktestKLineChart
+              bars={rep.backtest_summary.kline_bars ?? EMPTY_BARS}
+              trades={rep.backtest_summary.shadow_report.trades ?? EMPTY_TRADES}
+              interval={rep.backtest_summary.kline_interval}
+              title={`${rep.backtest_summary.product_code} 买卖点 K 线`}
+              height={220}
+              compact
+            />
+          )}
           <div className="overflow-x-auto rounded-lg border border-white/[0.06] bg-[#101722]">
             <table className="data-table w-full text-left text-[11px]">
               <thead className="border-b border-white/[0.06] bg-black/40 text-slate-400">
                 <tr>
-                  <th className="px-2.5 py-1.5">周期</th>
-                  <th className="px-2.5 py-1.5">MAE</th>
-                  <th className="px-2.5 py-1.5">方向率</th>
-                  <th className="px-2.5 py-1.5">IC / RankIC</th>
+                  <th className="whitespace-nowrap px-2.5 py-1.5">
+                    <HeaderWithTip label="周期" tip="预测目标持仓周期。" />
+                  </th>
+                  <th className="whitespace-nowrap px-2.5 py-1.5">
+                    <HeaderWithTip label="MAE" tip="样本外平均绝对误差，越小越准确。" />
+                  </th>
+                  <th className="whitespace-nowrap px-2.5 py-1.5">
+                    <HeaderWithTip label="方向率" tip="样本外涨跌方向判断正确的比例。" />
+                  </th>
+                  <th className="whitespace-nowrap px-2.5 py-1.5">
+                    <HeaderWithTip label="IC / RankIC" tip="预测值与真实收益的皮尔逊/斯皮尔曼相关系数。" align="right" />
+                  </th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/[0.04]">
@@ -210,8 +329,14 @@ export function NodeOutputPanel({ pipeline, nodeId, runtime }: NodeOutputPanelPr
     const rep = runtime.output as TimesFMExportReport;
     return (
       <div className="space-y-3 text-xs">
-        <div className="flex items-center gap-2 rounded-lg border border-emerald-400/30 bg-emerald-500/10 p-2.5 text-emerald-200">
-          <CheckCircle2 className="size-4 shrink-0" />
+        <div
+          className={`flex items-center gap-2 rounded-lg border p-2.5 ${
+            rep.verified
+              ? "border-emerald-400/30 bg-emerald-500/10 text-emerald-200"
+              : "border-rose-400/30 bg-rose-500/10 text-rose-200"
+          }`}
+        >
+          {rep.verified ? <CheckCircle2 className="size-4 shrink-0" /> : <AlertCircle className="size-4 shrink-0" />}
           <span>
             {rep.verified ? "不可变模型包回读自检通过" : "校验未通过"} · {Object.keys(rep.files).length} 个文件
           </span>
@@ -220,6 +345,127 @@ export function NodeOutputPanel({ pipeline, nodeId, runtime }: NodeOutputPanelPr
           <p className="truncate">目录: {rep.output_model_dir}</p>
           <p className="mt-1 truncate text-slate-400">校验文件: {rep.checksum_path}</p>
         </div>
+        <RawJsonViewer key={rawKey} data={rep} />
+      </div>
+    );
+  }
+
+  if (pipeline === "lightgbm") {
+    if (nodeId === "samples") {
+      const rep = runtime.output as LightGBMSamplesReport;
+      return (
+        <div className="space-y-3 text-xs">
+          <div className="grid grid-cols-2 gap-2">
+            <div className="rounded-lg border border-white/[0.06] bg-black/30 p-2.5">
+              <p className="text-slate-400">标的代码 / 行情数据源</p>
+              <p className="mt-0.5 font-semibold text-slate-100">
+                {rep.product_code} ({rep.source_mode})
+              </p>
+            </div>
+            <div className="rounded-lg border border-white/[0.06] bg-black/30 p-2.5">
+              <p className="text-slate-400">样本导出路径</p>
+              <p className="mt-0.5 truncate font-mono text-[11px] text-cyan-300" title={rep.samples_output_path}>
+                {rep.samples_output_path}
+              </p>
+            </div>
+          </div>
+          <div className="rounded-lg border border-white/[0.06] bg-black/30 p-2.5">
+            <p className="text-slate-400">各持仓周期有效 PIT 样本</p>
+            <div className="mt-1.5 flex flex-wrap gap-2">
+              {Object.entries(rep.sample_counts).map(([h, cnt]) => (
+                <span key={h} className="rounded border border-amber-400/25 bg-amber-400/10 px-2 py-0.5 text-amber-200">
+                  {h}: {cnt}
+                </span>
+              ))}
+            </div>
+          </div>
+          <RawJsonViewer key={rawKey} data={rep} />
+        </div>
+      );
+    }
+
+    if (nodeId === "validate") {
+      const rep = runtime.output as LightGBMValidateReport;
+      return (
+        <div className="space-y-3 text-xs">
+          <div className="rounded-lg border border-white/[0.06] bg-black/30 p-2.5">
+            <p className="text-slate-400">
+              标的代码：<span className="font-semibold text-slate-100">{rep.product_code}</span> ({rep.source_mode})
+            </p>
+            {rep.samples_path && (
+              <p className="mt-1 truncate font-mono text-[11px] text-cyan-300">样本文件路径：{rep.samples_path}</p>
+            )}
+          </div>
+          {Object.entries(rep.walk_forward_folds).map(([h, folds]) => (
+            <div key={h} className="space-y-1.5">
+              <p className="font-semibold text-slate-200">持仓周期 {h}（样本 {rep.sample_counts[h] ?? 0}）</p>
+              <FoldsTable folds={folds} />
+            </div>
+          ))}
+          <RawJsonViewer key={rawKey} data={rep} />
+        </div>
+      );
+    }
+
+    if (nodeId === "train") {
+      const rep = runtime.output as LightGBMTrainReport;
+      return (
+        <div className="space-y-3 text-xs">
+          <div className="flex items-center gap-2 rounded-lg border border-emerald-400/30 bg-emerald-500/10 p-2.5 text-emerald-200">
+            <CheckCircle2 className="size-4 shrink-0" />
+            <span>LightGBM 回归 + 分类 + 时间校准产物已落盘</span>
+          </div>
+          <div className="rounded-lg border border-white/[0.06] bg-black/30 p-2.5 font-mono text-[11px] text-slate-300">
+            <p className="truncate">模型导出目录：{rep.model_output_dir}</p>
+            {rep.samples_path && <p className="mt-1 truncate text-slate-400">样本文件路径：{rep.samples_path}</p>}
+          </div>
+          <div className="rounded-lg border border-white/[0.06] bg-black/30 p-2.5">
+            <p className="text-slate-400">各持仓周期训练样本</p>
+            <div className="mt-1.5 flex flex-wrap gap-2">
+              {Object.entries(rep.sample_counts).map(([h, cnt]) => (
+                <span key={h} className="rounded border border-amber-400/25 bg-amber-400/10 px-2 py-0.5 text-amber-200">
+                  {h}: {cnt}
+                </span>
+              ))}
+            </div>
+          </div>
+          <RawJsonViewer key={rawKey} data={rep} />
+        </div>
+      );
+    }
+
+    const rep = runtime.output as BacktestSummary;
+    const s = rep.shadow_report;
+    return (
+      <div className="space-y-3 text-xs">
+        <div className="grid grid-cols-2 gap-2">
+          <div className="rounded-lg border border-white/[0.06] bg-black/30 p-2.5">
+            <p className="text-slate-400">策略总收益</p>
+            <p
+              className={`mt-0.5 text-sm font-semibold ${
+                s.total_return_pct >= 0 ? "text-emerald-300" : "text-rose-300"
+              }`}
+            >
+              {(s.total_return_pct * 100).toFixed(2)}%
+            </p>
+          </div>
+          <div className="rounded-lg border border-white/[0.06] bg-black/30 p-2.5">
+            <p className="text-slate-400">最大回撤 / 成交</p>
+            <p className="mt-0.5 text-sm font-semibold text-amber-200">
+              {(s.max_drawdown_pct * 100).toFixed(2)}% · {s.total_trades} 笔
+            </p>
+          </div>
+        </div>
+        {(rep.kline_bars?.length ?? 0) > 0 && (
+          <BacktestKLineChart
+            bars={rep.kline_bars ?? EMPTY_BARS}
+            trades={s.trades ?? EMPTY_TRADES}
+            interval={rep.kline_interval}
+            title={`${rep.product_code} 买卖点 K 线`}
+            height={220}
+            compact
+          />
+        )}
         <RawJsonViewer key={rawKey} data={rep} />
       </div>
     );
@@ -253,16 +499,48 @@ export function NodeOutputPanel({ pipeline, nodeId, runtime }: NodeOutputPanelPr
           <table className="data-table w-full text-left text-[11px]">
             <thead className="border-b border-white/[0.06] bg-black/40 text-slate-400">
               <tr>
-                <th className="px-2.5 py-1.5">因子</th>
-                <th className="px-2.5 py-1.5">IC</th>
-                <th className="px-2.5 py-1.5">RankIC</th>
-                <th className="px-2.5 py-1.5">覆盖率</th>
+                <th className="whitespace-nowrap px-2.5 py-1.5 text-center">
+                  <HeaderWithTip
+                    label="因子"
+                    tip="参与预测力评估的因子中文名称及对应代码。"
+                    align="center"
+                  />
+                </th>
+                <th className="whitespace-nowrap px-2.5 py-1.5">
+                  <HeaderWithTip
+                    label="IC"
+                    tip="信息系数（皮尔逊相关系数），衡量因子值与未来收益率的线性相关性，取值 -1 到 1，绝对值越大预测力越强。"
+                  />
+                </th>
+                <th className="whitespace-nowrap px-2.5 py-1.5">
+                  <HeaderWithTip
+                    label="RankIC"
+                    tip="秩信息系数（斯皮尔曼相关系数），衡量因子排序与未来收益排序的相关性，抗异常值干扰更稳健。"
+                    align="center"
+                  />
+                </th>
+                <th className="whitespace-nowrap px-2.5 py-1.5">
+                  <HeaderWithTip
+                    label="覆盖率"
+                    tip="非空有效样本占总样本的比例，过低说明该因子在较多时间点存在数据缺失。"
+                    align="right"
+                  />
+                </th>
               </tr>
             </thead>
             <tbody className="divide-y divide-white/[0.04]">
               {rep.metrics.map((m) => (
                 <tr key={m.factor_name}>
-                  <td className="px-2.5 py-1.5 font-mono text-slate-200">{m.factor_name}</td>
+                  <td className="px-2.5 py-1.5 text-center text-slate-200">
+                    {m.description ? (
+                      <div className="flex flex-col items-center leading-tight">
+                        <span>{m.description}</span>
+                        <span className="mt-0.5 font-mono text-[10px] text-slate-400">（{m.factor_name}）</span>
+                      </div>
+                    ) : (
+                      <span className="font-mono">{m.factor_name}</span>
+                    )}
+                  </td>
                   <td className="px-2.5 py-1.5 text-amber-300">{m.ic !== null ? m.ic.toFixed(4) : "-"}</td>
                   <td className="px-2.5 py-1.5 text-emerald-300">{m.rank_ic !== null ? m.rank_ic.toFixed(4) : "-"}</td>
                   <td className="px-2.5 py-1.5 text-slate-300">{(m.coverage_ratio * 100).toFixed(0)}%</td>
@@ -282,15 +560,15 @@ export function NodeOutputPanel({ pipeline, nodeId, runtime }: NodeOutputPanelPr
       <div className="space-y-3 text-xs">
         <div className="rounded-lg border border-white/[0.06] bg-black/30 p-2.5">
           <p className="text-slate-400">
-            Run ID：<span className="font-mono text-cyan-300">{rep.experiment.run_id}</span>
+            实验批次号：<span className="font-mono text-cyan-300">{rep.experiment.run_id}</span>
           </p>
           {rep.experiment.model_output_dir && (
-            <p className="mt-1 truncate text-emerald-300">模型产物：{rep.experiment.model_output_dir}</p>
+            <p className="mt-1 truncate text-emerald-300">模型导出目录：{rep.experiment.model_output_dir}</p>
           )}
         </div>
         {Object.entries(rep.walk_forward_folds).map(([h, folds]) => (
           <div key={h} className="space-y-1.5">
-            <p className="font-semibold text-slate-200">持有期 {h}（样本 {rep.sample_counts[h] ?? 0}）</p>
+            <p className="font-semibold text-slate-200">持仓周期 {h}（样本 {rep.sample_counts[h] ?? 0}）</p>
             <FoldsTable folds={folds} />
           </div>
         ))}
@@ -307,7 +585,9 @@ export function NodeOutputPanel({ pipeline, nodeId, runtime }: NodeOutputPanelPr
         <div className="grid grid-cols-2 gap-2">
           <div className="rounded-lg border border-white/[0.06] bg-black/30 p-2.5">
             <p className="text-slate-400">策略累计 / 基准</p>
-            <p className="mt-0.5 font-semibold text-emerald-300">
+            <p
+              className={`mt-0.5 font-semibold ${s.total_return >= 0 ? "text-emerald-300" : "text-rose-300"}`}
+            >
               {(s.total_return * 100).toFixed(2)}% / {(s.benchmark_return * 100).toFixed(2)}%
             </p>
           </div>
@@ -326,10 +606,22 @@ export function NodeOutputPanel({ pipeline, nodeId, runtime }: NodeOutputPanelPr
           <div className="rounded-lg border border-white/[0.06] bg-black/30 p-2.5">
             <p className="text-slate-400">成交 / 费用</p>
             <p className="mt-0.5 font-semibold text-slate-200">
-              {s.trade_count} 笔 · ¥{s.total_fees.toFixed(1)}
+              {s.trade_count} 笔 · {rep.currency === "USD" ? "$" : "¥"}{s.total_fees.toFixed(1)}
             </p>
           </div>
         </div>
+        {qlibKlineBars.length > 0 && (
+          <BacktestKLineChart
+            bars={qlibKlineBars}
+            trades={rep.trades ?? EMPTY_TRADES}
+            interval={rep.freq}
+            currency={rep.currency}
+            quantityUnit={rep.quantity_unit}
+            title={`${rep.instrument} ${rep.freq.endsWith("min") ? "短线模拟成交" : "买卖点"} K 线`}
+            height={220}
+            compact
+          />
+        )}
         <RawJsonViewer key={rawKey} data={rep} />
       </div>
     );

@@ -35,22 +35,24 @@ class TimesFMPrepareRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    source_mode: TimesFMSourceMode = Field(default="kline", description="行情来源：quotes / reference / kline")
-    product_code: str | None = Field(default=None, min_length=1, description="标的编码，缺省取默认标的")
-    freq: TimesFMFreq = Field(default="1h", description="等频序列频率")
-    kline_interval: str | None = Field(default=None, min_length=1, description="kline 模式源周期，缺省随频率选择")
+    source_mode: TimesFMSourceMode = Field(
+        default="kline", description="行情数据源：quotes（盘口双边报价）/ reference（参考行情）/ kline（多周期 K 线）"
+    )
+    product_code: str | None = Field(default=None, min_length=1, description="标的代码，缺省取默认标的")
+    freq: TimesFMFreq = Field(default="day", description="K 线周期")
+    kline_interval: str | None = Field(default=None, min_length=1, description="kline 模式源周期，缺省随 K 线周期选择")
     kline_source: KLineSource | None = Field(default=None, description="kline 模式采集来源")
-    factor_preset: TimesFMFactorPreset = Field(default="gold_multifactor", description="过去协变量因子预设")
-    context_length: int = Field(default=512, ge=32, le=15360, description="上下文长度")
+    factor_preset: TimesFMFactorPreset = Field(default="gold_multifactor", description="因子组合")
+    context_length: int = Field(default=64, ge=32, le=15360, description="历史回看窗口（K 线根数）")
     stride: int = Field(default=1, ge=1, le=1000, description="样本采样步长")
     horizons: list[HoldingPeriod] = Field(
         default_factory=lambda: [HoldingPeriod.D1, HoldingPeriod.W1],
         min_length=1,
-        description="目标持有期列表",
+        description="持仓周期列表",
     )
-    spread_pct: float = Field(default=0.002, gt=0.0, lt=0.05, allow_inf_nan=False, description="估算双边点差比例")
-    exclude_synthetic: bool = Field(default=True, description="quotes 模式下是否排除合成报价")
-    output_dir: str | None = Field(default=None, min_length=1, description="可选数据集输出目录")
+    spread_pct: float = Field(default=0.002, gt=0.0, lt=0.05, allow_inf_nan=False, description="买卖点差比例")
+    exclude_synthetic: bool = Field(default=True, description="是否排除模拟合成报价")
+    output_dir: str | None = Field(default=None, min_length=1, description="数据输出目录（可选）")
 
 
 class TimesFMPrepareReport(BaseModel):
@@ -65,30 +67,34 @@ class TimesFMTrainRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    dataset_dir: str | None = Field(default=None, min_length=1, description="数据集目录")
-    experiment_name: str = Field(default="gold_timesfm_multifactor", min_length=1, max_length=120)
+    dataset_dir: str | None = Field(default=None, min_length=1, description="数据集目录（留空继承上游）")
+    experiment_name: str = Field(
+        default="gold_timesfm_multifactor", min_length=1, max_length=120, description="实验名称"
+    )
     train_mode: TimesFMTrainMode = Field(default="multifactor_head", description="训练模式")
     head_model_type: TimesFMHeadModelType = Field(default="lgb", description="融合头模型类型")
-    horizons: list[HoldingPeriod] | None = Field(default=None, min_length=1, description="缺省使用数据集持有期")
-    n_splits: int = Field(default=3, ge=1, le=10, description="Walk-Forward 折数")
-    holdout_ratio: float = Field(default=0.2, ge=0.0, lt=0.5, allow_inf_nan=False, description="尾部独立留出比例")
-    num_boost_round: int = Field(default=80, ge=10, le=500, description="树模型迭代轮数")
-    confidence_level: float = Field(default=0.9, gt=0.5, lt=1.0, allow_inf_nan=False, description="下界置信水平")
-    batch_size: int = Field(default=16, ge=1, le=64, description="TimesFM 批量推理大小")
-    max_samples: int | None = Field(default=None, ge=100, description="每持有期最大训练样本数（均匀抽样）")
-    use_covariates: bool = Field(default=True, description="是否使用协变量条件预测")
+    horizons: list[HoldingPeriod] | None = Field(
+        default=None, min_length=1, description="持仓周期列表（缺省继承数据集）"
+    )
+    n_splits: int = Field(default=3, ge=1, le=10, description="滚动验证折数")
+    holdout_ratio: float = Field(default=0.2, ge=0.0, lt=0.5, allow_inf_nan=False, description="样本外留出比例")
+    num_boost_round: int = Field(default=80, ge=10, le=500, description="迭代轮数")
+    confidence_level: float = Field(default=0.9, gt=0.5, lt=1.0, allow_inf_nan=False, description="收益下界置信度")
+    batch_size: int = Field(default=16, ge=1, le=64, description="推理批大小")
+    max_samples: int | None = Field(default=None, ge=100, description="每持仓周期最大训练样本数（均匀抽样）")
+    use_covariates: bool = Field(default=True, description="是否启用协变量条件预测")
     finetune_epochs: int = Field(default=1, ge=1, le=20, description="微调轮数")
     finetune_lr: float = Field(default=1e-4, gt=0.0, allow_inf_nan=False, description="微调学习率")
     finetune_batch_size: int = Field(default=4, ge=1, le=32, description="微调批大小")
-    unfreeze_last_layers: int = Field(default=0, ge=0, le=8, description="额外解冻的末尾 Transformer 层数")
-    output_model_dir: str | None = Field(default=None, min_length=1, description="可选一步导出的模型目录")
+    unfreeze_last_layers: int = Field(default=0, ge=0, le=8, description="解冻末尾层数")
+    output_model_dir: str | None = Field(default=None, min_length=1, description="模型导出目录（可选）")
 
 
 class TimesFMTrainReport(BaseModel):
     """训练与滚动样本外评估报告。"""
 
     experiment: TimesFMExperimentRecord = Field(description="实验记录")
-    sample_counts: dict[str, int] = Field(default_factory=dict, description="各持有期训练池样本数")
+    sample_counts: dict[str, int] = Field(default_factory=dict, description="各持仓周期训练池样本数")
     walk_forward_folds: dict[str, list[WalkForwardFoldReport]] = Field(default_factory=dict)
     trained_model_info: dict[str, object] | None = Field(default=None, description="暂存产物模型元信息")
 
@@ -98,13 +104,16 @@ class TimesFMBacktestRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    run_id: str | None = Field(default=None, min_length=1, description="实验运行标识，缺省取最近一次")
-    model_dir: str | None = Field(default=None, min_length=1, description="显式模型目录（优先于 run_id）")
-    dataset_dir: str | None = Field(default=None, min_length=1, description="回测数据集目录，缺省取实验数据集")
-    initial_cash: float = Field(default=100000.0, gt=0.0, allow_inf_nan=False)
-    trade_grams_per_order: float = Field(default=2.0, gt=0.0, allow_inf_nan=False)
-    dca_step_interval: int = Field(default=5, ge=1)
-    batch_size: int = Field(default=16, ge=1, le=64)
+    run_id: str | None = Field(default=None, min_length=1, description="实验批次号（留空继承上游）")
+    model_dir: str | None = Field(default=None, min_length=1, description="模型产物目录（优先于实验批次号）")
+    dataset_dir: str | None = Field(default=None, min_length=1, description="数据集目录（缺省继承实验数据集）")
+    initial_cash: float = Field(default=100000.0, gt=0.0, allow_inf_nan=False, description="初始资金（元）")
+    trade_grams_per_order: float = Field(default=2.0, gt=0.0, allow_inf_nan=False, description="单笔交易量（克）")
+    dca_step_interval: int = Field(default=5, ge=1, description="定投基准间隔")
+    batch_size: int = Field(default=16, ge=1, le=64, description="推理批大小")
+    edge_threshold: float = Field(default=0.001, allow_inf_nan=False, description="开仓净收益门槛")
+    use_lcb_gate: bool = Field(default=True, description="开仓是否要求收益置信下界（LCB）超过门槛")
+    apply_news_risk: bool = Field(default=False, description="历史回测是否启用实时新闻风控拦截")
     start_time: AwareDatetime | None = Field(default=None, description="可选回测起始（不得早于校准结束）")
     end_time: AwareDatetime | None = Field(default=None, description="可选回测结束")
 
@@ -119,12 +128,12 @@ class TimesFMBacktestRequest(BaseModel):
 class TimesFMBacktestReport(BaseModel):
     """严格样本外预测评估与交易层影子回测报告。"""
 
-    run_id: str | None = Field(default=None, description="关联实验运行标识")
+    run_id: str | None = Field(default=None, description="关联实验批次号")
     model_info: dict[str, object] = Field(default_factory=dict, description="模型元信息")
     holdout_start_at: AwareDatetime = Field(description="样本外回测起始（晚于校准结束）")
     holdout_end_at: AwareDatetime = Field(description="样本外回测结束")
     horizon_metrics: dict[str, TimesFMHorizonBacktestMetrics] = Field(default_factory=dict)
-    mapped_horizons: dict[str, str] = Field(default_factory=dict, description="缺失持有期到已训练持有期的映射")
+    mapped_horizons: dict[str, str] = Field(default_factory=dict, description="缺失持仓周期到已训练持仓周期的映射")
     backtest_summary: BacktestSummary | None = Field(default=None, description="交易层影子回测汇总")
 
 
@@ -133,8 +142,10 @@ class TimesFMExportRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    run_id: str | None = Field(default=None, min_length=1, description="实验运行标识，缺省取最近一次")
-    output_model_dir: str = Field(min_length=1, description="导出目录")
+    run_id: str | None = Field(default=None, min_length=1, description="实验批次号（留空继承上游）")
+    output_model_dir: str | None = Field(
+        default=None, min_length=1, description="模型导出目录（留空自动生成带版本号目录）"
+    )
 
 
 class TimesFMExportReport(BaseModel):

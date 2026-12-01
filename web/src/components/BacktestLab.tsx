@@ -2,12 +2,15 @@ import { ColorType, HistogramSeries, createChart, type Time } from "lightweight-
 import { Play } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { BacktestSummary } from "../api/types";
+import { BacktestKLineChart, EMPTY_BARS, EMPTY_TRADES } from "./BacktestKLineChart";
 
 interface BacktestLabProps {
   busyAction: string | null;
   result: BacktestSummary | null;
   onRunBacktest: (params: { initial_cash: number; trade_grams: number; dca_step_interval: number }) => void;
 }
+
+const HISTOGRAM_CHART_HEIGHT = 220;
 
 export function BacktestLab({ busyAction, result, onRunBacktest }: BacktestLabProps) {
   const [cash, setCash] = useState("100000");
@@ -19,7 +22,8 @@ export function BacktestLab({ busyAction, result, onRunBacktest }: BacktestLabPr
     if (!result || !chartContainerRef.current) return;
     const container = chartContainerRef.current;
     const chart = createChart(container, {
-      height: 220,
+      autoSize: true,
+      height: HISTOGRAM_CHART_HEIGHT,
       layout: {
         background: { type: ColorType.Solid, color: "#101722" },
         textColor: "#64748b",
@@ -59,14 +63,40 @@ export function BacktestLab({ busyAction, result, onRunBacktest }: BacktestLabPr
     );
     chart.timeScale().fitContent();
 
-    const handleResize = () => {
-      if (chartContainerRef.current) {
-        chart.applyOptions({ width: chartContainerRef.current.clientWidth });
-      }
-    };
-    window.addEventListener("resize", handleResize);
+    // 隐藏态挂载或隐藏期间窗口缩放会导致初始宽度为 0，恢复可见后需重新适配时间轴
+    let rafId: number | null = null;
+    let lastWidth = container.clientWidth;
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver((entries) => {
+        const rect = entries[entries.length - 1]?.contentRect;
+        if (!rect) return;
+        const width = Math.round(rect.width);
+        const height = Math.round(rect.height);
+        if (width <= 0 || height <= 0) {
+          lastWidth = 0;
+          if (rafId !== null) {
+            cancelAnimationFrame(rafId);
+            rafId = null;
+          }
+          return;
+        }
+        if (lastWidth > 0 && Math.abs(width - lastWidth) < 2) {
+          return;
+        }
+        lastWidth = width;
+        if (rafId !== null) cancelAnimationFrame(rafId);
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          chart.timeScale().fitContent();
+        });
+      });
+      observer.observe(container);
+    }
+
     return () => {
-      window.removeEventListener("resize", handleResize);
+      observer?.disconnect();
+      if (rafId !== null) cancelAnimationFrame(rafId);
       chart.remove();
     };
   }, [result]);
@@ -189,6 +219,16 @@ export function BacktestLab({ busyAction, result, onRunBacktest }: BacktestLabPr
             </div>
           </div>
 
+          {(result.kline_bars?.length ?? 0) > 0 && (
+            <BacktestKLineChart
+              bars={result.kline_bars ?? EMPTY_BARS}
+              trades={result.shadow_report.trades ?? EMPTY_TRADES}
+              interval={result.kline_interval}
+              title={`${result.product_code} 回测 K 线与买卖点`}
+              height={320}
+            />
+          )}
+
           <div className="overflow-hidden rounded-xl border border-white/[0.06] bg-black/30 p-3 backdrop-blur-md">
             <div className="mb-2 flex items-center gap-4 px-2 text-[11px] text-slate-400">
               <span className="inline-flex items-center gap-1.5">
@@ -202,7 +242,7 @@ export function BacktestLab({ busyAction, result, onRunBacktest }: BacktestLabPr
                 </span>
               ))}
             </div>
-            <div ref={chartContainerRef} className="w-full" />
+            <div ref={chartContainerRef} style={{ height: HISTOGRAM_CHART_HEIGHT }} className="w-full" />
           </div>
         </div>
       )}

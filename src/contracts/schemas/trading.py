@@ -2,7 +2,16 @@
 
 from typing import Literal
 
-from pydantic import AwareDatetime, BaseModel, Field, NonNegativeFloat, PositiveFloat, PositiveInt, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    NonNegativeFloat,
+    PositiveFloat,
+    PositiveInt,
+    model_validator,
+)
 
 from src.contracts.domains.account import OrderEvent
 from src.contracts.domains.execution import BatchOrderInstruction, RFQFillResult
@@ -12,13 +21,33 @@ from src.contracts.enums.trading import PaperEngine, TradeDirection
 class BacktestRunRequest(BaseModel):
     """历史 PIT 回测运行请求模型。"""
 
-    product_code: str | None = Field(default=None, min_length=1, description="回测产品编码，缺省读取默认配置")
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    product_code: str | None = Field(
+        default=None, min_length=1, description="回测产品编码，缺省继承训练标的或读取默认配置"
+    )
     start_time: AwareDatetime | None = Field(default=None, description="回测起始时间（带时区）")
     end_time: AwareDatetime | None = Field(default=None, description="回测结束时间（带时区）")
-    quotes_file: str | None = Field(default=None, description="可选离线行情 JSONL 文件路径")
+    quotes_file: str | None = Field(default=None, min_length=1, description="可选离线行情 JSONL 文件路径")
     initial_cash: PositiveFloat | None = Field(default=None, allow_inf_nan=False, description="初始资金（元）")
-    trade_grams: PositiveFloat | None = Field(default=None, allow_inf_nan=False, description="单次决策基准克重（克）")
-    dca_step_interval: PositiveInt = Field(default=5, description="定投基准采样步长")
+    trade_grams: PositiveFloat | None = Field(default=None, allow_inf_nan=False, description="单笔交易量（克）")
+    dca_step_interval: PositiveInt = Field(default=5, description="定投基准间隔")
+    model_dir: str | None = Field(
+        default=None,
+        min_length=1,
+        description="模型产物目录（可选，留空使用当前在线预测器）",
+    )
+    allow_cross_source: bool = Field(default=False, description="显式允许跨标的或跨行情来源回测")
+    edge_threshold: float = Field(default=0.001, allow_inf_nan=False, description="开仓净收益门槛")
+    use_lcb_gate: bool = Field(default=True, description="开仓是否要求收益置信下界（LCB）超过门槛")
+    apply_news_risk: bool = Field(default=False, description="历史回测是否启用实时新闻风控拦截")
+
+    @model_validator(mode="after")
+    def _validate_time_range(self) -> "BacktestRunRequest":
+        """校验回测起始时间不得晚于结束时间。"""
+        if self.start_time is not None and self.end_time is not None and self.start_time > self.end_time:
+            raise ValueError("回测起始时间不得晚于结束时间")
+        return self
 
 
 class FeasibilityRequest(BaseModel):

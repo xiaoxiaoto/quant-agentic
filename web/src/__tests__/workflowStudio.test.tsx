@@ -1,8 +1,13 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api } from "../api/client";
 import type {
+  BacktestSummary,
+  LightGBMSamplesReport,
+  LightGBMTrainReport,
+  LightGBMValidateReport,
+  ModelStatusResponse,
   QlibBacktestReport,
   QlibExperimentRecord,
   QlibExportReport,
@@ -16,7 +21,9 @@ import type {
   TimesFMStatusResponse,
   TimesFMTrainReport,
 } from "../api/types";
+import { ResearchView } from "../components/ResearchView";
 import { ModelWorkflowStudio } from "../components/workflow/ModelWorkflowStudio";
+import { applyQlibResearchPreset, createInitialQlibParams } from "../components/workflow/types";
 
 // jsdom 不计算布局尺寸，轻量代理 ReactFlow 容器并直接渲染真实的自定义 WorkflowNodeCard
 vi.mock("@xyflow/react", () => ({
@@ -26,6 +33,7 @@ vi.mock("@xyflow/react", () => ({
   Handle: () => null,
   MarkerType: { ArrowClosed: "arrowclosed" },
   Position: { Left: "left", Right: "right" },
+  useReactFlow: () => ({ fitView: vi.fn() }),
   ReactFlow: ({
     nodes,
     nodeTypes,
@@ -51,9 +59,45 @@ vi.mock("@xyflow/react", () => ({
   ),
 }));
 
+const {
+  chartCreateMock,
+  chartFitContentMock,
+  chartCreateSeriesMarkersMock,
+} = vi.hoisted(() => ({
+  chartCreateMock: vi.fn(),
+  chartFitContentMock: vi.fn(),
+  chartCreateSeriesMarkersMock: vi.fn(),
+}));
+
+vi.mock("lightweight-charts", () => ({
+  CandlestickSeries: "candlestick",
+  HistogramSeries: "histogram",
+  ColorType: { Solid: "solid" },
+  CrosshairMode: { Normal: 0 },
+  createChart: (element: unknown, options: unknown) => {
+    chartCreateMock(element, options);
+    return {
+      addSeries: () => ({
+        setData: vi.fn(),
+      }),
+      timeScale: () => ({ fitContent: chartFitContentMock }),
+      subscribeCrosshairMove: vi.fn(),
+      remove: vi.fn(),
+    };
+  },
+  createSeriesMarkers: (series: unknown, markers: unknown) => {
+    chartCreateSeriesMarkersMock(series, markers);
+    return { detach: vi.fn() };
+  },
+}));
+
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  chartCreateMock.mockReset();
+  chartFitContentMock.mockReset();
+  chartCreateSeriesMarkersMock.mockReset();
 });
 
 const MOCK_TIMESFM_STATUS: TimesFMStatusResponse = {
@@ -252,6 +296,31 @@ describe("ModelWorkflowStudio", () => {
     expect(onNotify).toHaveBeenCalledWith("ok", "TimesFM 3.0 工作流执行完成");
   });
 
+  it("Kronos 日频工作流将本次数据集与实验传给后续节点", async () => {
+    vi.spyOn(api, "getTimesfmStatus").mockResolvedValue(MOCK_TIMESFM_STATUS);
+    vi.spyOn(api, "listTimesfmExperiments").mockResolvedValue({ total: 0, experiments: [] });
+    vi.spyOn(api, "getKronosStatus").mockResolvedValue({ assets_ready: true, experiment_count: 1 });
+    vi.spyOn(api, "listKronosExperiments").mockResolvedValue({ total: 0, experiments: [] });
+    const dataset = "/data/kronos/datasets/current";
+    const experiment = { run_id: "kr_latest", experiment_name: "日频", dataset_dir: dataset };
+    const run = vi.spyOn(api, "runKronosNode")
+      .mockResolvedValueOnce({ manifest: { dataset_dir: dataset, days: ["2026-11-26"], coverage: { proxy: 1 } } })
+      .mockResolvedValueOnce({ experiment, sample_count: 42 })
+      .mockResolvedValueOnce({ validation_level: "V0", passed: true })
+      .mockResolvedValueOnce({ run_id: experiment.run_id, verified: true, output_model_dir: "/data/kronos/model" });
+
+    render(<ModelWorkflowStudio onNotify={vi.fn()} />);
+    fireEvent.click(screen.getByRole("tab", { name: "Kronos 积存金日频" }));
+    await screen.findByText(/权重已就绪/);
+    fireEvent.click(screen.getByRole("button", { name: "执行全部流程" }));
+
+    await waitFor(() => expect(run).toHaveBeenCalledTimes(4));
+    expect(run).toHaveBeenNthCalledWith(1, "prepare", {});
+    expect(run).toHaveBeenNthCalledWith(2, "train", expect.objectContaining({ dataset_dir: dataset }));
+    expect(run).toHaveBeenNthCalledWith(3, "backtest", { execution: "proxy", run_id: experiment.run_id, dataset_dir: dataset });
+    expect(run).toHaveBeenNthCalledWith(4, "export", { run_id: experiment.run_id });
+  });
+
   it("上游节点报错时立即中止后续节点执行并展示错误提示", async () => {
     vi.spyOn(api, "getTimesfmStatus").mockResolvedValue(MOCK_TIMESFM_STATUS);
     vi.spyOn(api, "listTimesfmExperiments").mockResolvedValue({ total: 0, experiments: [] });
@@ -306,7 +375,7 @@ describe("ModelWorkflowStudio", () => {
         source_type: "local_sqlite",
         provider_uri: "/tmp/data/qlib_run_1",
         source_mode: "kline",
-        freq: "30min",
+        freq: "1h",
         instruments: ["SGE-Au99.99"],
         fields: ["close"],
         calendar_count: 200,
@@ -327,7 +396,18 @@ describe("ModelWorkflowStudio", () => {
       freq: "day",
       horizon: "1d",
       factor_preset: "au9999_timing",
-      metrics: [],
+      metrics: [
+        {
+          factor_name: "roc_5",
+          description: "5 日动量变化率",
+          expression: "Ref($close, 5) / $close - 1",
+          sample_count: 180,
+          coverage_ratio: 0.98,
+          ic: 0.0412,
+          rank_ic: 0.0523,
+          icir: 0.85,
+        },
+      ],
     };
     const mockTrain: QlibTrainReport = {
       experiment: {
@@ -410,21 +490,100 @@ describe("ModelWorkflowStudio", () => {
     fireEvent.click(screen.getByRole("tab", { name: /Qlib 量化研究/ }));
     await waitFor(() => expect(screen.getByText("pyqlib：v0.9.6")).toBeTruthy());
 
-    // 切换导出频率为 30min，验证 kline_interval 映射为 m30
-    fireEvent.change(screen.getByLabelText("导出频率"), { target: { value: "30min" } });
+    expect((screen.getByLabelText("标的代码") as HTMLSelectElement).value).toBe("WG-XAUUSD");
+    expect((screen.getByLabelText("K 线周期") as HTMLSelectElement).value).toBe("1h");
+    exportSpy.mockResolvedValueOnce({
+      ...mockExport,
+      manifest: { ...mockExport.manifest, instruments: ["WG-XAUUSD"] },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /执行全部流程/ }));
+    await waitFor(() => expect(onNotify).toHaveBeenCalledWith("ok", "Qlib 工作流执行完成"));
+    expect(exportSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ instruments: ["WG-XAUUSD"], freq: "1h", kline_interval: "m60" })
+    );
+    expect(factorsSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ freq: "1h", horizon: "1d", factor_preset: "alpha158_lite", label_mode: "gross" })
+    );
+    expect(trainSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ freq: "1h", horizons: ["1d"], model_type: "linear", train_window_bars: 240, step_bars: 10 })
+    );
+    expect(backtestSpy).toHaveBeenLastCalledWith(expect.objectContaining({
+      instrument: "WG-XAUUSD", horizon: "1d", model_type: "linear", train_window_bars: 240, step_bars: 10,
+      buy_thresh: 0, sell_thresh: -0.01, use_lcb_gate: true, spread_pct: 0.002, open_cost: 0.0003, close_cost: 0.0003,
+    }));
+    expect(signalSpy).not.toHaveBeenCalled();
+
+    // Au99.99 小时频工作流继续将训练产物传给信号节点。
+    fireEvent.click(screen.getByText("数据导出"));
+    fireEvent.click(screen.getByRole("tab", { name: "参数配置" }));
+    fireEvent.change(screen.getByLabelText("标的代码"), { target: { value: "SGE-Au99.99" } });
     fireEvent.click(screen.getByRole("button", { name: /执行全部流程/ }));
 
     await waitFor(() => expect(signalSpy).toHaveBeenCalledTimes(1));
-    expect(exportSpy).toHaveBeenCalledWith(expect.objectContaining({ freq: "30min", kline_interval: "m30" }));
-    expect(factorsSpy).toHaveBeenCalledWith(expect.objectContaining({ provider_uri: "/tmp/data/qlib_run_1" }));
-    expect(trainSpy).toHaveBeenCalledWith(expect.objectContaining({ provider_uri: "/tmp/data/qlib_run_1" }));
-    expect(backtestSpy).toHaveBeenCalledWith(expect.objectContaining({ provider_uri: "/tmp/data/qlib_run_1" }));
+    expect(exportSpy).toHaveBeenCalledWith(expect.objectContaining({ freq: "1h", kline_interval: "m60" }));
+    expect(factorsSpy).toHaveBeenCalledWith(expect.objectContaining({ provider_uri: "/tmp/data/qlib_run_1", freq: "1h" }));
+    expect(trainSpy).toHaveBeenCalledWith(expect.objectContaining({ provider_uri: "/tmp/data/qlib_run_1", freq: "1h" }));
+    expect(backtestSpy).toHaveBeenCalledWith(expect.objectContaining({ provider_uri: "/tmp/data/qlib_run_1", freq: "1h" }));
     expect(signalSpy).toHaveBeenCalledWith(
       expect.objectContaining({
         provider_uri: "/tmp/data/qlib_run_1",
         model_dir: "/tmp/data/models/qlib/v1",
+        freq: "1h",
       })
     );
+
+    // 切换至因子评估节点，验证因子展示为「中文描述（代码）」格式且表头含解释提示
+    fireEvent.click(screen.getByText("因子评估"));
+    expect(screen.getByText("5 日动量变化率")).toBeTruthy();
+    expect(screen.getByText("（roc_5）")).toBeTruthy();
+    expect(screen.getByLabelText("因子说明")).toBeTruthy();
+    expect(screen.getByLabelText("IC说明")).toBeTruthy();
+    expect(screen.getByLabelText("RankIC说明")).toBeTruthy();
+    expect(screen.getByLabelText("覆盖率说明")).toBeTruthy();
+
+    exportSpy.mockResolvedValueOnce({
+      ...mockExport,
+      manifest: { ...mockExport.manifest, freq: "1min", instruments: ["WG-XAUUSD"] },
+    });
+    backtestSpy.mockResolvedValueOnce({
+      ...mockBacktest,
+      instrument: "WG-XAUUSD",
+      freq: "1min",
+      horizon: "1d",
+      currency: "USD",
+      quantity_unit: "oz",
+    });
+    onNotify.mockClear();
+    fireEvent.click(screen.getByText("数据导出"));
+    fireEvent.click(screen.getByRole("tab", { name: "参数配置" }));
+    fireEvent.change(screen.getByLabelText("K 线周期"), { target: { value: "1min" } });
+    fireEvent.click(screen.getByRole("button", { name: /执行全部流程/ }));
+    await waitFor(() => expect(onNotify).toHaveBeenCalledWith("ok", "Qlib 工作流执行完成"));
+    expect(exportSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ instruments: ["WG-XAUUSD"], freq: "1min", kline_interval: "m1" })
+    );
+    expect(trainSpy).toHaveBeenLastCalledWith(expect.objectContaining({
+      freq: "1min", horizons: ["1d"], factor_preset: "alpha158_lite", num_boost_round: 30,
+      train_window_bars: 5000, step_bars: 480,
+    }));
+    expect(backtestSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ instrument: "WG-XAUUSD", freq: "1min", horizon: "1d", trade_unit_grams: 1, buy_thresh: 0.01, sell_thresh: -0.01, use_lcb_gate: false })
+    );
+    expect(signalSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["5min", "4h", "linear", 80, 480, 96, 0.005, -0.01],
+    ["15min", "1h", "lgb", 80, 480, 32, 0, -0.005],
+    ["30min", "1d", "lgb", 30, 240, 16, 0, -0.01],
+  ] as const)("XAUUSD %s 同步采用网格选参结果", (freq, horizon, model, rounds, window, step, buy, sell) => {
+    const params = applyQlibResearchPreset(createInitialQlibParams(), freq, "WG-XAUUSD");
+    const modelParams = { freq, model_type: model, num_boost_round: rounds, train_window_bars: window, step_bars: step };
+    expect(params.factors).toMatchObject({ freq, horizon });
+    expect(params.train).toMatchObject({ ...modelParams, horizons: [horizon] });
+    expect(params.backtest).toMatchObject({
+      ...modelParams, horizon, buy_thresh: buy, sell_thresh: sell, use_lcb_gate: false,
+    });
   });
 
   it("载入未导出模型的 Qlib 历史实验时清除旧 model_dir，且元数据失败时展示错误提示", async () => {
@@ -505,6 +664,160 @@ describe("ModelWorkflowStudio", () => {
     );
   });
 
+  it.each([
+    ["1min", "lgb", "1d"],
+    ["5min", "linear", "4h"],
+    ["15min", "lgb", "1h"],
+    ["30min", "lgb", "1d"],
+  ] as const)(
+    "载入 %s 历史 Qlib 实验后正确回填 factors/backtest/signal 频率并同步 model_type=%s",
+    async (freq, modelType, horizon) => {
+      vi.spyOn(api, "getTimesfmStatus").mockResolvedValue(MOCK_TIMESFM_STATUS);
+      vi.spyOn(api, "listTimesfmExperiments").mockResolvedValue({ total: 0, experiments: [] });
+      vi.spyOn(api, "getQlibStatus").mockResolvedValue(MOCK_QLIB_STATUS);
+
+      const minuteExp: QlibExperimentRecord = {
+        experiment_name: `exp_${freq}`,
+        run_id: `qlib_${freq}`,
+        source_type: "local_sqlite",
+        provider_uri: `/tmp/qlib_${freq}`,
+        instruments: ["WG-XAUUSD"],
+        freq,
+        model_type: modelType,
+        factor_preset: "alpha158_lite",
+        horizons: [horizon],
+        oos_summary: {},
+        serving_compatible: true,
+        model_output_dir: `/tmp/models/${freq}`,
+        qlib_recorder_id: null,
+        created_at: "2026-11-27T08:00:00Z",
+      };
+      // 同时提供一个反向 model_type 的日频实验，验证多次载入能来回切换 backtest.model_type
+      const oppositeModelType = modelType === "lgb" ? "linear" : "lgb";
+      const dayExp: QlibExperimentRecord = {
+        ...minuteExp,
+        experiment_name: "exp_day",
+        run_id: "qlib_day",
+        provider_uri: "/tmp/qlib_day",
+        instruments: ["SGE-Au99.99"],
+        freq: "day",
+        model_type: oppositeModelType,
+        factor_preset: "au9999_timing",
+        horizons: ["1d"],
+        model_output_dir: "/tmp/models/day",
+      };
+
+      vi.spyOn(api, "listQlibExperiments").mockResolvedValue({
+        total: 2,
+        experiments: [minuteExp, dayExp],
+      });
+      const factorsSpy = vi.spyOn(api, "evaluateQlibFactors").mockResolvedValue({
+        source_type: "local_sqlite",
+        provider_uri: minuteExp.provider_uri,
+        instruments: ["WG-XAUUSD"],
+        freq,
+        horizon,
+        factor_preset: "alpha158_lite",
+        metrics: [],
+      });
+      const backtestSpy = vi.spyOn(api, "backtestQlib").mockResolvedValue({
+        instrument: "WG-XAUUSD",
+        provider_uri: minuteExp.provider_uri,
+        freq,
+        horizon,
+        factor_preset: "alpha158_lite",
+        window_mode: "rolling",
+        summary: {
+          initial_cash: 100000,
+          total_return: 0.05,
+          benchmark_return: 0.02,
+          excess_return: 0.03,
+          annual_return: 0.05,
+          sharpe_ratio: 1.2,
+          calmar_ratio: 2.0,
+          max_drawdown: 0.02,
+          win_rate: 0.55,
+          trade_count: 2,
+          round_trip_count: 1,
+          total_fees: 5,
+          final_equity: 105000,
+          bars_evaluated: 50,
+        },
+        walk_forward_folds: [],
+        trades: [],
+        equity_curve: [],
+      });
+      const signalSpy = vi.spyOn(api, "generateQlibSignal").mockResolvedValue({
+        signal: {
+          signal_id: `qsig_${freq}`,
+          instrument: "WG-XAUUSD",
+          as_of: "2026-11-27T00:00:00Z",
+          horizon,
+          predicted_return: 0.002,
+          net_return_lcb: 0.001,
+          win_probability: 0.6,
+          action: "HOLD",
+          buy_thresh: 0.005,
+          sell_thresh: -0.005,
+          latest_close: 2650,
+          model_dir: `/tmp/models/${freq}`,
+          alert_id: null,
+          feature_snapshot: {},
+          created_at: "2026-11-27T08:10:00Z",
+        },
+      });
+      const onNotify = vi.fn();
+
+      render(<ModelWorkflowStudio onNotify={onNotify} />);
+      await waitFor(() => expect(screen.getByText("TimesFM：已启用")).toBeTruthy());
+
+      fireEvent.click(screen.getByRole("tab", { name: /Qlib 量化研究/ }));
+      await waitFor(() => expect(screen.getByText("pyqlib：v0.9.6")).toBeTruthy());
+
+      fireEvent.click(screen.getByRole("button", { name: /历史实验记录/ }));
+      const loadButtons = screen.getAllByRole("button", { name: /载入下游/ });
+      // 先载入反向 model_type 的日频实验，再载入目标分钟频实验
+      fireEvent.click(loadButtons[1]);
+      fireEvent.click(loadButtons[0]);
+
+      fireEvent.click(screen.getByRole("button", { name: "运行因子评估" }));
+      await waitFor(() => expect(onNotify).toHaveBeenCalledWith("ok", "节点「因子评估」执行完成"));
+      expect(factorsSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          provider_uri: `/tmp/qlib_${freq}`,
+          freq,
+          horizon,
+          factor_preset: "alpha158_lite",
+        })
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "运行择时回测" }));
+      await waitFor(() => expect(onNotify).toHaveBeenCalledWith("ok", "节点「择时回测」执行完成"));
+      expect(backtestSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          provider_uri: `/tmp/qlib_${freq}`,
+          instrument: "WG-XAUUSD",
+          freq,
+          model_type: modelType,
+          horizon,
+          factor_preset: "alpha158_lite",
+        })
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "运行盘前信号" }));
+      await waitFor(() => expect(onNotify).toHaveBeenCalledWith("ok", "节点「盘前信号」执行完成"));
+      expect(signalSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          provider_uri: `/tmp/qlib_${freq}`,
+          model_dir: `/tmp/models/${freq}`,
+          instrument: "WG-XAUUSD",
+          freq,
+          horizon,
+        })
+      );
+    }
+  );
+
   it("表单校验非法参数时禁用执行按钮并提示错误", async () => {
     vi.spyOn(api, "getTimesfmStatus").mockResolvedValue(MOCK_TIMESFM_STATUS);
     vi.spyOn(api, "listTimesfmExperiments").mockResolvedValue({ total: 0, experiments: [] });
@@ -517,12 +830,499 @@ describe("ModelWorkflowStudio", () => {
     fireEvent.click(screen.getByRole("tab", { name: /Qlib 量化研究/ }));
     await waitFor(() => expect(screen.getByText("pyqlib：v0.9.6")).toBeTruthy());
 
-    // 选中择时回测节点，设置买入阈值 < 平仓阈值
+    // 选中择时回测节点，设置开仓阈值 < 平仓阈值
     fireEvent.click(screen.getByText("择时回测"));
-    fireEvent.change(screen.getByLabelText("买入阈值"), { target: { value: "-0.01" } });
+    fireEvent.change(screen.getByLabelText("开仓阈值"), { target: { value: "-0.02" } });
 
-    expect(screen.getByText("买入阈值不得低于平仓阈值")).toBeTruthy();
+    expect(screen.getByText("开仓阈值不得低于平仓阈值")).toBeTruthy();
     const runBtn = screen.getByRole("button", { name: /执行此节点/ }) as HTMLButtonElement;
     expect(runBtn.disabled).toBe(true);
+  });
+
+  it("TimesFM holdout_ratio 为 0 且未填 run_id 时拦截样本外回测，填写 run_id 后放行", async () => {
+    vi.spyOn(api, "getTimesfmStatus").mockResolvedValue(MOCK_TIMESFM_STATUS);
+    vi.spyOn(api, "listTimesfmExperiments").mockResolvedValue({ total: 0, experiments: [] });
+
+    render(<ModelWorkflowStudio onNotify={vi.fn()} />);
+    await waitFor(() => expect(screen.getByText("TimesFM：已启用")).toBeTruthy());
+
+    // 将训练节点的样本外留出比例设为 0
+    fireEvent.click(screen.getByText("模型训练"));
+    fireEvent.change(screen.getByLabelText("样本外留出比例"), { target: { value: "0" } });
+
+    // 切换至样本外回测节点：未填 run_id 时应拦截并禁用执行按钮
+    fireEvent.click(screen.getByText("样本外回测"));
+    expect(
+      screen.getByText("样本外留出比例为 0 时无留出区间可供回测，请将训练节点的样本外留出比例设为大于 0")
+    ).toBeTruthy();
+    const runBtn = screen.getByRole("button", { name: /执行此节点/ }) as HTMLButtonElement;
+    expect(runBtn.disabled).toBe(true);
+
+    // 指定已有历史实验 run_id 后解除拦截
+    fireEvent.change(screen.getByLabelText(/实验批次号（留空继承上游）/), {
+      target: { value: "run_tfm_001" },
+    });
+    expect(
+      screen.queryByText("样本外留出比例为 0 时无留出区间可供回测，请将训练节点的样本外留出比例设为大于 0")
+    ).toBeNull();
+    expect(runBtn.disabled).toBe(false);
+  });
+
+  it("切换至 LightGBM PIT 工作流展示 4 个节点并顺序传递 samples_path", async () => {
+    vi.spyOn(api, "getTimesfmStatus").mockResolvedValue(MOCK_TIMESFM_STATUS);
+    vi.spyOn(api, "listTimesfmExperiments").mockResolvedValue({ total: 0, experiments: [] });
+    vi.spyOn(api, "getModelStatus").mockResolvedValue({
+      predictor: { model_version: "lightgbm_v1", is_calibrated: true },
+      timesfm: { enabled: false },
+      news_llm: { enabled: false, model: "gpt-4o-mini", framework: "pydantic-ai" },
+    } as ModelStatusResponse);
+
+    const samplesReport: LightGBMSamplesReport = {
+      product_code: "CMBC-JCJ",
+      source_mode: "reference",
+      horizons: ["1d", "1w"],
+      sample_counts: { "1d": 240, "1w": 180 },
+      samples_output_path: "/tmp/data/exports/lightgbm_samples.jsonl",
+    };
+    const validateReport: LightGBMValidateReport = {
+      product_code: "CMBC-JCJ",
+      source_mode: "jsonl",
+      horizons: ["1d", "1w"],
+      sample_counts: { "1d": 240, "1w": 180 },
+      samples_path: "/tmp/data/exports/lightgbm_samples.jsonl",
+      walk_forward_folds: {
+        "1d": [
+          {
+            fold_index: 1,
+            train_count: 150,
+            test_count: 45,
+            test_start_at: "2026-08-01T00:00:00Z",
+            test_end_at: "2026-09-15T00:00:00Z",
+            mae: 0.004,
+            directional_accuracy: 0.62,
+            brier_score: 0.21,
+            mean_predicted_return: 0.002,
+            mean_actual_return: 0.0025,
+            lcb_coverage: 0.91,
+          },
+        ],
+      },
+      oos_summary: {},
+    };
+    const trainReport: LightGBMTrainReport = {
+      product_code: "CMBC-JCJ",
+      source_mode: "jsonl",
+      horizons: ["1d", "1w"],
+      sample_counts: { "1d": 240, "1w": 180 },
+      samples_path: "/tmp/data/exports/lightgbm_samples.jsonl",
+      model_output_dir: "/tmp/data/models/lightgbm/v1",
+      trained_model_info: { model_version: "lightgbm_v1", is_calibrated: true },
+    };
+    const backtestReport: BacktestSummary = {
+      product_code: "GOLD_ACCUMULATION",
+      quote_count: 200,
+      shadow_report: {
+        initial_cash: 100000,
+        final_equity: 103200,
+        total_return_pct: 0.032,
+        annualized_return_pct: 0.12,
+        max_drawdown_pct: 0.012,
+        sharpe_ratio: 1.4,
+        total_trades: 6,
+        win_rate: 0.67,
+        total_fees_cny: 24,
+        summary: "ok",
+      },
+      baseline_report: {
+        metrics: [
+          {
+            strategy_name: "DCA",
+            final_equity: 101500,
+            total_return_pct: 0.015,
+            annualized_return_pct: 0.06,
+            max_drawdown_pct: 0.02,
+            sharpe_ratio: 0.9,
+            total_trades: 10,
+            total_fee_cny: 20,
+          },
+        ],
+        best_strategy: "DCA",
+        summary: "ok",
+      },
+      excess_return_vs_buy_and_hold: 0.02,
+      excess_return_vs_dca: 0.017,
+    };
+
+    const samplesSpy = vi.spyOn(api, "buildLightgbmSamples").mockResolvedValue(samplesReport);
+    const validateSpy = vi.spyOn(api, "validateLightgbm").mockResolvedValue(validateReport);
+    const trainSpy = vi.spyOn(api, "trainLightgbm").mockResolvedValue(trainReport);
+    const backtestSpy = vi.spyOn(api, "runBacktest").mockResolvedValue(backtestReport);
+    const notify = vi.fn();
+
+    render(<ModelWorkflowStudio onNotify={notify} />);
+    await waitFor(() => expect(screen.getByText("TimesFM：已启用")).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("tab", { name: /LightGBM PIT/ }));
+    await waitFor(() => expect(screen.getByText("当前预测器：lightgbm_v1")).toBeTruthy());
+
+    expect(screen.getAllByText("PIT 样本构建").length).toBeGreaterThan(0);
+    expect(screen.getByText("滚动验证")).toBeTruthy();
+    expect(screen.getByText("模型训练与导出")).toBeTruthy();
+    expect(screen.getByText("历史回测")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /执行全部流程/ }));
+
+    await waitFor(() => expect(backtestSpy).toHaveBeenCalledTimes(1));
+    expect(samplesSpy).toHaveBeenCalledTimes(1);
+    expect(validateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ samples_path: "/tmp/data/exports/lightgbm_samples.jsonl" })
+    );
+    expect(trainSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ samples_path: "/tmp/data/exports/lightgbm_samples.jsonl" })
+    );
+    expect(backtestSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ model_dir: "/tmp/data/models/lightgbm/v1" })
+    );
+    expect(notify).toHaveBeenCalledWith("ok", "LightGBM PIT 工作流执行完成");
+  });
+
+  it("LightGBM 切换行情数据源、表单非法校验拦截与状态失败态表现正确", async () => {
+    vi.spyOn(api, "getTimesfmStatus").mockResolvedValue(MOCK_TIMESFM_STATUS);
+    vi.spyOn(api, "listTimesfmExperiments").mockResolvedValue({ total: 0, experiments: [] });
+    vi.spyOn(api, "getModelStatus").mockRejectedValue(new Error("model status down"));
+    const samplesSpy = vi.spyOn(api, "buildLightgbmSamples").mockResolvedValue({
+      product_code: "GOLD_ACCUMULATION",
+      source_mode: "quotes",
+      horizons: ["1d", "1w"],
+      sample_counts: { "1d": 100, "1w": 90 },
+      samples_output_path: "/tmp/data/exports/quotes_samples.jsonl",
+    });
+
+    render(<ModelWorkflowStudio onNotify={vi.fn()} />);
+    await waitFor(() => expect(screen.getByText("TimesFM：已启用")).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("tab", { name: /LightGBM PIT/ }));
+    await waitFor(() => expect(screen.getByText("当前预测器：状态获取失败")).toBeTruthy());
+    expect(screen.queryByText("启发式 / 未校准")).toBeNull();
+
+    // 切换行情数据源为 quotes，并验证请求不再携带 reference_product_code
+    fireEvent.change(screen.getByLabelText("行情数据源"), { target: { value: "quotes" } });
+    fireEvent.click(screen.getByRole("button", { name: /执行此节点/ }));
+    await waitFor(() => expect(samplesSpy).toHaveBeenCalledTimes(1));
+    expect(samplesSpy).toHaveBeenCalledWith(
+      expect.not.objectContaining({ reference_product_code: expect.anything() })
+    );
+
+    // 切换到滚动验证节点，输入非 .jsonl 路径触发校验拦截
+    fireEvent.click(screen.getByText("滚动验证"));
+    fireEvent.change(screen.getByLabelText("样本文件路径（留空继承上游）"), {
+      target: { value: "exports/bad.txt" },
+    });
+    expect(screen.getByText("样本文件路径必须以 .jsonl 结尾")).toBeTruthy();
+    expect((screen.getByRole("button", { name: /执行此节点/ }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("NumericInputField 与 Qlib 自定义表达式在编辑中间态时不覆盖用户输入草稿", async () => {
+    vi.spyOn(api, "getTimesfmStatus").mockResolvedValue(MOCK_TIMESFM_STATUS);
+    vi.spyOn(api, "listTimesfmExperiments").mockResolvedValue({ total: 0, experiments: [] });
+    vi.spyOn(api, "getQlibStatus").mockResolvedValue(MOCK_QLIB_STATUS);
+    vi.spyOn(api, "listQlibExperiments").mockResolvedValue({ total: 0, experiments: [] });
+
+    render(<ModelWorkflowStudio onNotify={vi.fn()} />);
+    await waitFor(() => expect(screen.getByText("TimesFM：已启用")).toBeTruthy());
+
+    // 小数中间态 "0.00" 与 "0." 均应完整保留，不被 useEffect 截断为 "0" 或清空
+    const spreadInput = screen.getByLabelText("买卖点差比例") as HTMLInputElement;
+    fireEvent.change(spreadInput, { target: { value: "0.00" } });
+    expect(spreadInput.value).toBe("0.00");
+    fireEvent.change(spreadInput, { target: { value: "0.003" } });
+    expect(spreadInput.value).toBe("0.003");
+
+    // 切换至 Qlib 因子评估节点并选择 custom 预设，编辑带空格与空行的多行表达式不被重写
+    fireEvent.click(screen.getByRole("tab", { name: /Qlib 量化研究/ }));
+    await waitFor(() => expect(screen.getByText("因子评估")).toBeTruthy());
+    fireEvent.click(screen.getByText("因子评估"));
+    fireEvent.change(screen.getByLabelText("因子组合"), { target: { value: "custom" } });
+
+    const exprBox = screen.getByLabelText("自定义因子表达式（每行：因子名=表达式）") as HTMLTextAreaElement;
+    const rawDraft = "mom_5 = $close/Ref($close,5)-1\n\nvol_3 = ";
+    fireEvent.change(exprBox, { target: { value: rawDraft } });
+    expect(exprBox.value).toBe(rawDraft);
+  });
+
+  it("全流程执行中点击停止后续节点应中止下游调用，快速切换工作流应中止旧元数据请求", async () => {
+    let capturedSignal: AbortSignal | undefined;
+    vi.spyOn(api, "getTimesfmStatus").mockImplementation(
+      (signal) =>
+        new Promise((resolve) => {
+          capturedSignal = signal;
+          setTimeout(() => resolve(MOCK_TIMESFM_STATUS), 20);
+        })
+    );
+    vi.spyOn(api, "listTimesfmExperiments").mockResolvedValue({ total: 0, experiments: [] });
+    vi.spyOn(api, "getQlibStatus").mockResolvedValue(MOCK_QLIB_STATUS);
+    vi.spyOn(api, "listQlibExperiments").mockResolvedValue({ total: 0, experiments: [] });
+
+    let resolveExport!: (val: QlibExportReport) => void;
+    const exportSpy = vi.spyOn(api, "exportQlib").mockImplementation(
+      () =>
+        new Promise<QlibExportReport>((resolve) => {
+          resolveExport = resolve;
+        })
+    );
+    const factorsSpy = vi.spyOn(api, "evaluateQlibFactors");
+    const notify = vi.fn();
+
+    render(<ModelWorkflowStudio onNotify={notify} />);
+    // 立即切换到 Qlib Tab，触发上一轮 TimesFM 元数据请求的 AbortController 中止
+    fireEvent.click(screen.getByRole("tab", { name: /Qlib 量化研究/ }));
+    await waitFor(() => expect(capturedSignal?.aborted).toBe(true));
+
+    // 启动 Qlib 全流程，并在首节点尚未结束时点击「停止后续节点」
+    fireEvent.click(screen.getByRole("button", { name: /执行全部流程/ }));
+    await waitFor(() => expect(exportSpy).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole("button", { name: /停止后续节点/ }));
+
+    resolveExport({
+      manifest: {
+        source_type: "local_sqlite",
+        source_mode: "kline",
+        provider_uri: "/tmp/qlib_data",
+        freq: "day",
+        instruments: ["SGE-AU9999"],
+        fields: ["close"],
+        calendar_count: 100,
+        start_time: "2025-01-01",
+        end_time: "2026-01-01",
+        spread_pct: 0.002,
+        buy_fee_rate: 0.001,
+        sell_fee_rate: 0.001,
+        exported_at: "2026-11-29T00:00:00Z",
+      },
+      written_files: 10,
+      skipped_instruments: [],
+    });
+
+    await waitFor(() => expect(notify).toHaveBeenCalledWith("ok", "已按请求停止后续节点执行"));
+    expect(factorsSpy).not.toHaveBeenCalled();
+  });
+
+  it("ResearchView 支持在模型工作流与历史回测之间切换", async () => {
+    vi.spyOn(api, "getTimesfmStatus").mockResolvedValue(MOCK_TIMESFM_STATUS);
+    vi.spyOn(api, "listTimesfmExperiments").mockResolvedValue({ total: 0, experiments: [] });
+
+    render(
+      <ResearchView
+        busyAction={null}
+        backtestResult={null}
+        onNotify={vi.fn()}
+        onRunBacktest={vi.fn()}
+      />
+    );
+    await waitFor(() => expect(screen.getByText("TimesFM：已启用")).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: /历史回测/ }));
+    expect(screen.getByText("TimesFM：已启用").closest(".hidden")).not.toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: /模型工作流/ }));
+    expect(screen.getByText("TimesFM：已启用").closest(".hidden")).toBeNull();
+  });
+
+  it("ResearchView 在已有 backtestResult 且处于 hidden 态挂载后再切换至历史回测时正确渲染 K 线图并重新适配宽度", async () => {
+    vi.spyOn(api, "getTimesfmStatus").mockResolvedValue(MOCK_TIMESFM_STATUS);
+    vi.spyOn(api, "listTimesfmExperiments").mockResolvedValue({ total: 0, experiments: [] });
+
+    const observerCallbacks: ResizeObserverCallback[] = [];
+    const rafCallbacks: FrameRequestCallback[] = [];
+    class MockResizeObserver {
+      constructor(cb: ResizeObserverCallback) {
+        observerCallbacks.push(cb);
+      }
+      observe = vi.fn();
+      unobserve = vi.fn();
+      disconnect = vi.fn();
+    }
+    vi.stubGlobal("ResizeObserver", MockResizeObserver);
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+
+    const richBacktestResult: BacktestSummary = {
+      product_code: "CMBC-JCJ",
+      quote_count: 120,
+      kline_interval: "day",
+      kline_bars: [
+        {
+          bar_time: "2026-10-01T00:00:00Z",
+          open_price: 600,
+          high_price: 610,
+          low_price: 595,
+          close_price: 605,
+        },
+        {
+          bar_time: "2026-10-02T00:00:00Z",
+          open_price: 605,
+          high_price: 620,
+          low_price: 602,
+          close_price: 618,
+        },
+      ],
+      shadow_report: {
+        initial_cash: 100000,
+        final_equity: 103500,
+        total_return_pct: 0.035,
+        annualized_return_pct: 0.14,
+        max_drawdown_pct: 0.012,
+        sharpe_ratio: 1.45,
+        total_trades: 2,
+        win_rate: 1,
+        total_fees_cny: 6,
+        summary: "ok",
+        trades: [
+          { timestamp: "2026-10-01T00:00:00Z", action: "BUY", price: 601, grams: 10, fee: 3 },
+          { timestamp: "2026-10-02T00:00:00Z", action: "SELL", price: 618, grams: 10, fee: 3, realized_pnl: 164 },
+        ],
+      },
+      baseline_report: {
+        metrics: [
+          {
+            strategy_name: "买入持有",
+            final_equity: 101800,
+            total_return_pct: 0.018,
+            annualized_return_pct: 0.072,
+            max_drawdown_pct: 0.025,
+            sharpe_ratio: 0.9,
+            total_trades: 1,
+            total_fee_cny: 3,
+          },
+        ],
+        best_strategy: "买入持有",
+        summary: "ok",
+      },
+      excess_return_vs_buy_and_hold: 0.017,
+      excess_return_vs_dca: 0.013,
+    };
+
+    render(
+      <ResearchView
+        busyAction={null}
+        backtestResult={richBacktestResult}
+        onNotify={vi.fn()}
+        onRunBacktest={vi.fn()}
+      />
+    );
+    await waitFor(() => expect(screen.getByText("TimesFM：已启用")).toBeTruthy());
+
+    // 初始停留在模型工作流，BacktestLab 与 K 线图在 hidden 容器中挂载
+    const klineTitle = screen.getByText("CMBC-JCJ 回测 K 线与买卖点");
+    expect(klineTitle.closest(".hidden")).not.toBeNull();
+    expect(chartCreateMock).toHaveBeenCalledTimes(2);
+    expect(chartCreateSeriesMarkersMock).toHaveBeenCalledTimes(1);
+    expect(chartCreateSeriesMarkersMock.mock.calls[0][1]).toHaveLength(2);
+
+    const initialFitCount = chartFitContentMock.mock.calls.length;
+    // 隐藏态下宽度为 0，不应触发重绘适配
+    act(() => {
+      for (const cb of observerCallbacks) {
+        cb([{ contentRect: { width: 0, height: 0 } } as ResizeObserverEntry], {} as ResizeObserver);
+      }
+    });
+    expect(rafCallbacks).toHaveLength(0);
+
+    // 切换至「历史回测」后容器可见，ResizeObserver 报告有效宽度时应重新 fitContent
+    fireEvent.click(screen.getByRole("button", { name: /历史回测/ }));
+    expect(klineTitle.closest(".hidden")).toBeNull();
+
+    act(() => {
+      for (const cb of observerCallbacks) {
+        cb([{ contentRect: { width: 720, height: 220 } } as ResizeObserverEntry], {} as ResizeObserver);
+      }
+    });
+    expect(rafCallbacks.length).toBeGreaterThanOrEqual(1);
+    act(() => {
+      for (const cb of rafCallbacks) {
+        cb(16);
+      }
+    });
+    expect(chartFitContentMock).toHaveBeenCalledTimes(initialFitCount + 1);
+  });
+
+  it("三个工作流标的均以下拉选择展示 Au99.99 与国际黄金，并按所选标的提交请求", async () => {
+    vi.spyOn(api, "getTimesfmStatus").mockResolvedValue(MOCK_TIMESFM_STATUS);
+    vi.spyOn(api, "listTimesfmExperiments").mockResolvedValue({ total: 0, experiments: [] });
+    vi.spyOn(api, "getQlibStatus").mockResolvedValue(MOCK_QLIB_STATUS);
+    vi.spyOn(api, "listQlibExperiments").mockResolvedValue({ total: 0, experiments: [] });
+    vi.spyOn(api, "getModelStatus").mockResolvedValue({
+      predictor: { model_version: "lightgbm_v1", is_calibrated: true },
+      timesfm: { enabled: false },
+      news_llm: { enabled: false, model: "gpt-4o-mini", framework: "pydantic-ai" },
+    } as ModelStatusResponse);
+
+    const prepareSpy = vi.spyOn(api, "prepareTimesfm").mockResolvedValue(MOCK_PREPARE_REPORT);
+    const exportSpy = vi.spyOn(api, "exportQlib").mockResolvedValue({
+      manifest: {
+        source_type: "local_sqlite",
+        provider_uri: "/tmp/data/qlib_both",
+        source_mode: "kline",
+        freq: "day",
+        instruments: ["SGE-Au99.99", "WG-XAUUSD"],
+        fields: ["close"],
+        calendar_count: 100,
+        start_time: "2026-01-01T00:00:00Z",
+        end_time: "2026-10-01T00:00:00Z",
+        spread_pct: 0.002,
+        buy_fee_rate: 0.0,
+        sell_fee_rate: 0.0003,
+        exported_at: "2026-11-27T08:00:00Z",
+      },
+      written_files: 8,
+      skipped_instruments: [],
+    });
+    const samplesSpy = vi.spyOn(api, "buildLightgbmSamples").mockResolvedValue({
+      product_code: "WG-XAUUSD",
+      source_mode: "reference",
+      horizons: ["1d", "1w"],
+      sample_counts: { "1d": 120, "1w": 90 },
+      samples_output_path: "/tmp/data/exports/xau_samples.jsonl",
+    });
+
+    render(<ModelWorkflowStudio onNotify={vi.fn()} />);
+    await waitFor(() => expect(screen.getByText("TimesFM：已启用")).toBeTruthy());
+
+    // TimesFM 标的代码下拉切换为国际黄金
+    const tfmSelect = screen.getByLabelText("标的代码") as HTMLSelectElement;
+    expect(Array.from(tfmSelect.options).map((o) => o.value)).toEqual(["SGE-Au99.99", "WG-XAUUSD"]);
+    fireEvent.change(tfmSelect, { target: { value: "WG-XAUUSD" } });
+    fireEvent.click(screen.getByRole("button", { name: /执行此节点/ }));
+    await waitFor(() => expect(prepareSpy).toHaveBeenCalledWith(expect.objectContaining({ product_code: "WG-XAUUSD" })));
+
+    // Qlib 导出标的代码下拉支持单选或双标的
+    fireEvent.click(screen.getByRole("tab", { name: /Qlib 量化研究/ }));
+    await waitFor(() => expect(screen.getByText("pyqlib：v0.9.6")).toBeTruthy());
+    const qlibSelect = screen.getByLabelText("标的代码") as HTMLSelectElement;
+    expect(Array.from(qlibSelect.options).map((o) => o.value)).toEqual([
+      "SGE-Au99.99",
+      "WG-XAUUSD",
+      "SGE-Au99.99,WG-XAUUSD",
+    ]);
+    fireEvent.change(qlibSelect, { target: { value: "SGE-Au99.99,WG-XAUUSD" } });
+    fireEvent.click(screen.getByRole("button", { name: /执行此节点/ }));
+    await waitFor(() =>
+      expect(exportSpy).toHaveBeenCalledWith(expect.objectContaining({ instruments: ["SGE-Au99.99", "WG-XAUUSD"] }))
+    );
+
+    // LightGBM 默认民生积存金（CMBC-JCJ），切换国际黄金后透传 reference_product_code
+    fireEvent.click(screen.getByRole("tab", { name: /LightGBM PIT/ }));
+    await waitFor(() => expect(screen.getByText("当前预测器：lightgbm_v1")).toBeTruthy());
+    const lgbSelect = screen.getByLabelText("标的代码") as HTMLSelectElement;
+    expect(lgbSelect.value).toBe("CMBC-JCJ");
+    expect(Array.from(lgbSelect.options).map((o) => o.value)).toEqual(["CMBC-JCJ", "SGE-Au99.99", "WG-XAUUSD"]);
+    fireEvent.change(lgbSelect, { target: { value: "WG-XAUUSD" } });
+    fireEvent.click(screen.getByRole("button", { name: /执行此节点/ }));
+    await waitFor(() =>
+      expect(samplesSpy).toHaveBeenCalledWith(expect.objectContaining({ reference_product_code: "WG-XAUUSD" }))
+    );
   });
 });

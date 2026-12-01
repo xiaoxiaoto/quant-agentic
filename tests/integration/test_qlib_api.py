@@ -8,9 +8,11 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from src.configs.settings import Settings
+from src.contracts.domains.qlib import QlibExperimentRecord
 from src.contracts.domains.quote import QuoteRaw
-from src.contracts.enums.trading import DataQualityState
+from src.contracts.enums.trading import DataQualityState, HoldingPeriod
 from src.contracts.exceptions import QlibUnavailableError
+from src.repositories.qlib_experiment import QlibExperimentRepository
 from src.routers.v1 import api_v1_router
 from src.runtime.dependencies import RuntimeDependencies
 
@@ -109,3 +111,35 @@ def test_qlib_status_export_experiments_and_security(tmp_path: Path, monkeypatch
     )
     assert res_sig_traversal.status_code == 400
     asyncio.run(runtime.close())
+
+
+def test_qlib_experiments_pagination_reports_full_total(tmp_path: Path) -> None:
+    """验证 /api/v1/qlib/experiments 在 limit < total 时返回全量总数并按倒序截断。"""
+    client, runtime = _build_client(tmp_path)
+    try:
+        repo = QlibExperimentRepository(tmp_path / "qlib_experiments")
+        base_dt = datetime(2026, 11, 23, 2, 0, tzinfo=UTC)
+        for idx in range(1, 4):
+            repo.append(
+                QlibExperimentRecord(
+                    experiment_name=f"exp_{idx}",
+                    run_id=f"run_{idx}",
+                    source_type="local_sqlite",
+                    provider_uri=str(tmp_path / "qlib_data"),
+                    model_type="lgb",
+                    factor_preset="gold_core",
+                    instruments=["GOLD_ACCUMULATION"],
+                    freq="1h",
+                    horizons=[HoldingPeriod.W1],
+                    created_at=base_dt + timedelta(minutes=idx),
+                )
+            )
+
+        res = client.get("/api/v1/qlib/experiments?limit=2")
+        assert res.status_code == 200
+        body = res.json()
+        assert body["total"] == 3
+        assert len(body["experiments"]) == 2
+        assert [item["run_id"] for item in body["experiments"]] == ["run_3", "run_2"]
+    finally:
+        asyncio.run(runtime.close())

@@ -106,7 +106,15 @@ def export_timesfm_model(payload: TimesFMExportRequest, runtime: Runtime) -> Tim
     return _run_locked(
         runtime,
         lambda: runtime.timesfm_pipeline.export_model(
-            payload.model_copy(update={"output_model_dir": _safe_output(runtime, payload.output_model_dir)})
+            payload.model_copy(
+                update={
+                    "output_model_dir": (
+                        _safe_output(runtime, payload.output_model_dir)
+                        if payload.output_model_dir is not None
+                        else str(runtime.default_model_output_dir("timesfm"))
+                    )
+                }
+            )
         ),
     )
 

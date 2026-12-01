@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import ClassVar
@@ -50,6 +51,7 @@ class TimesFMPipelineService:
         timesfm_enabled: bool = False,
         predictor_backend: str = "auto",
         active_model_dir: str | None = None,
+        default_model_output_dir: Callable[[], Path] | None = None,
     ) -> None:
         self._builder = builder
         self._trainer = trainer
@@ -61,6 +63,7 @@ class TimesFMPipelineService:
         self._timesfm_enabled = timesfm_enabled
         self._predictor_backend = predictor_backend
         self._active_model_dir = active_model_dir
+        self._default_model_output_dir = default_model_output_dir
 
     def _resolve(self, raw: str | None) -> Path | None:
         if raw is None:
@@ -119,7 +122,12 @@ class TimesFMPipelineService:
     def export_model(self, request: TimesFMExportRequest) -> TimesFMExportReport:
         """将暂存产物原子导出为不可变模型包，写入 SHA-256 校验文件并回读自检。"""
         record = self._record_for(request.run_id)
-        target = self._resolve(request.output_model_dir) or Path(request.output_model_dir)
+        if request.output_model_dir is None:
+            if self._default_model_output_dir is None:
+                raise TimesFMDatasetError("未指定模型导出目录")
+            target = self._default_model_output_dir()
+        else:
+            target = self._resolve(request.output_model_dir) or Path(request.output_model_dir)
         if target.exists():
             if not target.is_dir() or any(target.iterdir()):
                 raise TimesFMDatasetError("导出目录已存在非空内容或模型产物，请使用新的版本目录")
@@ -184,24 +192,23 @@ class TimesFMPipelineService:
 
     def run_backtest(self, request: TimesFMBacktestRequest) -> TimesFMBacktestReport:
         """执行严格样本外 PIT 回测。"""
-        explicit_model = self._resolve(request.model_dir)
+        model_dir = self._resolve(request.model_dir)
         record: TimesFMExperimentRecord | None = None
-        if explicit_model is None:
+        if model_dir is None:
             record = self._record_for(request.run_id)
             model_dir = Path(record.exported_model_dir or record.staging_dir)
-        else:
-            model_dir = explicit_model
+        model = TimesFMMultiFactorAgent(model_dir)
+        run_id = model.manifest.get("run_id")
+        if request.run_id is not None and run_id is not None and request.run_id != run_id:
+            raise TimesFMDatasetError("实验批次号与指定 TimesFM 模型不一致")
         dataset_dir = self._resolve(request.dataset_dir)
         if dataset_dir is None:
-            if record is not None:
-                dataset_dir = Path(record.dataset_dir)
-            else:
-                latest = self._latest_dataset()
-                if latest is None:
-                    raise TimesFMDatasetError("未指定数据集目录且没有可用数据集")
-                dataset_dir = Path(latest.dataset_dir)
-        run_id = record.run_id if record is not None else request.run_id
-        return self._backtest.run(request, model_dir=model_dir, dataset_dir=dataset_dir, run_id=run_id)
+            if record is None and isinstance(run_id, str):
+                record = self._repo.get_by_run_id(run_id)
+            if record is None or record.dataset_id != model.manifest.get("dataset_id"):
+                raise TimesFMDatasetError("无法定位该模型的训练数据集，请显式指定回测数据集目录")
+            dataset_dir = Path(record.dataset_dir)
+        return self._backtest.run(request, model=model, dataset_dir=dataset_dir, run_id=run_id or request.run_id)
 
     def run_full_pipeline(self, request: TimesFMFullPipelineRequest) -> TimesFMFullPipelineReport:
         """串联数据准备、训练、样本外回测与可选导出。"""

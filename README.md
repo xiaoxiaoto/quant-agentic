@@ -225,8 +225,59 @@ uv run python -m src.runtime.qlib_research export --source kline --instruments W
 
 合并导出的周期随 `--freq` 选择。Qlib 的 `origin_source` 字段中，1 为 Dukascopy，2 为 HistData，3 为京东。
 
-也可将 `--freq` 设为 `1min`、`5min`、`15min` 或 `30min` 导出对应的合并分钟线，导出覆盖库中的完整历史。项目的训练命令目前提供日频和小时频。
+也可将 `--freq` 设为 `1min`、`5min`、`15min` 或 `30min` 导出对应的合并分钟线，导出覆盖库中的完整历史。Qlib 因子评估、训练和回测支持这些分钟周期。
 
 ```bash
 uv run python -m src.runtime.qlib_research export --source kline --freq 1min --output-dir data/qlib_xauusd_1min
 ```
+
+XAUUSD 短线实验可从「模型工作流 → Qlib 量化研究」执行。默认采用 60 分钟 K 线与 1d 预测期限，切换至 1／5／15／30 分钟时自动填入对应的研究预设。5 分钟预设使用 4h，15 分钟预设使用 1h，其余使用 1d。模型、预测期限、成交阈值、点差和费率均可在节点表单中修改。
+
+现金按美元、交易数量按盎司计量。信号在收盘后产生，按下一根有效 K 线的收盘价加减点差及手续费模拟成交。1／5／15／30 分钟档遇到数据断档时，当根信号失效。一键流程在回测环节结束，输出成交点、费用、净值和买入持有基准。分钟频因子评估、训练和回测按持仓周期自动确定读取窗口，CLI 或 API 可显式指定起始时间。
+
+## 模型训练工作流与参数命名规范
+
+前端「模型工作流」画布统一支持四条训练流水线，所有节点参数与后端 Pydantic Schema 注释遵循股票/量化交易标准术语：
+
+- **TimesFM 3.0 多因子**：`数据准备 (/api/v1/timesfm/prepare)` → `模型训练 (/api/v1/timesfm/train)` → `样本外回测 (/api/v1/timesfm/backtest)` → `模型导出 (/api/v1/timesfm/export)`
+- **Kronos 积存金日频**：`数据准备 (/api/v1/kronos/prepare)` → `模型训练 (/api/v1/kronos/train)` → `样本外回测 (/api/v1/kronos/backtest)` → `模型导出 (/api/v1/kronos/export)`。
+- **Qlib 量化研究**：`数据导出 (/api/v1/qlib/export)` 分支并行依赖至 `因子评估 (/api/v1/qlib/factors/evaluate)`、`模型训练 (/api/v1/qlib/train)`、`择时回测 (/api/v1/qlib/backtest)`，训练产物衔接 `盘前信号 (/api/v1/qlib/signal)`
+- **LightGBM PIT**：`PIT 样本构建 (/api/v1/models/lightgbm/samples)` → `滚动验证 (/api/v1/models/lightgbm/validate)` → `模型训练与导出 (/api/v1/models/lightgbm/train)` → `历史回测 (/api/v1/backtest/run)`（同时保留一步式兼容接口 `POST /api/v1/models/train`）
+
+### 统一参数术语表
+
+| 参数字段 | 统一展示名称（股票/量化标准） | 说明 |
+| --- | --- | --- |
+| `product_code` / `instrument` / `reference_product_code` | 标的代码 | 单标的编码；多标的为「标的代码列表」 |
+| `source_mode` | 行情数据源 | 多周期 K 线 (`kline`) / 参考行情 (`reference`) / 盘口双边报价 (`quotes`) |
+| `freq` | K 线周期 | 日线 (`day`) / 60 分钟 (`1h`) / 30 分钟 / 15 分钟 / 5 分钟 / 1 分钟 |
+| `horizons` / `horizon` | 持仓周期 | 目标收益预测与评估持有期限（`1h` / `4h` / `1d` / `1w`） |
+| `factor_preset` | 因子组合 | 特征与因子预设集合 |
+| `label_mode` | 收益标签口径 | 扣费净收益 (`net`) / 毛收益率 (`gross`) |
+| `spread_pct` | 买卖点差比例 | 估算双边买卖点差比例 |
+| `window_mode` | 样本滚动方式 | 固定滚动窗 (`rolling`) / 扩张滚动窗 (`expanding`) |
+| `train_window_bars` / `step_bars` | 滚动训练窗口（K 线根数）/ 滚动推进步长（K 线根数） | 固定滚动窗长度与推进步长 |
+| `context_length` / `stride` | 历史回看窗口（K 线根数）/ 样本采样步长 | 时序上下文回看长度与采样步长 |
+| `n_splits` / `holdout_ratio` | 滚动验证折数 / 样本外留出比例 | Purged Walk-Forward 折数与尾部样本外留出比例 |
+| `num_boost_round` / `confidence_level` | 迭代轮数 / 收益下界置信度 | 树模型迭代轮数与残差下界置信度 |
+| `buy_thresh` / `sell_thresh` | 开仓阈值 / 平仓阈值 | 择时开仓与平仓预测收益阈值 |
+| `initial_cash` / `trade_grams` / `trade_unit_grams` | 初始资金（元）/ 单笔交易量（克）/ 最小交易单位（克/手） | 回测资金与交易量口径 |
+| `run_id` / `output_model_dir` | 实验批次号 / 模型导出目录 | 实验追踪标识与落盘模型目录 |
+
+
+## Kronos 积存金日频
+
+研发流程采用官方 Kronos-small 和配套 tokenizer。安装可选依赖后，初始化命令下载固定 revision，并核验上游源码。工作台的 Kronos 页签也可以执行四节点流程。
+
+```bash
+uv sync --extra kronos
+uv run --extra kronos python -m src.runtime.kronos_pipeline bootstrap
+uv run --extra kronos python -m src.runtime.kronos_pipeline run-all
+```
+
+- `prepare` 冻结上金所 Au99.99 日棒版本及民生银行执行窗口报价。历史可见性无法验真的日棒标记为代理数据。缺少民生报价时，V0 使用上一交易日的可见 Au99.99 收盘价估算代理执行价。
+- `train --params '{"train_mode":"backbone_finetune"}'` 启用主干微调。默认冻结主干并拟合收益校准。命令输出记录数据集、实验和模型路径。
+- `backtest --params '{"run_id":"<实验 ID>","execution":"bank"}'` 检查 V1 证据。V1 使用数据准备时冻结的历史银行双边报价。授权行情源可以通过现有 `POST /api/v1/quotes` 录入民生双边报价，品种使用 `CMBC-JCJ`。采集到新的日线和真实报价后重新准备快照并训练。
+- V0 通过后，将已导出的模型目录写入 `KRONOS_MODEL_DIR` 并启用 `KRONOS_SHADOW_ENABLED`。启用 `KRONOS_SYNTHETIC_ENABLED` 可在本地影子盘使用民生参考价合成报价。调度与手动触发共享同一套数据库幂等键。通过 `shadow-step` 手动检查执行，通过 `reconcile` 查询报告，使用 `reconcile --retry-shadow` 重新核对当天账务。Kronos 账本与现有模拟盘及实盘辅助账本独立。
+- 默认在北京时间 16:30 冻结信号，在下一交易日 10:00–10:15 执行。交易日使用内置 XSHG 节假日日历及已观测的上金所历史日棒，银行时段由现有交易日历校验。部署前核对上金所和民生银行营业安排以及日历依赖覆盖年份。
+- V1 和 V2 均通过后，核验账户和东八区执行窗口，再显式设置 `KRONOS_LIVE_ENABLED`、`KRONOS_LIVE_ACCOUNT` 和人工批准的最小交易克重。Kronos 实盘需先用 `POST /api/v1/kronos/live/reconciliation` 录入同账户官方流水与快照。用户在银行下单后，通过 `POST /api/v1/kronos/live/fills` 回填银行订单号、真实成交时间、价、量和费用，再对账。账户快照应与 Kronos 独立账本的初始资金及仓位一致。对账差异需人工核实并取得新的匹配报告，再运行 `resume shadow` 或 `resume live`。

@@ -1,7 +1,7 @@
 import { ChartNoAxesCombined, CheckCircle2, FlaskConical, Newspaper, UserRound, Wallet, X, XCircle } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api/client";
-import type { BacktestSummary, Evaluation, TrainingPipelineReport } from "./api/types";
+import type { BacktestSummary, Evaluation } from "./api/types";
 import { QUERY_LABELS, useWorkspaceData } from "./api/useWorkspaceData";
 import { AccountsView } from "./components/AccountsView";
 import { MarketsView } from "./components/MarketsView";
@@ -32,7 +32,6 @@ export default function App() {
   const screenOnly = new URLSearchParams(window.location.search).get("view") === "screen";
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("overview");
   const [backtestResult, setBacktestResult] = useState<BacktestSummary | null>(null);
-  const [trainReport, setTrainReport] = useState<TrainingPipelineReport | null>(null);
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const busyActionRef = useRef<string | null>(null);
@@ -357,21 +356,12 @@ export default function App() {
             <ResearchView
               busyAction={effectiveBusyAction}
               backtestResult={backtestResult}
-              trainReport={trainReport}
               onNotify={notify}
               onRunBacktest={(params) =>
                 void runAction("backtest", async () => {
                   const summary = await api.runBacktest(params);
                   setBacktestResult(summary);
                   return `回测完成：${summary.quote_count} 条行情，总收益 ${(summary.shadow_report.total_return_pct * 100).toFixed(2)}%`;
-                })
-              }
-              onRunTrain={(params) =>
-                void runAction("train", async () => {
-                  const report = await api.runTrainingPipeline(params);
-                  setTrainReport(report);
-                  const total = Object.values(report.sample_counts).reduce((a, b) => a + b, 0);
-                  return `样本评估完成：共构建 ${total} 条 PIT 样本`;
                 })
               }
             />

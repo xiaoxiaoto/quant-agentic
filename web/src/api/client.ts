@@ -9,6 +9,13 @@ import type {
   JDHoldingsSnapshot,
   KLineBar,
   KLineInterval,
+  LightGBMBacktestRequest,
+  LightGBMSamplesReport,
+  LightGBMSamplesRequest,
+  LightGBMTrainReport,
+  LightGBMTrainRequest,
+  LightGBMValidateReport,
+  LightGBMValidateRequest,
   LiveQuoteStatus,
   LiveStatusResponse,
   LiveStepResult,
@@ -42,7 +49,6 @@ import type {
   TimesFMStatusResponse,
   TimesFMTrainReport,
   TimesFMTrainRequest,
-  TrainingPipelineReport,
 } from "./types";
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -71,6 +77,16 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getKronosStatus: (signal?: AbortSignal) =>
+    request<{ assets_ready: boolean; experiment_count: number }>("/api/v1/kronos/status", { signal }),
+  listKronosExperiments: (signal?: AbortSignal) =>
+    request<{ total: number; experiments: import("./types").KronosExperiment[] }>("/api/v1/kronos/experiments", {
+      signal,
+    }),
+  runKronosNode: (node: import("./types").KronosNode, payload: Record<string, unknown>) =>
+    request<import("./types").KronosNodeReport>(`/api/v1/kronos/${node}`, {
+      method: "POST", body: JSON.stringify(payload),
+    }),
   getLiveStatus: (signal?: AbortSignal) => request<LiveStatusResponse>("/api/v1/live/status", { signal }),
   runLiveStep: (payload?: { product_code?: string; trade_grams?: number; reference_product_code?: string }) =>
     request<LiveStepResult>("/api/v1/live/step", {
@@ -173,28 +189,25 @@ export const api = {
       body: JSON.stringify({ engine: "local", ...payload }),
     }),
 
-  runBacktest: (payload: {
-    product_code?: string;
-    initial_cash?: number;
-    trade_grams?: number;
-    dca_step_interval?: number;
-  }) =>
+  runBacktest: (payload: LightGBMBacktestRequest) =>
     request<BacktestSummary>("/api/v1/backtest/run", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
 
-  runTrainingPipeline: (payload: {
-    reference_product_code?: string;
-    product_code?: string;
-    spread_pct?: number;
-    horizons?: string[];
-    n_splits?: number;
-    num_boost_round?: number;
-    confidence_level?: number;
-    output_model_dir?: string;
-  }) =>
-    request<TrainingPipelineReport>("/api/v1/models/train", {
+  // LightGBM PIT 分阶段训练工作流
+  buildLightgbmSamples: (payload: LightGBMSamplesRequest) =>
+    request<LightGBMSamplesReport>("/api/v1/models/lightgbm/samples", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  validateLightgbm: (payload: LightGBMValidateRequest) =>
+    request<LightGBMValidateReport>("/api/v1/models/lightgbm/validate", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  trainLightgbm: (payload: LightGBMTrainRequest) =>
+    request<LightGBMTrainReport>("/api/v1/models/lightgbm/train", {
       method: "POST",
       body: JSON.stringify(payload),
     }),

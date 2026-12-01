@@ -21,5 +21,11 @@ Each layer may import layers to its left. Reverse imports are forbidden.
 - Put dependency injection, middleware, lifespan, scheduler, and request context in `src/runtime`.
 - Put HTTP and WebSocket entry points in `src/routers`.
 
+## Feature & pipeline boundaries
+
+- Keep artifact loading, integrity verification, and adapter-level mapping in the lower adapter/agent layer rather than scattering them across `src/services`.
+- Entry points in `src/routers` must call service facades wired through dependency injection; never import or invoke CLI command modules from `src/runtime` inside routers.
+- Keep parallel feature packages under `src/services/<feature>/` consistently split by responsibility and pass typed `src/contracts` models across layers instead of raw `dict[str, Any]`.
+
 When a dependency points upward, invert it with parameters, define a lower-layer interface, or move the shared code down. Do not relax the architecture contract to make tests pass.
 

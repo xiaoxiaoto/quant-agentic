@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Any, ClassVar
@@ -15,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from scipy.optimize import minimize
 from scipy.special import expit
 
-from src.contracts.domains.feature import FeatureSet, ModelPrediction
+from src.contracts.domains.feature import FeatureSet, LightGBMTrainingSource, ModelPrediction
 from src.contracts.enums.trading import HoldingPeriod
 
 
@@ -36,6 +37,7 @@ class TrainingSample(BaseModel):
     horizon: HoldingPeriod
     net_return: float = Field(gt=-1.0)
     label_end_at: datetime
+    source: LightGBMTrainingSource | None = None
 
     @model_validator(mode="after")
     def validate_times(self) -> TrainingSample:
@@ -56,35 +58,65 @@ class LightGBMAgent:
     _feature_names = [name for name in FeatureSet.model_fields if name not in {"quote_id", "as_of"}]
 
     def __init__(self, model_dir: str | Path) -> None:
-        manifest = json.loads((Path(model_dir) / "manifest.json").read_text(encoding="utf-8"))
-        if manifest.get("version") != "lightgbm_v1" or manifest.get("features") != self._feature_names:
-            raise ValueError("LightGBM 产物版本或特征顺序不匹配")
-        self._models: dict[HoldingPeriod, tuple[lgb.Booster, lgb.Booster, dict[str, Any]]] = {}
-        for horizon, entry in manifest["horizons"].items():
-            for key in ("probability_slope", "probability_intercept", "residual_bound", "confidence_level"):
-                if not math.isfinite(float(entry[key])):
-                    raise ValueError("LightGBM 校准产物包含非有限数")
-            if entry["probability_slope"] < 0 or entry["residual_bound"] < 0 or not 0.5 < entry["confidence_level"] < 1:
-                raise ValueError("LightGBM 校准参数无效")
-            trained_until = datetime.fromisoformat(entry["trained_until"])
-            calibrated_until = datetime.fromisoformat(entry["calibrated_until"])
-            if (
-                trained_until.utcoffset() is None
-                or calibrated_until.utcoffset() is None
-                or trained_until >= calibrated_until
-            ):
-                raise ValueError("LightGBM 产物时间边界无效")
-            self._models[HoldingPeriod(horizon)] = (
-                lgb.Booster(model_str=entry["regressor"]),
-                lgb.Booster(model_str=entry["classifier"]),
-                entry,
+        try:
+            manifest = json.loads((Path(model_dir) / "manifest.json").read_text(encoding="utf-8"))
+            if not isinstance(manifest, dict):
+                raise ValueError("LightGBM 清单格式无效")
+            if manifest.get("version") != "lightgbm_v1" or manifest.get("features") != self._feature_names:
+                raise ValueError("LightGBM 产物版本或特征顺序不匹配")
+            raw_source = manifest.get("training_source")
+            self._training_source = (
+                LightGBMTrainingSource.model_validate(raw_source) if raw_source is not None else None
             )
-            if any(
-                booster.feature_name() != self._feature_names for booster in self._models[HoldingPeriod(horizon)][:2]
-            ):
-                raise ValueError("LightGBM 权重特征顺序不匹配")
-        if not self._models:
-            raise ValueError("LightGBM 产物没有可用期限")
+            horizons_raw = manifest["horizons"]
+            if not isinstance(horizons_raw, dict):
+                raise ValueError("LightGBM 产物期限映射格式无效")
+            self._models: dict[HoldingPeriod, tuple[lgb.Booster, lgb.Booster, dict[str, Any]]] = {}
+            for horizon, entry in horizons_raw.items():
+                if not isinstance(entry, dict):
+                    raise ValueError("LightGBM 期限产物配置格式无效")
+                for key in ("probability_slope", "probability_intercept", "residual_bound", "confidence_level"):
+                    if not math.isfinite(float(entry[key])):
+                        raise ValueError("LightGBM 校准产物包含非有限数")
+                if (
+                    entry["probability_slope"] < 0
+                    or entry["residual_bound"] < 0
+                    or not 0.5 < entry["confidence_level"] < 1
+                ):
+                    raise ValueError("LightGBM 校准参数无效")
+                trained_until = datetime.fromisoformat(entry["trained_until"])
+                calibrated_until = datetime.fromisoformat(entry["calibrated_until"])
+                if (
+                    trained_until.utcoffset() is None
+                    or calibrated_until.utcoffset() is None
+                    or trained_until >= calibrated_until
+                ):
+                    raise ValueError("LightGBM 产物时间边界无效")
+                self._models[HoldingPeriod(horizon)] = (
+                    lgb.Booster(model_str=entry["regressor"]),
+                    lgb.Booster(model_str=entry["classifier"]),
+                    entry,
+                )
+                if any(
+                    booster.feature_name() != self._feature_names
+                    for booster in self._models[HoldingPeriod(horizon)][:2]
+                ):
+                    raise ValueError("LightGBM 权重特征顺序不匹配")
+            if not self._models:
+                raise ValueError("LightGBM 产物没有可用期限")
+        except OSError as exc:
+            raise ValueError("LightGBM 模型产物读取失败") from exc
+        except (
+            KeyError,
+            TypeError,
+            AttributeError,
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            lgb.basic.LightGBMError,
+        ) as exc:
+            raise ValueError(f"LightGBM 模型产物损坏或格式无效：{exc}") from exc
+        except ValueError:
+            raise
 
     @classmethod
     def _vector(cls, features: FeatureSet) -> list[float]:
@@ -125,8 +157,11 @@ class LightGBMAgent:
         if not 0.5 < confidence_level < 1 or num_boost_round < 1:
             raise ValueError("置信水平或训练轮数无效")
         grouped: dict[HoldingPeriod, list[TrainingSample]] = {}
+        source = samples[0].source if samples else None
         for sample in samples:
             sample = TrainingSample.model_validate(sample.model_dump())
+            if sample.source != source:
+                raise ValueError("同一个 LightGBM 模型的样本必须使用一致的标的、行情来源与点差")
             cls._vector(sample.features)
             rows = grouped.setdefault(sample.horizon, [])
             if rows and sample.features.as_of <= rows[-1].features.as_of:
@@ -150,9 +185,10 @@ class LightGBMAgent:
             cal_y = np.array([row.net_return for row in calibration])
             if len(set(train_y > 0)) < 2 or len(set(cal_y > 0)) < 2:
                 raise ValueError("训练集与校准集必须各自包含盈利及亏损样本")
+            lgb_threads = 1 if sys.platform == "darwin" else 2
             parameters = {
                 "verbosity": -1,
-                "num_threads": 2,
+                "num_threads": lgb_threads,
                 "seed": 42,
                 "deterministic": True,
                 "force_col_wise": True,
@@ -170,9 +206,9 @@ class LightGBMAgent:
                 lgb.Dataset(train_x, label=(train_y > 0).astype(int), feature_name=cls._feature_names),
                 num_boost_round=num_boost_round,
             )
-            raw_scores = classifier.predict(cal_x, raw_score=True, num_threads=2)
+            raw_scores = classifier.predict(cal_x, raw_score=True, num_threads=lgb_threads)
             slope, intercept = cls._fit_probability(raw_scores, (cal_y > 0).astype(int))
-            residuals = np.maximum(np.asarray(regressor.predict(cal_x, num_threads=2)) - cal_y, 0)
+            residuals = np.maximum(np.asarray(regressor.predict(cal_x, num_threads=lgb_threads)) - cal_y, 0)
             rank = math.ceil((len(calibration) + 1) * confidence_level)
             if rank > len(calibration):
                 raise ValueError("校准样本不足以支持指定置信水平")
@@ -200,6 +236,8 @@ class LightGBMAgent:
             "production_approved": False,
             "horizons": entries,
         }
+        if source is not None:
+            manifest["training_source"] = source.model_dump()
         target = directory / "manifest.json"
         try:
             with target.open("x", encoding="utf-8") as stream:
@@ -216,8 +254,9 @@ class LightGBMAgent:
         if features.as_of.utcoffset() is None or features.as_of <= datetime.fromisoformat(metadata["calibrated_until"]):
             raise ValueError("推理时间必须晚于模型校准标签结束时间")
         vector = np.array([self._vector(features)])
-        expected = float(np.asarray(regressor.predict(vector, num_threads=2))[0])
-        raw_score = float(np.asarray(classifier.predict(vector, raw_score=True, num_threads=2))[0])
+        lgb_threads = 1 if sys.platform == "darwin" else 2
+        expected = float(np.asarray(regressor.predict(vector, num_threads=lgb_threads))[0])
+        raw_score = float(np.asarray(classifier.predict(vector, raw_score=True, num_threads=lgb_threads))[0])
         probability = float(expit(metadata["probability_slope"] * raw_score + metadata["probability_intercept"]))
         bound = float(metadata["residual_bound"])
         importance = regressor.feature_importance(importance_type="gain")
@@ -243,6 +282,7 @@ class LightGBMAgent:
             "model_version": "lightgbm_v1",
             "device": "cpu",
             "production_approved": False,
+            "training_source": self._training_source.model_dump() if self._training_source is not None else None,
             "horizons": {
                 horizon.value: {key: value for key, value in entry.items() if key not in {"regressor", "classifier"}}
                 for horizon, (_, _, entry) in self._models.items()

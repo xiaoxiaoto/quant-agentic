@@ -1,7 +1,7 @@
 .PHONY: dev backtest paper live train qlib-status qlib-export qlib-train qlib-au9999-export qlib-au9999-train qlib-au9999-backtest qlib-au9999-signal timesfm-status timesfm-prepare timesfm-train timesfm-backtest timesfm-pipeline web-install web-dev web-build web-test lint format typecheck arch-check test check-all
 
 dev:
-	uv run uvicorn main:app --reload --port 8000
+	OMP_NUM_THREADS=1 uv run uvicorn main:app --reload --port 8000
 
 backtest:
 	uv run python main.py backtest
@@ -43,13 +43,13 @@ timesfm-prepare:
 	uv run python -m src.runtime.timesfm_pipeline prepare
 
 timesfm-train:
-	uv run python -m src.runtime.timesfm_pipeline train
+	OMP_NUM_THREADS=1 uv run python -m src.runtime.timesfm_pipeline train
 
 timesfm-backtest:
-	uv run python -m src.runtime.timesfm_pipeline backtest
+	OMP_NUM_THREADS=1 uv run python -m src.runtime.timesfm_pipeline backtest
 
 timesfm-pipeline:
-	uv run python -m src.runtime.timesfm_pipeline run-all
+	OMP_NUM_THREADS=1 uv run python -m src.runtime.timesfm_pipeline run-all
 
 web-install:
 	pnpm --dir web install
