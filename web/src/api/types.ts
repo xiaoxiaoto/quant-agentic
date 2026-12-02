@@ -895,24 +895,207 @@ export interface QlibSignalResponse {
 }
 
 
-export type KronosNode = "prepare" | "train" | "backtest" | "export";
+// ============================================================================
+// Kronos 多周期 K 线研究、回测与预测工作流契约
+// ============================================================================
 
-export interface KronosExperiment {
-  dataset_dir: string;
-  run_id: string;
-  experiment_name: string;
-  exported_model_dir?: string;
+export type KronosFreq = "m5" | "m15" | "m30" | "m60" | "4h" | "day" | "week";
+export type KronosTrainMode = "calibration_only" | "backbone_finetune";
+export type KLineSource =
+  | "jd_public_kline"
+  | "jd_sim_kline"
+  | "sge_daily"
+  | "dukascopy_bid"
+  | "dukascopy_ask"
+  | "histdata_bid"
+  | "macro_daily"
+  | "xauusd_merged";
+
+export interface KronosPredictedBar {
+  bar_time: string;
+  open_price: number;
+  high_price: number;
+  low_price: number;
+  close_price: number;
+  volume: number;
 }
 
-export interface KronosNodeReport {
-  manifest?: { dataset_dir: string; days: string[]; coverage: Record<string, number> };
-  experiment?: KronosExperiment;
-  output_model_dir?: string;
-  run_id?: string;
+export interface KronosDatasetManifest {
+  dataset_id: string;
+  dataset_dir: string;
+  product_code: string;
+  freq: KronosFreq;
+  kline_source: KLineSource | null;
+  context_length: number;
+  stride: number;
+  horizons: HoldingPeriod[];
+  horizon_steps: Record<string, number>;
+  total_bars: number;
+  sample_counts: Record<string, number>;
+  start_time: string | null;
+  end_time: string | null;
+  spread_pct: number;
+  buy_fee_rate: number;
+  sell_fee_rate: number;
+  created_at: string;
+}
+
+export interface KronosFinetuneSummary {
+  enabled: boolean;
+  epochs: number;
+  learning_rate: number;
+  sample_count: number;
+  best_val_loss: number | null;
+  checkpoint_saved: boolean;
+}
+
+export interface KronosHorizonBacktestMetrics {
+  horizon: HoldingPeriod;
+  sample_count: number;
+  mae: number;
+  directional_accuracy: number;
+  brier_score: number;
+  lcb_coverage: number;
+  ic: number | null;
+  rank_ic: number | null;
+  mean_predicted_return: number;
+  mean_actual_return: number;
+}
+
+export interface KronosExperimentRecord {
+  experiment_name: string;
+  run_id: string;
+  dataset_id: string;
+  dataset_dir: string;
+  product_code: string;
+  freq: KronosFreq;
+  train_mode: KronosTrainMode;
+  context_length: number;
+  horizons: HoldingPeriod[];
+  holdout_ratio: number;
+  holdout_start_at: string | null;
+  holdout_end_at: string | null;
+  oos_summary: Record<string, Record<string, number>>;
+  finetune_summary: KronosFinetuneSummary;
+  staging_dir: string;
+  exported_model_dir: string | null;
+  created_at: string;
+}
+
+export interface KronosStatusResponse {
+  kronos_enabled: boolean;
+  predictor_backend: string;
+  active_model_dir: string | null;
+  assets_ready: boolean;
+  dataset_dir: string;
+  experiment_dir: string;
+  experiment_count: number;
+  latest_dataset: KronosDatasetManifest | null;
+}
+
+export interface KronosPrepareRequest {
+  product_code?: string;
+  freq?: KronosFreq;
+  kline_source?: KLineSource | null;
+  context_length?: number;
+  stride?: number;
+  horizons?: HoldingPeriod[];
+  spread_pct?: number;
+  start_time?: string | null;
+  end_time?: string | null;
+  output_dir?: string;
+}
+
+export interface KronosPrepareReport {
+  manifest: KronosDatasetManifest;
+  written_files: number;
+}
+
+export interface KronosTrainRequest {
+  dataset_dir?: string;
+  experiment_name?: string;
+  train_mode?: KronosTrainMode;
+  horizons?: HoldingPeriod[];
+  n_splits?: number;
+  holdout_ratio?: number;
+  confidence_level?: number;
+  max_samples?: number;
+  seed?: number;
   sample_count?: number;
-  validation_level?: string;
-  passed?: boolean;
-  prediction?: { mae: number | null; timesfm_mae: number | null };
-  trading?: { net_return: number; coverage: number; max_drawdown: number; round_trips: number };
-  verified?: boolean;
+  finetune_epochs?: number;
+  finetune_lr?: number;
+  output_model_dir?: string;
+}
+
+export interface KronosTrainReport {
+  experiment: KronosExperimentRecord;
+  sample_counts: Record<string, number>;
+  walk_forward_folds: Record<string, WalkForwardFoldReport[]>;
+  trained_model_info: Record<string, unknown> | null;
+}
+
+export interface KronosBacktestRequest {
+  run_id?: string;
+  model_dir?: string;
+  dataset_dir?: string;
+  initial_cash?: number;
+  trade_grams_per_order?: number;
+  dca_step_interval?: number;
+  edge_threshold?: number;
+  use_lcb_gate?: boolean;
+  apply_news_risk?: boolean;
+  start_time?: string | null;
+  end_time?: string | null;
+}
+
+export interface KronosBacktestReport {
+  run_id: string | null;
+  model_info: Record<string, unknown>;
+  holdout_start_at: string;
+  holdout_end_at: string;
+  horizon_metrics: Record<string, KronosHorizonBacktestMetrics>;
+  mapped_horizons: Record<string, string>;
+  backtest_summary: BacktestSummary | null;
+}
+
+export interface KronosExportRequest {
+  run_id?: string;
+  output_model_dir?: string;
+}
+
+export interface KronosExportReport {
+  run_id: string;
+  output_model_dir: string;
+  checksum_path: string;
+  files: Record<string, string>;
+  model_info: Record<string, unknown>;
+  verified: boolean;
+}
+
+export interface KronosExperimentListResponse {
+  total: number;
+  experiments: KronosExperimentRecord[];
+}
+
+export interface KronosForecastRequest {
+  product_code?: string;
+  freq?: KronosFreq;
+  kline_source?: KLineSource | null;
+  lookback?: number;
+  pred_len?: number;
+  as_of?: string | null;
+  model_dir?: string;
+  seed?: number;
+  sample_count?: number;
+}
+
+export interface KronosForecastResponse {
+  product_code: string;
+  freq: KronosFreq;
+  as_of: string;
+  history_bar_count: number;
+  last_close: number;
+  predicted_bars: KronosPredictedBar[];
+  predicted_return: number;
+  model_info: Record<string, unknown>;
 }

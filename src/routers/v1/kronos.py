@@ -1,21 +1,22 @@
-"""Kronos 日频研究、严格样本外回测、导出、影子运行与人工实盘 REST API 路由。"""
+"""Kronos 多周期 K 线研究、严格样本外回测、导出与直接预测 REST API 路由。"""
 
+import logging
 from collections.abc import Callable
-from datetime import UTC, datetime
-from typing import Annotated, Any
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
+from src.contracts.exceptions import KronosDatasetError, KronosTrainingError
 from src.contracts.schemas import (
     KronosBacktestReport,
     KronosBacktestRequest,
     KronosExperimentListResponse,
     KronosExportReport,
     KronosExportRequest,
+    KronosForecastRequest,
+    KronosForecastResponse,
     KronosFullPipelineReport,
     KronosFullPipelineRequest,
-    KronosLiveFillRequest,
-    KronosLiveReconcileRequest,
     KronosPrepareReport,
     KronosPrepareRequest,
     KronosStatusResponse,
@@ -25,6 +26,8 @@ from src.contracts.schemas import (
 from src.runtime.dependencies import RuntimeDependencies
 
 router = APIRouter(prefix="/kronos", tags=["kronos"])
+_LOGGER = logging.getLogger(__name__)
+_STORAGE_ERROR_DETAIL = "Kronos 文件读写失败，请检查服务端存储状态"
 
 Runtime = Annotated[RuntimeDependencies, Depends(RuntimeDependencies.from_request)]
 
@@ -35,40 +38,44 @@ def _safe(runtime: RuntimeDependencies, raw: str | None) -> str | None:
 
 
 def _safe_output(runtime: RuntimeDependencies, raw: str | None) -> str | None:
-    """将输出/导出路径约束为 DATA_DIR 内的非保留子目录，越界或位于 Kronos 状态目录抛出 ValueError。"""
-    if raw is None:
-        return None
-    path = runtime.resolve_output_subdir(raw)
-    state = runtime.kronos_pipeline.state.root.resolve()
-    if path.is_relative_to(state):
-        raise ValueError("Kronos 输出目录不得位于系统保留运行目录")
-    return str(path)
+    """将输出/导出路径约束为 DATA_DIR 内的非保留子目录，越界或指向系统保留运行目录抛出 ValueError。"""
+    return None if raw is None else str(runtime.resolve_output_subdir(raw))
 
 
-def _run_locked[T](
-    runtime: RuntimeDependencies,
-    action: Callable[[], T],
-    *,
-    research: bool = True,
-) -> T:
-    """按需获取 Kronos 研究任务锁执行动作，并将领域异常映射为 HTTP 状态码。"""
+def _map_kronos_errors[T](action: Callable[[], T]) -> T:
+    """执行 Kronos 动作并将领域异常与存储异常统一映射为 HTTP 状态码。"""
     try:
-        if research:
-            with runtime.kronos_pipeline.state.locked("research"):
-                return action()
         return action()
     except BlockingIOError:
         raise HTTPException(status_code=409, detail="当前已有 Kronos 任务正在执行") from None
-    except (ValueError, KeyError) as exc:
+    except (KronosDatasetError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
-    except (ImportError, RuntimeError, OSError) as exc:
+    except KronosTrainingError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
+    except OSError as exc:
+        _LOGGER.warning("Kronos 文件读写失败：%s (errno=%s)", type(exc).__name__, exc.errno)
+        raise HTTPException(status_code=500, detail=_STORAGE_ERROR_DETAIL) from None
+
+
+def _run_locked[T](runtime: RuntimeDependencies, action: Callable[[], T]) -> T:
+    """获取 Kronos 研究任务锁后执行动作，并将领域异常与存储异常映射为 HTTP 状态码。"""
+    if not runtime.kronos_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="当前已有 Kronos 任务正在执行")
+    try:
+
+        def locked_action() -> T:
+            with runtime.kronos_file_lock("research"):
+                return action()
+
+        return _map_kronos_errors(locked_action)
+    finally:
+        runtime.kronos_lock.release()
 
 
 @router.get("/status", response_model=KronosStatusResponse)
 def get_kronos_status(runtime: Runtime) -> KronosStatusResponse:
-    """查询 Kronos 日频研究运行时、最近数据集与实验统计。"""
-    return _run_locked(runtime, runtime.kronos_pipeline.get_status, research=False)
+    """查询 Kronos 多周期研究运行时、最近数据集与实验统计。"""
+    return runtime.kronos_pipeline.get_status()
 
 
 @router.get("/experiments", response_model=KronosExperimentListResponse)
@@ -77,19 +84,15 @@ def list_kronos_experiments(
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> KronosExperimentListResponse:
     """按创建时间倒序查询 Kronos 实验记录。"""
-    return _run_locked(
-        runtime,
-        lambda: KronosExperimentListResponse(
-            experiments=runtime.kronos_pipeline.list_experiments(limit=limit),
-            total=runtime.kronos_pipeline.count_experiments(),
-        ),
-        research=False,
+    return KronosExperimentListResponse(
+        experiments=runtime.kronos_pipeline.list_experiments(limit=limit),
+        total=runtime.kronos_pipeline.count_experiments(),
     )
 
 
 @router.post("/prepare", response_model=KronosPrepareReport)
 def prepare_kronos_dataset(payload: KronosPrepareRequest, runtime: Runtime) -> KronosPrepareReport:
-    """按 PIT 冻结 Kronos 日频数据集。"""
+    """按 PIT 构造 Kronos 多周期 K 线数据集。"""
     return _run_locked(
         runtime,
         lambda: runtime.kronos_pipeline.prepare_dataset(
@@ -104,14 +107,19 @@ def train_kronos_model(payload: KronosTrainRequest, runtime: Runtime) -> KronosT
     return _run_locked(
         runtime,
         lambda: runtime.kronos_pipeline.train_and_record(
-            payload.model_copy(update={"dataset_dir": _safe(runtime, payload.dataset_dir)})
+            payload.model_copy(
+                update={
+                    "dataset_dir": _safe(runtime, payload.dataset_dir),
+                    "output_model_dir": _safe_output(runtime, payload.output_model_dir),
+                }
+            )
         ),
     )
 
 
 @router.post("/backtest", response_model=KronosBacktestReport)
 def backtest_kronos_model(payload: KronosBacktestRequest, runtime: Runtime) -> KronosBacktestReport:
-    """执行 Kronos 严格样本外 PIT 回测（预测层与交易层）。"""
+    """执行 Kronos 严格样本外 PIT 回测（预测层指标与主流程交易层影子仿真）。"""
     return _run_locked(
         runtime,
         lambda: runtime.kronos_pipeline.run_backtest(
@@ -131,14 +139,22 @@ def export_kronos_model(payload: KronosExportRequest, runtime: Runtime) -> Krono
     return _run_locked(
         runtime,
         lambda: runtime.kronos_pipeline.export_model(
-            payload.model_copy(update={"output_model_dir": _safe_output(runtime, payload.output_model_dir)})
+            payload.model_copy(
+                update={
+                    "output_model_dir": (
+                        _safe_output(runtime, payload.output_model_dir)
+                        if payload.output_model_dir is not None
+                        else str(runtime.default_model_output_dir("kronos"))
+                    )
+                }
+            )
         ),
     )
 
 
 @router.post("/pipeline", response_model=KronosFullPipelineReport)
 def run_kronos_pipeline(payload: KronosFullPipelineRequest, runtime: Runtime) -> KronosFullPipelineReport:
-    """一键串联数据准备、训练、样本外回测与导出。"""
+    """一键串联数据准备、训练、样本外回测与可选导出。"""
 
     def action() -> KronosFullPipelineReport:
         safe = payload.model_copy(
@@ -146,6 +162,8 @@ def run_kronos_pipeline(payload: KronosFullPipelineRequest, runtime: Runtime) ->
                 "prepare": payload.prepare.model_copy(
                     update={"output_dir": _safe_output(runtime, payload.prepare.output_dir)}
                 ),
+                "train": payload.train.model_copy(update={"output_model_dir": None, "dataset_dir": None}),
+                "backtest": payload.backtest.model_copy(update={"model_dir": None, "dataset_dir": None}),
                 "output_model_dir": _safe_output(runtime, payload.output_model_dir),
             }
         )
@@ -154,28 +172,11 @@ def run_kronos_pipeline(payload: KronosFullPipelineRequest, runtime: Runtime) ->
     return _run_locked(runtime, action)
 
 
-@router.post("/shadow-step")
-def run_kronos_shadow_step(runtime: Runtime) -> dict[str, Any]:
-    """触发一次 Kronos 日频影子执行与日终对账步骤。"""
-    return _run_locked(runtime, lambda: runtime.kronos_trading.step(datetime.now(UTC)), research=False)
-
-
-@router.get("/reconciliation")
-def list_kronos_reconciliations(
-    runtime: Runtime,
-    limit: Annotated[int, Query(ge=1, le=200)] = 50,
-) -> dict[str, Any]:
-    """查询 Kronos 影子与实盘对账报告。"""
-    return _run_locked(runtime, lambda: runtime.kronos_trading.reports(limit), research=False)
-
-
-@router.post("/live/fills")
-def record_kronos_live_fill(payload: KronosLiveFillRequest, runtime: Runtime) -> dict[str, Any]:
-    """录入用户在官方渠道完成的真实成交记录。"""
-    return _run_locked(runtime, lambda: runtime.kronos_trading.record_live_fill(payload), research=False)
-
-
-@router.post("/live/reconciliation")
-def reconcile_kronos_live(payload: KronosLiveReconcileRequest, runtime: Runtime) -> dict[str, Any]:
-    """提交官方银行流水与账户快照执行实盘对账。"""
-    return _run_locked(runtime, lambda: runtime.kronos_trading.reconcile_live(payload), research=False)
+@router.post("/forecast", response_model=KronosForecastResponse)
+def forecast_kronos_klines(payload: KronosForecastRequest, runtime: Runtime) -> KronosForecastResponse:
+    """对指定标的与周期的本地 K 线执行多步完整 OHLC 预测。"""
+    return _map_kronos_errors(
+        lambda: runtime.kronos_pipeline.forecast_klines(
+            payload.model_copy(update={"model_dir": _safe(runtime, payload.model_dir)})
+        )
+    )

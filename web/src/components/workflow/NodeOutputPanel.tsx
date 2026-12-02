@@ -3,6 +3,10 @@ import { useMemo, useState } from "react";
 import type {
   BacktestKLineBar,
   BacktestSummary,
+  KronosBacktestReport,
+  KronosExportReport,
+  KronosPrepareReport,
+  KronosTrainReport,
   LightGBMSamplesReport,
   LightGBMTrainReport,
   LightGBMValidateReport,
@@ -172,7 +176,10 @@ export function NodeOutputPanel({ pipeline, nodeId, runtime }: NodeOutputPanelPr
   if (runtime.error) {
     return (
       <div className="space-y-3">
-        <div className="flex items-start gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-200">
+        <div
+          role="alert"
+          className="flex items-start gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-200"
+        >
           <AlertCircle className="mt-0.5 size-4 shrink-0 text-rose-400" />
           <div className="space-y-1">
             <p className="font-semibold">节点执行失败</p>
@@ -195,6 +202,152 @@ export function NodeOutputPanel({ pipeline, nodeId, runtime }: NodeOutputPanelPr
     return (
       <div className="rounded-lg border border-dashed border-white/10 bg-black/20 px-4 py-10 text-center text-xs text-slate-400">
         尚未执行此节点。点击右上角「执行此节点」或在顶部运行整条工作流。
+      </div>
+    );
+  }
+
+  if (pipeline === "kronos") {
+    if (nodeId === "prepare") {
+      const rep = runtime.output as KronosPrepareReport;
+      return (
+        <div className="space-y-3 text-xs">
+          <div className="grid grid-cols-2 gap-2">
+            <div className="rounded-lg border border-white/[0.06] bg-black/30 p-2.5">
+              <p className="text-slate-400">标的 / 周期</p>
+              <p className="mt-0.5 font-semibold text-slate-100">
+                {rep.manifest.product_code} · {rep.manifest.freq}
+              </p>
+            </div>
+            <div className="rounded-lg border border-white/[0.06] bg-black/30 p-2.5">
+              <p className="text-slate-400">K 线根数 / 文件</p>
+              <p className="mt-0.5 font-semibold text-amber-300">
+                {rep.manifest.total_bars} 根 K 线 · {rep.written_files} 文件
+              </p>
+            </div>
+          </div>
+          <div className="rounded-lg border border-white/[0.06] bg-black/30 p-2.5">
+            <p className="text-slate-400">各持仓周期有效样本</p>
+            <div className="mt-1.5 flex flex-wrap gap-2">
+              {Object.entries(rep.manifest.sample_counts).map(([h, cnt]) => (
+                <span key={h} className="rounded border border-amber-400/25 bg-amber-400/10 px-2 py-0.5 text-amber-200">
+                  {h}: {cnt}
+                </span>
+              ))}
+            </div>
+          </div>
+          <RawJsonViewer key={rawKey} data={rep} />
+        </div>
+      );
+    }
+
+    if (nodeId === "train") {
+      const rep = runtime.output as KronosTrainReport;
+      return (
+        <div className="space-y-3 text-xs">
+          <div className="rounded-lg border border-white/[0.06] bg-black/30 p-2.5">
+            <p className="text-slate-400">
+              实验批次号：<span className="font-mono text-cyan-300">{rep.experiment.run_id}</span>
+            </p>
+            <p className="mt-1 text-slate-400">
+              训练样本数：
+              {Object.entries(rep.sample_counts)
+                .map(([k, v]) => `${k}=${v}`)
+                .join(" / ")}
+            </p>
+          </div>
+          {Object.entries(rep.walk_forward_folds).map(([h, folds]) => (
+            <div key={h} className="space-y-1.5">
+              <p className="font-semibold text-slate-200">持仓周期 {h}（样本 {rep.sample_counts[h] ?? 0}）</p>
+              <FoldsTable folds={folds} />
+            </div>
+          ))}
+          <RawJsonViewer key={rawKey} data={rep} />
+        </div>
+      );
+    }
+
+    if (nodeId === "backtest") {
+      const rep = runtime.output as KronosBacktestReport;
+      const horizonEntries = Object.entries(rep.horizon_metrics ?? {});
+      return (
+        <div className="space-y-3 text-xs">
+          {rep.backtest_summary && (
+            <>
+              <p className="rounded-lg border border-white/[0.06] bg-black/30 p-2.5 text-slate-200">
+                主流程影子净收益 {(rep.backtest_summary.shadow_report.total_return_pct * 100).toFixed(2)}% · 成交{" "}
+                {rep.backtest_summary.shadow_report.total_trades} 笔
+              </p>
+              {(rep.backtest_summary.kline_bars?.length ?? 0) > 0 && (
+                <BacktestKLineChart
+                  bars={rep.backtest_summary.kline_bars ?? EMPTY_BARS}
+                  trades={rep.backtest_summary.shadow_report.trades ?? EMPTY_TRADES}
+                  interval={rep.backtest_summary.kline_interval}
+                  title={`${rep.backtest_summary.product_code} 买卖点 K 线`}
+                  height={220}
+                  compact
+                />
+              )}
+            </>
+          )}
+          {horizonEntries.length > 0 && (
+            <div className="overflow-x-auto rounded-lg border border-white/[0.06] bg-[#101722]">
+              <table className="data-table w-full text-left text-[11px]">
+                <thead className="border-b border-white/[0.06] bg-black/40 text-slate-400">
+                  <tr>
+                    <th className="whitespace-nowrap px-2.5 py-1.5">
+                      <HeaderWithTip label="周期" tip="预测目标持仓周期。" />
+                    </th>
+                    <th className="whitespace-nowrap px-2.5 py-1.5">
+                      <HeaderWithTip label="MAE" tip="样本外平均绝对误差，越小越准确。" />
+                    </th>
+                    <th className="whitespace-nowrap px-2.5 py-1.5">
+                      <HeaderWithTip label="方向率" tip="样本外涨跌方向判断正确的比例。" />
+                    </th>
+                    <th className="whitespace-nowrap px-2.5 py-1.5">
+                      <HeaderWithTip label="IC / RankIC" tip="预测值与真实收益的皮尔逊/斯皮尔曼相关系数。" align="right" />
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-white/[0.04]">
+                  {horizonEntries.map(([h, m]) => (
+                    <tr key={h}>
+                      <td className="px-2.5 py-1.5 text-slate-200">{h}</td>
+                      <td className="px-2.5 py-1.5 text-amber-300">{(m.mae * 100).toFixed(3)}%</td>
+                      <td className="px-2.5 py-1.5 text-emerald-300">{(m.directional_accuracy * 100).toFixed(1)}%</td>
+                      <td className="px-2.5 py-1.5 text-cyan-300">
+                        {m.ic !== null ? m.ic.toFixed(3) : "-"} / {m.rank_ic !== null ? m.rank_ic.toFixed(3) : "-"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          <RawJsonViewer key={rawKey} data={rep} />
+        </div>
+      );
+    }
+
+    const rep = runtime.output as KronosExportReport;
+    return (
+      <div className="space-y-3 text-xs">
+        <div
+          className={`flex items-center gap-2 rounded-lg border p-2.5 ${
+            rep.verified
+              ? "border-emerald-400/30 bg-emerald-500/10 text-emerald-200"
+              : "border-rose-400/30 bg-rose-500/10 text-rose-200"
+          }`}
+        >
+          {rep.verified ? <CheckCircle2 className="size-4 shrink-0" /> : <AlertCircle className="size-4 shrink-0" />}
+          <span>
+            {rep.verified ? "不可变模型包回读自检通过" : "校验未通过"} · {Object.keys(rep.files).length} 个文件
+          </span>
+        </div>
+        <div className="rounded-lg border border-white/[0.06] bg-black/30 p-2.5 font-mono text-[11px] text-slate-300">
+          <p className="break-all">目录: {rep.output_model_dir}</p>
+          <p className="mt-1 break-all text-slate-400">校验文件: {rep.checksum_path}</p>
+        </div>
+        <RawJsonViewer key={rawKey} data={rep} />
       </div>
     );
   }

@@ -1,19 +1,18 @@
-"""Kronos 上游源码、Hugging Face 权重下载与模型包清单校验客户端。"""
+"""Kronos 上游源码与 Hugging Face 预训练权重下载及下载期校验客户端。"""
 
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import ClassVar
 
 import httpx
 
 
 class KronosAssetsClient:
-    """负责 Kronos 固定版本源码与权重下载、摘要计算及模型包清单核验。"""
+    """负责 Kronos 固定版本上游源码、预训练权重下载及上游源码完整性校验。"""
 
     _RAW_BASE_URL: ClassVar[str] = "https://raw.githubusercontent.com/shiyu-coder/Kronos"
     _DEFAULT_TIMEOUT_SECONDS: ClassVar[float] = 30.0
@@ -26,21 +25,8 @@ class KronosAssetsClient:
     }
 
     UPSTREAM: ClassVar[str] = "67b630e67f6a18c9e9be918d9b4337c960db1e9a"
-    MODEL: ClassVar[str] = "NeoQuasar/Kronos-small"
     TOKENIZER: ClassVar[str] = "NeoQuasar/Kronos-Tokenizer-base"
-    MODEL_REVISION: ClassVar[str] = "901c26c1332695a2a8f243eb2f37243a37bea320"
     TOKENIZER_REVISION: ClassVar[str] = "0e0117387f39004a9016484a186a908917e22426"
-    MANIFEST_NAME: ClassVar[str] = "manifest.json"
-    CHECKSUM_NAME: ClassVar[str] = "sha256.json"
-
-    @staticmethod
-    def sha256_file(path: Path) -> str:
-        """计算单个文件的 SHA-256 十六进制摘要。"""
-        digest = hashlib.sha256()
-        with path.open("rb") as stream:
-            for block in iter(lambda: stream.read(1 << 20), b""):
-                digest.update(block)
-        return digest.hexdigest()
 
     @classmethod
     def verify_source(cls, source: Path) -> None:
@@ -49,37 +35,6 @@ class KronosAssetsClient:
             path = source / name
             if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
                 raise ValueError(f"Kronos 上游源码缺失或校验失败：{name}，请运行 bootstrap")
-
-    @classmethod
-    def load_manifest(cls, path: Path, *, exported: bool = False) -> dict[str, Any]:
-        """加载并核验 Kronos 模型包中的文件内容与 SHA-256 摘要。"""
-        checksum = path / cls.CHECKSUM_NAME
-        if exported or checksum.is_file():
-            if not checksum.is_file():
-                raise ValueError(f"Kronos 产物缺失：{checksum.name}")
-            files = json.loads(checksum.read_text(encoding="utf-8"))
-            actual = {str(file.relative_to(path)) for file in path.rglob("*") if file.is_file() and file != checksum}
-            if actual != set(files) or cls.MANIFEST_NAME not in actual:
-                raise ValueError("Kronos 模型包文件清单不一致")
-            for name, value in files.items():
-                if cls.sha256_file(path / name) != value:
-                    raise ValueError(f"Kronos 模型校验失败：{name}")
-        manifest_path = path / cls.MANIFEST_NAME
-        if not manifest_path.is_file():
-            raise ValueError(f"Kronos 产物缺失：{manifest_path.name}")
-        return json.loads(manifest_path.read_text(encoding="utf-8"))
-
-    @staticmethod
-    def resolve_artifact_assets(path: Path, manifest: dict[str, Any]) -> tuple[dict[str, Any], Path | None]:
-        """解析模型包内的预训练权重、分词器与可选微调检查点路径。"""
-        checkpoint = manifest.get("checkpoint")
-        if checkpoint not in (None, "checkpoint"):
-            raise ValueError("Kronos 模型检查点路径无效")
-        if path.joinpath("pretrained").is_dir():
-            assets = {**manifest["assets"], "model": str(path / "pretrained"), "tokenizer": str(path / "tokenizer")}
-        else:
-            assets = manifest["assets"]
-        return assets, (path / checkpoint if checkpoint else None)
 
     @classmethod
     def create_http_client(cls, *, timeout: float | None = None) -> httpx.Client:
@@ -97,6 +52,7 @@ class KronosAssetsClient:
         model_revision: str,
         tokenizer_revision: str,
         *,
+        model_name: str,
         http: httpx.Client | None = None,
     ) -> tuple[Path, Path]:
         """下载固定提交版本的上游源码和 Hugging Face 预训练权重。"""
@@ -124,6 +80,6 @@ class KronosAssetsClient:
                     path.write_bytes(data)
         model, tokenizer = (
             Path(snapshot_download(repo, revision=rev, allow_patterns=["config.json", "model.safetensors"]))
-            for repo, rev in ((cls.MODEL, model_revision), (cls.TOKENIZER, tokenizer_revision))
+            for repo, rev in ((model_name, model_revision), (cls.TOKENIZER, tokenizer_revision))
         )
         return model, tokenizer

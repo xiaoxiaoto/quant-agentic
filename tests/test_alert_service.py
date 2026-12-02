@@ -169,3 +169,33 @@ def test_alert_uses_shared_fee_calculator_and_decision_expiry() -> None:
     with pytest.raises(ValueError):
         service.mark_executed(alert.alert_id)
     assert alert.state == AlertState.EXPIRED
+
+
+def test_legacy_kronos_live_alert_allowed_in_generic_mark_executed() -> None:
+    service = AlertService()
+    now = datetime.now(UTC)
+    decision = Decision(
+        decision_id="kronos-live-2026-01-02-BUY",
+        decision_at=now,
+        action=DecisionAction.BUY,
+        delta_g=1.0,
+        target_inventory_g=1.0,
+        horizon_primary=HoldingPeriod.D1,
+    )
+    quote = QuoteRaw(
+        quote_id="q-kronos",
+        source_id="src",
+        bid_price=600.0,
+        ask_price=600.5,
+        quote_at=now,
+        received_at=now,
+        is_tradable=True,
+    )
+    alert = service.create_alert(decision, quote, AccountSnapshot())
+    assert alert is not None
+
+    executed = service.mark_executed(alert.alert_id, current_time=now)
+    assert executed.state == AlertState.USER_EXECUTED
+
+    replayed = service.mark_executed(alert.alert_id, current_time=now, allow_historical_fill=True)
+    assert replayed.state == AlertState.USER_EXECUTED

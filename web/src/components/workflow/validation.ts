@@ -1,5 +1,12 @@
 import type { KLineInterval, QlibExportFrequency } from "../../api/types";
-import type { LightGBMNodeParamsMap, QlibNodeParamsMap, TimesFMNodeParamsMap, WorkflowPipelineId } from "./types";
+import type {
+  KronosNodeId,
+  KronosNodeParamsMap,
+  LightGBMNodeParamsMap,
+  QlibNodeParamsMap,
+  TimesFMNodeParamsMap,
+  WorkflowPipelineId,
+} from "./types";
 
 export const QLIB_FREQ_TO_KLINE_INTERVAL: Record<QlibExportFrequency, KLineInterval> = {
   day: "day",
@@ -297,12 +304,65 @@ function validateLightGBMNode(nodeId: string, lightgbmParams: LightGBMNodeParams
   return null;
 }
 
+export function validateKronosNodeParams(
+  nodeId: KronosNodeId,
+  kronosParams: KronosNodeParamsMap
+): string | null {
+  if (nodeId === "prepare") {
+    const p = kronosParams.prepare;
+    if (!p.product_code?.trim()) {
+      return "标的编码不能为空";
+    }
+    if (!isIntInRange(p.context_length, 16, 512)) {
+      return "上下文窗口必须为 16 到 512 之间的整数";
+    }
+    return null;
+  }
+  if (nodeId === "train") {
+    const p = kronosParams.train;
+    if (p.experiment_name !== undefined && !p.experiment_name.trim()) {
+      return "实验名称不能为空或纯空格";
+    }
+    if (p.experiment_name && p.experiment_name.trim().length > 120) {
+      return "实验名称不能超过 120 个字符";
+    }
+    if (!isIntInRange(p.n_splits, 1, 10)) {
+      return "滚动验证折数必须为 1 到 10 之间的整数";
+    }
+    if (
+      p.holdout_ratio === undefined ||
+      !Number.isFinite(p.holdout_ratio) ||
+      p.holdout_ratio < 0 ||
+      p.holdout_ratio >= 0.5
+    ) {
+      return "样本外留出比例必须在 [0, 0.5) 范围内";
+    }
+    return null;
+  }
+  if (nodeId === "backtest") {
+    const p = kronosParams.backtest;
+    if (p.edge_threshold === undefined || !Number.isFinite(p.edge_threshold)) {
+      return "开仓净收益门槛必须为有效数值";
+    }
+    return null;
+  }
+  if (nodeId === "export") {
+    const p = kronosParams.export;
+    if (p.output_model_dir !== undefined && !p.output_model_dir.trim()) {
+      return "模型导出目录不能为空或纯空格";
+    }
+    return null;
+  }
+  return null;
+}
+
 export function validateWorkflowNodeParams(
   pipeline: WorkflowPipelineId,
   nodeId: string,
   timesfmParams: TimesFMNodeParamsMap,
   qlibParams: QlibNodeParamsMap,
-  lightgbmParams: LightGBMNodeParamsMap
+  lightgbmParams: LightGBMNodeParamsMap,
+  kronosParams: KronosNodeParamsMap
 ): string | null {
   if (pipeline === "timesfm") {
     return validateTimesFMNode(nodeId, timesfmParams);
@@ -312,6 +372,9 @@ export function validateWorkflowNodeParams(
   }
   if (pipeline === "lightgbm") {
     return validateLightGBMNode(nodeId, lightgbmParams);
+  }
+  if (pipeline === "kronos") {
+    return validateKronosNodeParams(nodeId as KronosNodeId, kronosParams);
   }
   return null;
 }

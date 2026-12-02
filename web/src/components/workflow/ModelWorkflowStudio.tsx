@@ -2,6 +2,10 @@ import { AlertTriangle, BrainCircuit, Cpu, Layers, Play, RefreshCw, RotateCcw, S
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../../api/client";
 import type {
+  KronosExperimentRecord,
+  KronosPrepareReport,
+  KronosStatusResponse,
+  KronosTrainReport,
   LightGBMSamplesReport,
   LightGBMTrainReport,
   ModelStatusResponse,
@@ -16,10 +20,11 @@ import type {
 } from "../../api/types";
 import { ExperimentsDrawer } from "./ExperimentsDrawer";
 import { executeWorkflowNode, type WorkflowNodeOverrides } from "./executors";
-import { KronosWorkflow } from "./KronosWorkflow";
 import { NodeInspectorPanel } from "./NodeInspectorPanel";
 import { WorkflowCanvas } from "./WorkflowCanvas";
 import {
+  KRONOS_EDGE_DEFS,
+  KRONOS_NODE_DEFS,
   LIGHTGBM_EDGE_DEFS,
   LIGHTGBM_NODE_DEFS,
   QLIB_EDGE_DEFS,
@@ -28,11 +33,13 @@ import {
   TIMESFM_EDGE_DEFS,
   TIMESFM_NODE_DEFS,
   applyQlibResearchPreset,
+  createInitialKronosParams,
   createInitialLightGBMParams,
   createInitialNodeRuntime,
   createInitialQlibParams,
   createInitialTimesFMParams,
   generateVersionedModelDir,
+  type KronosNodeParamsMap,
   type LightGBMNodeParamsMap,
   type QlibNodeParamsMap,
   type TimesFMNodeParamsMap,
@@ -50,30 +57,33 @@ function buildInitialRuntimes(ids: string[]): Record<string, WorkflowNodeRuntime
 }
 
 export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
-  const [kronosActive, setKronosActive] = useState(false);
-  const [kronosBusy, setKronosBusy] = useState(false);
   const [pipeline, setPipeline] = useState<WorkflowPipelineId>("timesfm");
   const [selectedByPipeline, setSelectedByPipeline] = useState<Record<WorkflowPipelineId, string>>({
     timesfm: "prepare",
     qlib: "export",
     lightgbm: "samples",
+    kronos: "prepare",
   });
 
   const [timesfmStatus, setTimesfmStatus] = useState<TimesFMStatusResponse | null>(null);
   const [qlibStatus, setQlibStatus] = useState<QlibStatusResponse | null>(null);
   const [modelStatus, setModelStatus] = useState<ModelStatusResponse | null>(null);
+  const [kronosStatus, setKronosStatus] = useState<KronosStatusResponse | null>(null);
   const [timesfmExperiments, setTimesfmExperiments] = useState<TimesFMExperimentRecord[]>([]);
   const [qlibExperiments, setQlibExperiments] = useState<QlibExperimentRecord[]>([]);
+  const [kronosExperiments, setKronosExperiments] = useState<KronosExperimentRecord[]>([]);
   const [loadingStatus, setLoadingStatus] = useState(false);
   const [metadataErrors, setMetadataErrors] = useState<Record<WorkflowPipelineId, string | null>>({
     timesfm: null,
     qlib: null,
     lightgbm: null,
+    kronos: null,
   });
 
   const [timesfmParams, setTimesfmParams] = useState<TimesFMNodeParamsMap>(createInitialTimesFMParams);
   const [qlibParams, setQlibParams] = useState<QlibNodeParamsMap>(createInitialQlibParams);
   const [lightgbmParams, setLightgbmParams] = useState<LightGBMNodeParamsMap>(createInitialLightGBMParams);
+  const [kronosParams, setKronosParams] = useState<KronosNodeParamsMap>(createInitialKronosParams);
 
   const [timesfmRuntimes, setTimesfmRuntimes] = useState<Record<string, WorkflowNodeRuntime>>(() =>
     buildInitialRuntimes(TIMESFM_NODE_DEFS.map((n) => n.id))
@@ -83,6 +93,9 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
   );
   const [lightgbmRuntimes, setLightgbmRuntimes] = useState<Record<string, WorkflowNodeRuntime>>(() =>
     buildInitialRuntimes(LIGHTGBM_NODE_DEFS.map((n) => n.id))
+  );
+  const [kronosRuntimes, setKronosRuntimes] = useState<Record<string, WorkflowNodeRuntime>>(() =>
+    buildInitialRuntimes(KRONOS_NODE_DEFS.map((n) => n.id))
   );
 
   const [runningPipeline, setRunningPipeline] = useState(false);
@@ -97,21 +110,25 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
     timesfm: timesfmRuntimes,
     qlib: qlibRuntimes,
     lightgbm: lightgbmRuntimes,
+    kronos: kronosRuntimes,
   });
   runtimesByPipelineRef.current = {
     timesfm: timesfmRuntimes,
     qlib: qlibRuntimes,
     lightgbm: lightgbmRuntimes,
+    kronos: kronosRuntimes,
   };
   const paramsByPipelineRef = useRef({
     timesfm: timesfmParams,
     qlib: qlibParams,
     lightgbm: lightgbmParams,
+    kronos: kronosParams,
   });
   paramsByPipelineRef.current = {
     timesfm: timesfmParams,
     qlib: qlibParams,
     lightgbm: lightgbmParams,
+    kronos: kronosParams,
   };
 
   useEffect(() => {
@@ -147,6 +164,14 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
         if (controller.signal.aborted || seq !== metadataSeqRef.current) return;
         setQlibStatus(status);
         setQlibExperiments(expRes.experiments);
+      } else if (target === "kronos") {
+        const [status, expRes] = await Promise.all([
+          api.getKronosStatus(controller.signal),
+          api.listKronosExperiments(20, controller.signal),
+        ]);
+        if (controller.signal.aborted || seq !== metadataSeqRef.current) return;
+        setKronosStatus(status);
+        setKronosExperiments(expRes.experiments);
       } else {
         const status = await api.getModelStatus(controller.signal);
         if (controller.signal.aborted || seq !== metadataSeqRef.current) return;
@@ -175,11 +200,29 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
   }, [pipeline, refreshMetadata]);
 
   const nodeDefs =
-    pipeline === "timesfm" ? TIMESFM_NODE_DEFS : pipeline === "qlib" ? QLIB_NODE_DEFS : LIGHTGBM_NODE_DEFS;
+    pipeline === "timesfm"
+      ? TIMESFM_NODE_DEFS
+      : pipeline === "qlib"
+        ? QLIB_NODE_DEFS
+        : pipeline === "kronos"
+          ? KRONOS_NODE_DEFS
+          : LIGHTGBM_NODE_DEFS;
   const edgeDefs =
-    pipeline === "timesfm" ? TIMESFM_EDGE_DEFS : pipeline === "qlib" ? QLIB_EDGE_DEFS : LIGHTGBM_EDGE_DEFS;
+    pipeline === "timesfm"
+      ? TIMESFM_EDGE_DEFS
+      : pipeline === "qlib"
+        ? QLIB_EDGE_DEFS
+        : pipeline === "kronos"
+          ? KRONOS_EDGE_DEFS
+          : LIGHTGBM_EDGE_DEFS;
   const runtimes =
-    pipeline === "timesfm" ? timesfmRuntimes : pipeline === "qlib" ? qlibRuntimes : lightgbmRuntimes;
+    pipeline === "timesfm"
+      ? timesfmRuntimes
+      : pipeline === "qlib"
+        ? qlibRuntimes
+        : pipeline === "kronos"
+          ? kronosRuntimes
+          : lightgbmRuntimes;
   const selectedNodeId = selectedByPipeline[pipeline];
   const selectedNodeDef = useMemo(
     () => nodeDefs.find((d) => d.id === selectedNodeId) ?? nodeDefs[0],
@@ -204,13 +247,32 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
         model_dir: trainOut?.experiment.model_output_dir ?? qlibStatus?.active_model_dir ?? null,
       };
     }
+    if (pipeline === "kronos") {
+      const prepareOut = kronosRuntimes.prepare?.output as KronosPrepareReport | null;
+      const trainOut = kronosRuntimes.train?.output as KronosTrainReport | null;
+      return {
+        dataset_dir: prepareOut?.manifest.dataset_dir ?? kronosStatus?.latest_dataset?.dataset_dir ?? null,
+        run_id: trainOut?.experiment.run_id ?? kronosExperiments[0]?.run_id ?? null,
+      };
+    }
     const samplesOut = lightgbmRuntimes.samples?.output as LightGBMSamplesReport | null;
     const trainOut = lightgbmRuntimes.train?.output as LightGBMTrainReport | null;
     return {
       samples_path: samplesOut?.samples_output_path ?? null,
       model_dir: trainOut?.model_output_dir ?? null,
     };
-  }, [pipeline, timesfmRuntimes, qlibRuntimes, lightgbmRuntimes, timesfmStatus, qlibStatus, timesfmExperiments]);
+  }, [
+    pipeline,
+    timesfmRuntimes,
+    qlibRuntimes,
+    lightgbmRuntimes,
+    kronosRuntimes,
+    timesfmStatus,
+    qlibStatus,
+    kronosStatus,
+    timesfmExperiments,
+    kronosExperiments,
+  ]);
 
   const setNodeRuntime = useCallback(
     (targetPipeline: WorkflowPipelineId, nodeId: string, patch: Partial<WorkflowNodeRuntime>) => {
@@ -219,7 +281,9 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
           ? setTimesfmRuntimes
           : targetPipeline === "qlib"
             ? setQlibRuntimes
-            : setLightgbmRuntimes;
+            : targetPipeline === "kronos"
+              ? setKronosRuntimes
+              : setLightgbmRuntimes;
       setter((prev) => ({
         ...prev,
         [nodeId]: { ...(prev[nodeId] ?? createInitialNodeRuntime()), ...patch },
@@ -306,7 +370,8 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
         nodeId,
         latestParams.timesfm,
         latestParams.qlib,
-        latestParams.lightgbm
+        latestParams.lightgbm,
+        latestParams.kronos
       );
       if (validationError) {
         setSelectedByPipeline((prev) => ({ ...prev, [pipeline]: nodeId }));
@@ -352,7 +417,8 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
         id,
         latestParams.timesfm,
         latestParams.qlib,
-        latestParams.lightgbm
+        latestParams.lightgbm,
+        latestParams.kronos
       );
       if (validationError) {
         const def = nodeDefs.find((n) => n.id === id);
@@ -399,6 +465,14 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
             const dir = (out as QlibTrainReport).experiment.model_output_dir;
             if (dir) context.model_dir = dir;
           }
+        } else if (pipeline === "kronos") {
+          if (id === "prepare" && out) {
+            context.dataset_dir = (out as KronosPrepareReport).manifest.dataset_dir;
+          } else if (id === "train" && out) {
+            const exp = (out as KronosTrainReport).experiment;
+            context.run_id = exp.run_id;
+            context.dataset_dir = exp.dataset_dir;
+          }
         } else {
           if (id === "samples" && out) {
             context.samples_path = (out as LightGBMSamplesReport).samples_output_path;
@@ -409,7 +483,13 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
       }
       if (!stopRequestedRef.current && !unmountedRef.current) {
         const label =
-          pipeline === "timesfm" ? "TimesFM 3.0" : pipeline === "qlib" ? "Qlib" : "LightGBM PIT";
+          pipeline === "timesfm"
+            ? "TimesFM 3.0"
+            : pipeline === "qlib"
+              ? "Qlib"
+              : pipeline === "kronos"
+                ? "Kronos"
+                : "LightGBM PIT";
         onNotify("ok", `${label} 工作流执行完成`);
       }
       if (!unmountedRef.current) {
@@ -436,7 +516,9 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
           ? setTimesfmRuntimes
           : pipeline === "qlib"
             ? setQlibRuntimes
-            : setLightgbmRuntimes;
+            : pipeline === "kronos"
+              ? setKronosRuntimes
+              : setLightgbmRuntimes;
       setter((prev) => {
         const cur = prev[nodeId] ?? createInitialNodeRuntime();
         const nextEnabled = !cur.enabled;
@@ -459,6 +541,8 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
       setTimesfmRuntimes(buildInitialRuntimes(TIMESFM_NODE_DEFS.map((n) => n.id)));
     } else if (pipeline === "qlib") {
       setQlibRuntimes(buildInitialRuntimes(QLIB_NODE_DEFS.map((n) => n.id)));
+    } else if (pipeline === "kronos") {
+      setKronosRuntimes(buildInitialRuntimes(KRONOS_NODE_DEFS.map((n) => n.id)));
     } else {
       setLightgbmRuntimes(buildInitialRuntimes(LIGHTGBM_NODE_DEFS.map((n) => n.id)));
     }
@@ -523,6 +607,20 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
           ? `已将实验 ${exp.run_id} 载入下游研究与信号节点${customNote}`
           : `已将实验 ${exp.run_id} 载入下游节点（该实验尚未导出模型目录，已清除旧模型路径）${customNote}`
       );
+    },
+    [onNotify]
+  );
+
+  const handleLoadKronosExperiment = useCallback(
+    (exp: KronosExperimentRecord) => {
+      setKronosParams((prev) => ({
+        ...prev,
+        train: { ...prev.train, dataset_dir: exp.dataset_dir },
+        backtest: { ...prev.backtest, run_id: exp.run_id, dataset_dir: exp.dataset_dir },
+        export: { ...prev.export, run_id: exp.run_id },
+      }));
+      setSelectedByPipeline((prev) => ({ ...prev, kronos: "backtest" }));
+      onNotify("ok", `已将实验 ${exp.run_id} 载入回测与导出节点`);
     },
     [onNotify]
   );
@@ -599,6 +697,16 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
     []
   );
 
+  const handleUpdateKronosParams = useCallback(
+    <K extends keyof KronosNodeParamsMap>(nodeId: K, patch: Partial<KronosNodeParamsMap[K]>) => {
+      setKronosParams((prev) => ({
+        ...prev,
+        [nodeId]: { ...prev[nodeId], ...patch },
+      }));
+    },
+    []
+  );
+
   const busy = runningPipeline || runningNodeId !== null;
   const activeMetadataError = metadataErrors[pipeline];
 
@@ -611,9 +719,9 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
             <button
               type="button"
               role="tab"
-              disabled={busy || kronosBusy}
-              aria-selected={!kronosActive && pipeline === "timesfm"}
-              onClick={() => { setKronosActive(false); setPipeline("timesfm"); }}
+              disabled={busy}
+              aria-selected={pipeline === "timesfm"}
+              onClick={() => setPipeline("timesfm")}
               className="segment disabled:opacity-50"
             >
               <Cpu className="size-3.5" />
@@ -622,9 +730,9 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
             <button
               type="button"
               role="tab"
-              disabled={busy || kronosBusy}
-              aria-selected={!kronosActive && pipeline === "qlib"}
-              onClick={() => { setKronosActive(false); setPipeline("qlib"); }}
+              disabled={busy}
+              aria-selected={pipeline === "qlib"}
+              onClick={() => setPipeline("qlib")}
               className="segment disabled:opacity-50"
             >
               <Layers className="size-3.5" />
@@ -633,22 +741,29 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
             <button
               type="button"
               role="tab"
-              disabled={busy || kronosBusy}
-              aria-selected={!kronosActive && pipeline === "lightgbm"}
-              onClick={() => { setKronosActive(false); setPipeline("lightgbm"); }}
+              disabled={busy}
+              aria-selected={pipeline === "lightgbm"}
+              onClick={() => setPipeline("lightgbm")}
               className="segment disabled:opacity-50"
             >
               <BrainCircuit className="size-3.5" />
               LightGBM PIT
             </button>
-            <button type="button" role="tab" disabled={busy || kronosBusy} aria-selected={kronosActive}
-              onClick={() => setKronosActive(true)} className="segment disabled:opacity-50">
-              <Cpu className="size-3.5" />Kronos 积存金日频
+            <button
+              type="button"
+              role="tab"
+              disabled={busy}
+              aria-selected={pipeline === "kronos"}
+              onClick={() => setPipeline("kronos")}
+              className="segment disabled:opacity-50"
+            >
+              <Cpu className="size-3.5" />
+              Kronos 多周期 K 线
             </button>
           </div>
 
           {/* 引擎状态徽章 */}
-          {!kronosActive && <div className="flex flex-wrap items-center gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
             {pipeline === "timesfm" ? (
               <>
                 <span className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-slate-300">
@@ -689,6 +804,30 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
                   实验 {qlibStatus?.experiment_count ?? qlibExperiments.length}
                 </span>
               </>
+            ) : pipeline === "kronos" ? (
+              <>
+                <span
+                  className={`rounded-md border px-2 py-1 ${
+                    activeMetadataError
+                      ? "border-rose-400/30 bg-rose-500/10 text-rose-200"
+                      : kronosStatus?.assets_ready
+                        ? "border-emerald-400/30 bg-emerald-500/10 text-emerald-200"
+                        : "border-amber-400/30 bg-amber-500/10 text-amber-200"
+                  }`}
+                >
+                  Kronos：
+                  {activeMetadataError
+                    ? "状态获取失败"
+                    : kronosStatus
+                      ? kronosStatus.assets_ready
+                        ? "权重已就绪"
+                        : "请先通过 CLI 准备权重"
+                      : "正在检查权重"}
+                </span>
+                <span className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-slate-400">
+                  实验 {kronosStatus?.experiment_count ?? kronosExperiments.length}
+                </span>
+              </>
             ) : (
               <>
                 <span
@@ -714,11 +853,11 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
                 )}
               </>
             )}
-          </div>}
+          </div>
         </div>
 
         {/* 右侧运行控制条 */}
-        {!kronosActive && <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {runningPipeline ? (
             <button
               type="button"
@@ -763,10 +902,9 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
           >
             <RefreshCw className={`size-3.5 ${loadingStatus ? "animate-spin" : ""}`} />
           </button>
-        </div>}
+        </div>
       </section>
 
-      {kronosActive ? <KronosWorkflow onNotify={onNotify} onBusy={setKronosBusy} /> : <>
       {activeMetadataError && (
         <div
           role="alert"
@@ -812,26 +950,29 @@ export function ModelWorkflowStudio({ onNotify }: ModelWorkflowStudioProps) {
             timesfmParams={timesfmParams}
             qlibParams={qlibParams}
             lightgbmParams={lightgbmParams}
+            kronosParams={kronosParams}
             linkedHints={linkedHints}
             onUpdateTimesFMParams={handleUpdateTimesFMParams}
             onUpdateQlibParams={handleUpdateQlibParams}
             onUpdateLightGBMParams={handleUpdateLightGBMParams}
+            onUpdateKronosParams={handleUpdateKronosParams}
             onRunNode={handleRunNodeCallback}
           />
         </div>
       </div>
 
-      {/* 底部可折叠历史实验记录（TimesFM / Qlib） */}
+      {/* 底部可折叠历史实验记录（TimesFM / Qlib / Kronos） */}
       {pipeline !== "lightgbm" && (
         <ExperimentsDrawer
           pipeline={pipeline}
           timesfmExperiments={timesfmExperiments}
           qlibExperiments={qlibExperiments}
+          kronosExperiments={kronosExperiments}
           onLoadTimesFMExperiment={handleLoadTimesFMExperiment}
           onLoadQlibExperiment={handleLoadQlibExperiment}
+          onLoadKronosExperiment={handleLoadKronosExperiment}
         />
       )}
-      </>}
     </div>
   );
 }

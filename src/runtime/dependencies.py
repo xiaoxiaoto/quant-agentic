@@ -1,12 +1,11 @@
 """应用级共享业务依赖。"""
 
-import asyncio
 import hmac
 import logging
 from collections import OrderedDict
-from collections.abc import AsyncGenerator
-from contextlib import AsyncExitStack, asynccontextmanager
-from datetime import UTC, datetime, time, timedelta
+from collections.abc import AsyncGenerator, Generator
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from datetime import UTC, datetime
 from fcntl import LOCK_EX, LOCK_NB, flock
 from math import isfinite
 from pathlib import Path
@@ -21,22 +20,22 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from src.agents.kronos import KLineLoader, KronosAgent
 from src.agents.lightgbm import LightGBMAgent
 from src.agents.news import NewsAgent
 from src.agents.qlib import QlibAgent
 from src.agents.timesfm import TimesFMAgent
 from src.agents.timesfm_multifactor import TimesFMMultiFactorAgent
-from src.clients.external_bars import ExternalBarClient
 from src.clients.fx_rate import FXRateClient
 from src.configs.settings import Settings
 from src.contracts.domains.decision import RiskBudget
 from src.contracts.domains.feature import NetReturnModelProtocol
-from src.contracts.domains.kronos import KronosClock
+from src.contracts.domains.kronos import KronosActiveAssets
 from src.contracts.domains.product import FeeRule
 from src.contracts.domains.reference_quote import ReferenceQuote
 from src.contracts.schemas.jd_auth import JDAuthStatusResponse
 from src.repositories.jd_collection import JDCollectionRepository
-from src.repositories.kronos import KronosRepository
+from src.repositories.kronos_experiment import KronosExperimentRepository
 from src.repositories.market_bar import MarketBarRepository
 from src.repositories.product import ProductRepository
 from src.repositories.qlib_experiment import QlibExperimentRepository
@@ -56,15 +55,11 @@ from src.services.jd_gold.gateway import JDGoldGateway
 from src.services.jd_gold.holdings import JDHoldingsCollector
 from src.services.kronos.backtest_engine import KronosBacktestEngine
 from src.services.kronos.dataset_builder import KronosDatasetBuilder
-from src.services.kronos.execution import KronosExecution
-from src.services.kronos.market import KronosMarket
 from src.services.kronos.pipeline_service import KronosPipelineService
-from src.services.kronos.trading_service import KronosTradingService
 from src.services.kronos.trainer import KronosTrainer
 from src.services.market.bar_collector import MarketBarCollector
 from src.services.market.collector_quality import CollectorQualityAnalyzer
 from src.services.market.data_quality import DataQualityGuard
-from src.services.market.external_bars import ExternalBarSync
 from src.services.market.live_quotes import LiveQuoteCollector
 from src.services.market.session_calendar import SessionCalendar
 from src.services.prediction.feature_engine import FeatureEngine
@@ -96,6 +91,7 @@ class RuntimeDependencies:
         self.training_lock = Lock()
         self.qlib_lock = Lock()
         self.timesfm_lock = Lock()
+        self.kronos_lock = Lock()
         self.backtest_lock = Lock()
         self.state_store = RuntimeStateRepository(settings.database_path)
         self.products = ProductRepository()
@@ -116,7 +112,21 @@ class RuntimeDependencies:
         )
         self.quotes = QuoteRepository(storage_dir=settings.resolved_data_dir, database_path=settings.database_path)
         self.timesfm = self._build_timesfm_agent(settings)
-        self.model: NetReturnModelProtocol | None = self._build_predictor_model(settings, self.timesfm)
+        kronos_experiment_dir = settings.resolved_kronos_experiment_dir
+        kronos_repo = KronosExperimentRepository(kronos_experiment_dir)
+        self._kronos_repo = kronos_repo
+        kronos_builder = KronosDatasetBuilder(
+            MarketBarRepository(settings.database_path),
+            self.calendar,
+            fee_rule=fee_rule,
+        )
+        self.kronos = self._build_kronos_agent(settings, kronos_repo, kronos_builder.load_pit_window)
+        self.model: NetReturnModelProtocol | None = self._build_predictor_model(
+            settings,
+            self.timesfm,
+            kronos_repo=kronos_repo,
+            kronos_kline_loader=kronos_builder.load_pit_window,
+        )
         self.news = NewsRiskEngine(state_store=self.state_store)
         self.news_agent = (
             NewsAgent(
@@ -333,65 +343,37 @@ class RuntimeDependencies:
             timesfm_enabled=settings.timesfm_enabled,
             timesfm_context_length=self.timesfm.context_length,
         )
-        kronos_state = KronosRepository(settings.resolved_data_dir / "kronos")
-        kronos_market = KronosMarket(
-            kronos_state,
-            MarketBarRepository(settings.database_path),
-            self.quotes,
-            ReferenceQuoteRepository(
-                storage_dir=settings.resolved_data_dir / "references",
-                database_path=settings.database_path,
-                import_jsonl_on_read=False,
-            ),
-            self.calendar,
-            KronosClock(
-                freeze=settings.kronos_freeze,
-                execution_start=settings.kronos_execution_start,
-                execution_end=settings.kronos_execution_end,
-            ),
-            max_age=settings.stale_quote_threshold_seconds,
-            spread=settings.synthetic_paper_spread_pct,
-            max_spread=settings.spread_anomaly_threshold,
-        )
-        kronos_execution = KronosExecution(
-            fee_rule,
-            self.risk,
-            settings.default_initial_cash,
-            settings.default_trade_grams,
-        )
-        kronos_builder = KronosDatasetBuilder(kronos_market)
         kronos_trainer = KronosTrainer(
             kronos_builder,
-            kronos_market,
-            kronos_execution,
-            device=settings.kronos_device,
+            self.kronos,
+            kronos_repo,
+            kronos_experiment_dir,
+            agent_factory=self._create_offline_kronos_agent,
         )
         kronos_backtest = KronosBacktestEngine(
             kronos_builder,
-            kronos_market,
-            kronos_execution,
-            timesfm=self.timesfm if settings.timesfm_enabled else None,
+            kronos_trainer,
+            self.kronos,
+            self.decision,
+            self.risk,
+            fee_rule,
+            agent_factory=self._create_offline_kronos_agent,
+            execution_delay_seconds=settings.backtest_rfq_delay_seconds,
         )
         self.kronos_pipeline = KronosPipelineService(
             builder=kronos_builder,
             trainer=kronos_trainer,
             backtest=kronos_backtest,
-            market=kronos_market,
-            execution=kronos_execution,
+            experiment_repo=kronos_repo,
+            kronos_agent=self.kronos,
+            data_root=settings.resolved_data_dir,
+            dataset_dir=settings.resolved_kronos_dataset_dir,
+            experiment_dir=kronos_experiment_dir,
+            kronos_enabled=settings.kronos_enabled,
+            predictor_backend=settings.predictor_backend,
+            active_model_dir=str(settings.resolved_kronos_model_dir) if settings.resolved_kronos_model_dir else None,
             device=settings.kronos_device,
-        )
-        self.kronos_trading = KronosTradingService(
-            self.kronos_pipeline,
-            self.state_store,
-            self.reconciliation,
-            self.alerts,
-            model_dir=self.resolve_data_path(settings.kronos_model_dir) if settings.kronos_model_dir else None,
-            shadow_enabled=settings.kronos_shadow_enabled,
-            live_enabled=settings.kronos_live_enabled,
-            synthetic=settings.kronos_synthetic_enabled,
-            live_account=settings.kronos_live_account,
-            live_grams=settings.kronos_live_grams,
-            kill_switch=self.execution.is_kill_switch_active,
+            default_model_output_dir=lambda: self.default_model_output_dir("kronos"),
         )
         self._quality_guards_lock = Lock()
         self.quality_guards: OrderedDict[tuple[str, str], DataQualityGuard] = OrderedDict()
@@ -399,6 +381,45 @@ class RuntimeDependencies:
     def _create_offline_timesfm_agent(self, checkpoint_path: str | None = None) -> TimesFMAgent:
         """为离线训练与回测构造与线上单例完全隔离的 TimesFMAgent 实例。"""
         return self.timesfm.clone_isolated(checkpoint_path=checkpoint_path)
+
+    def _create_offline_kronos_agent(self, checkpoint_path: Path | None = None) -> KronosAgent:
+        """为离线训练与回测构造与线上单例完全隔离的 KronosAgent 实例，并动态同步最新资产路径。"""
+        assets = self._resolve_kronos_assets(self._kronos_repo)
+        return self.kronos.clone_isolated(
+            source=assets.source if assets is not None else None,
+            model_path=checkpoint_path or (assets.model if assets is not None else None),
+            tokenizer_path=assets.tokenizer if assets is not None else None,
+        )
+
+    @staticmethod
+    def _resolve_kronos_assets(kronos_repo: KronosExperimentRepository) -> KronosActiveAssets | None:
+        """动态读取已登记的 Kronos 资产路径，并在缺失时补全默认上游源码目录。"""
+        assets = kronos_repo.get_active_assets()
+        if assets is None:
+            return None
+        if assets.source:
+            return assets
+        return assets.model_copy(update={"source": str(kronos_repo.upstream_source_dir)})
+
+    @classmethod
+    def _build_kronos_agent(
+        cls,
+        settings: Settings,
+        kronos_repo: KronosExperimentRepository,
+        kline_loader: KLineLoader,
+    ) -> KronosAgent:
+        """构造 KronosAgent；支持延迟加载并在运行期动态感知 bootstrap 写入的新资产路径。"""
+        assets = cls._resolve_kronos_assets(kronos_repo)
+        return KronosAgent(
+            is_enabled=settings.kronos_enabled,
+            source=assets.source if assets is not None else None,
+            model_path=assets.model if assets is not None else None,
+            tokenizer_path=assets.tokenizer if assets is not None else None,
+            device=settings.kronos_device,
+            context_length=settings.kronos_context_length,
+            kline_loader=kline_loader,
+            assets_resolver=lambda: cls._resolve_kronos_assets(kronos_repo),
+        )
 
     @staticmethod
     def _uses_timesfm_predictor(settings: Settings) -> bool:
@@ -441,14 +462,29 @@ class RuntimeDependencies:
 
     @staticmethod
     def _build_predictor_model(
-        settings: Settings, timesfm_agent: TimesFMAgent | None = None
+        settings: Settings,
+        timesfm_agent: TimesFMAgent | None = None,
+        *,
+        kronos_repo: KronosExperimentRepository | None = None,
+        kronos_kline_loader: KLineLoader | None = None,
     ) -> NetReturnModelProtocol | None:
-        """按 predictor_backend 与模型目录配置装配 QlibAgent、LightGBMAgent 或 TimesFMMultiFactorAgent。"""
+        """按 predictor_backend 与模型目录配置装配 Qlib、LightGBM、TimesFM 或 Kronos 预测模型。"""
         backend = settings.predictor_backend
         qlib_dir = settings.resolved_qlib_model_dir
         timesfm_dir = settings.resolved_timesfm_model_dir
+        kronos_dir = settings.resolved_kronos_model_dir
+        kronos_source = kronos_repo.upstream_source_dir if kronos_repo is not None else None
         if backend == "heuristic":
             return None
+        if backend == "kronos":
+            if kronos_dir is None:
+                raise ValueError("PREDICTOR_BACKEND=kronos 时必须配置 KRONOS_MODEL_DIR")
+            return KronosAgent.from_model_dir(
+                kronos_dir,
+                source=kronos_source,
+                device=settings.kronos_device,
+                kline_loader=kronos_kline_loader,
+            )
         if backend == "timesfm":
             if timesfm_dir is None:
                 raise ValueError("PREDICTOR_BACKEND=timesfm 时必须配置 TIMESFM_MODEL_DIR")
@@ -467,6 +503,13 @@ class RuntimeDependencies:
             return LightGBMAgent(settings.resolve_project_path(settings.lightgbm_model_dir))
         if timesfm_dir is not None:
             return TimesFMMultiFactorAgent(timesfm_dir, timesfm_agent=timesfm_agent)
+        if kronos_dir is not None:
+            return KronosAgent.from_model_dir(
+                kronos_dir,
+                source=kronos_source,
+                device=settings.kronos_device,
+                kline_loader=kronos_kline_loader,
+            )
         return None
 
     def _bridge_reference_quote(self, quote: ReferenceQuote) -> None:
@@ -479,39 +522,6 @@ class RuntimeDependencies:
             spread_pct=self.settings.synthetic_paper_spread_pct,
         )
         self.quotes.save_quote(synthetic)
-
-    def _sync_kronos_bars(self, now: datetime) -> None:
-        with self.kronos_pipeline.state.locked("capture"), ExternalBarClient.create_http_client() as http:
-            sync = ExternalBarSync(MarketBarRepository(self.settings.database_path), ExternalBarClient(http))
-            reports = sync.run(["sge_daily"], start=now.date() - timedelta(days=5))
-            if any(report.error for report in reports.values()):
-                raise RuntimeError("Kronos 上金所日线采集失败")
-            self.kronos_pipeline.market.capture(start=now.date() - timedelta(days=5), end=now.date())
-
-    async def _poll_kronos(self) -> None:
-        next_capture: datetime | None = None
-        while True:
-            now = datetime.now(KronosMarket.TZ)
-            market = self.kronos_pipeline.market
-            try:
-                if (
-                    time(15, 30) <= now.time() < self.settings.kronos_freeze
-                    and market.sessions(now.date(), now.date())
-                    and (next_capture is None or now >= next_capture)
-                ):
-                    next_capture = now + timedelta(minutes=3)
-                    await asyncio.to_thread(self._sync_kronos_bars, now)
-                await asyncio.to_thread(self.kronos_trading.step, datetime.now(KronosMarket.TZ))
-            except BlockingIOError:
-                pass
-            except Exception:
-                logging.getLogger(__name__).exception("Kronos 日频调度失败")
-            await asyncio.sleep(10)
-
-    @staticmethod
-    async def _stop_kronos(task: asyncio.Task[None]) -> None:
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
 
     @classmethod
     def from_request(cls, request: Request) -> "RuntimeDependencies":
@@ -650,9 +660,6 @@ class RuntimeDependencies:
             stack.push_async_callback(self.news_sync.stop)
             await self.jd_holdings.start()
             stack.push_async_callback(self.jd_holdings.stop)
-            if self.settings.kronos_shadow_enabled or self.settings.kronos_live_enabled:
-                task = asyncio.create_task(self._poll_kronos())
-                stack.push_async_callback(self._stop_kronos, task)
             yield
 
     async def close(self) -> None:
@@ -683,6 +690,7 @@ class RuntimeDependencies:
             (root / "references").resolve(),
             self.settings.resolved_qlib_experiment_dir.resolve(),
             self.settings.resolved_timesfm_experiment_dir.resolve(),
+            self.settings.resolved_kronos_experiment_dir.resolve(),
         )
         for protected in reserved:
             if resolved == protected or resolved.is_relative_to(protected):
@@ -733,7 +741,7 @@ class RuntimeDependencies:
         stamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S")
         return self.resolve_export_path(f"exports/lightgbm_samples_{stamp}_{uuid4().hex[:6]}.jsonl")
 
-    def default_model_output_dir(self, family: Literal["lightgbm", "qlib", "timesfm"]) -> Path:
+    def default_model_output_dir(self, family: Literal["lightgbm", "qlib", "timesfm", "kronos"]) -> Path:
         """生成位于 DATA_DIR/models/<family> 下的唯一默认带版本号模型导出目录。"""
         stamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S")
         return self.resolve_output_subdir(f"models/{family}/v{stamp}_{uuid4().hex[:6]}")
@@ -774,3 +782,12 @@ class RuntimeDependencies:
             while len(self.quality_guards) > self._MAX_QUALITY_GUARDS:
                 self.quality_guards.popitem(last=False)
             return guard
+
+    @contextmanager
+    def kronos_file_lock(self, name: str) -> Generator[None]:
+        """获取 Kronos 跨进程任务互斥文件锁，进程退出后由操作系统释放。"""
+        lock_dir = self.settings.resolved_data_dir / "kronos"
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        with (lock_dir / f"{name}.lock").open("ab") as handle:
+            flock(handle, LOCK_EX | LOCK_NB)
+            yield

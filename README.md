@@ -267,7 +267,7 @@ XAUUSD 短线实验可从「模型工作流 → Qlib 量化研究」执行。默
 
 ## Kronos 积存金日频
 
-研发流程采用官方 Kronos-small 和配套 tokenizer。安装可选依赖后，初始化命令下载固定 revision，并核验上游源码。工作台的 Kronos 页签也可以执行四节点流程。
+研发流程默认采用官方 Kronos-small 和配套 tokenizer。切换预训练模型时，在 `.env` 中设置 `KRONOS_MODEL_NAME`（Hugging Face 仓库 ID）及 `KRONOS_MODEL_REVISION`（该仓库的完整提交 SHA），再运行 `bootstrap` 下载并登记权重。初始化命令同时核验上游源码。工作台的 Kronos 页签也可以执行四节点流程。
 
 ```bash
 uv sync --extra kronos

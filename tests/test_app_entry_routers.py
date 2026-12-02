@@ -18,6 +18,7 @@ from src.contracts.domains.feature import FeatureSet, ModelPrediction
 from src.contracts.domains.product import FeeRule
 from src.contracts.domains.quote import QuoteRaw
 from src.contracts.enums.trading import DataQualityState, HoldingPeriod
+from src.contracts.exceptions import KronosDatasetError, KronosTrainingError
 from src.contracts.schemas import BacktestRunRequest
 from src.runtime.dependencies import RuntimeDependencies
 from src.services.execution.backtest_service import BacktestService
@@ -346,6 +347,31 @@ def test_quotes_quality_and_alert_execute_with_fill(isolated_runtime: RuntimeDep
     assert exec_resp.json()["state"] == "USER_EXECUTED"
     assert isolated_runtime.ledger.take_snapshot().gold_total_g == pytest.approx(2.0)
 
+    # 历史遗留 kronos-live- 前缀提醒可通过通用提醒成交入口正常闭环记账
+    kronos_decision = Decision(
+        decision_id="kronos-live-2026-01-02-BUY",
+        decision_at=now,
+        action=DecisionAction.BUY,
+        delta_g=1.0,
+        target_inventory_g=3.0,
+        horizon_primary=HoldingPeriod.D1,
+    )
+    kronos_alert = isolated_runtime.alerts.create_alert(
+        decision=kronos_decision,
+        quote=quote,
+        account=isolated_runtime.ledger.take_snapshot(now),
+    )
+    assert kronos_alert is not None
+
+    resp_with_payload = client.post(
+        f"/api/v1/alerts/{kronos_alert.alert_id}/execute",
+        json={"filled_grams": 1.0, "filled_price": 600.4, "fee": 0.0, "bank_order_id": "BANK_K01"},
+    )
+    assert resp_with_payload.status_code == 200
+    assert resp_with_payload.json()["state"] == "USER_EXECUTED"
+    assert isolated_runtime.ledger.take_snapshot().gold_total_g == pytest.approx(3.0)
+    assert isolated_runtime.live.get_status()["kill_switch_active"] is False
+
 
 def test_jd_routes_forwarding_and_error_mapping() -> None:
     with (
@@ -379,13 +405,190 @@ def test_jd_routes_forwarding_and_error_mapping() -> None:
         assert resp_502.status_code == 502
 
 
-def test_kronos_research_routes_and_scope_guards(isolated_runtime: RuntimeDependencies) -> None:
+def test_kronos_research_routes_and_scope_guards(
+    isolated_runtime: RuntimeDependencies,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     state = client.get("/api/v1/kronos/status")
     assert state.status_code == 200
-    assert state.json()["model_product"] == "SGE-Au99.99"
+    assert state.json()["predictor_backend"] == "auto"
+    assert state.json()["kronos_enabled"] is False
     assert client.get("/api/v1/kronos/experiments").json() == {"experiments": [], "total": 0}
+    # 已移除特有交易/对账路由
+    assert client.post("/api/v1/kronos/shadow-step").status_code == 404
+    assert client.get("/api/v1/kronos/reconciliation").status_code == 404
+
     assert client.post("/api/v1/kronos/prepare", json={"output_dir": "../escape"}).status_code == 400
-    assert client.post("/api/v1/kronos/train", json={"lookback": 1}).status_code == 422
-    with isolated_runtime.kronos_pipeline.state.locked("research"):
+    assert client.post("/api/v1/kronos/prepare", json={"output_dir": "kronos_experiments/sub"}).status_code == 400
+    with pytest.raises(ValueError, match="系统保留运行目录"):
+        isolated_runtime.resolve_output_subdir("kronos_experiments")
+    assert client.post("/api/v1/kronos/train", json={"n_splits": 0}).status_code == 422
+    with isolated_runtime.kronos_lock:
         assert client.post("/api/v1/kronos/export", json={}).status_code == 409
-    assert client.post("/api/v1/kronos/shadow-step").json()["status"] == "DISABLED"
+    with isolated_runtime.kronos_file_lock("research"):
+        assert client.post("/api/v1/kronos/export", json={}).status_code == 409
+    with patch.object(
+        isolated_runtime.kronos_pipeline,
+        "prepare_dataset",
+        side_effect=KronosDatasetError("bad data"),
+    ):
+        assert client.post("/api/v1/kronos/prepare", json={}).status_code == 400
+    with patch.object(
+        isolated_runtime.kronos_pipeline,
+        "train_and_record",
+        side_effect=KronosTrainingError("no torch"),
+    ):
+        assert client.post("/api/v1/kronos/train", json={}).status_code == 503
+    secret_path = str(isolated_runtime.settings.resolved_data_dir / "kronos_experiments" / "secret_weights.bin")
+    with (
+        caplog.at_level(logging.WARNING, logger="src.routers.v1.kronos"),
+        patch.object(
+            isolated_runtime.kronos_pipeline,
+            "export_model",
+            side_effect=PermissionError(errno.EACCES, "Permission denied", secret_path),
+        ),
+    ):
+        os_err_resp = client.post("/api/v1/kronos/export", json={})
+    assert os_err_resp.status_code == 500
+    assert os_err_resp.json()["detail"] == "Kronos 文件读写失败，请检查服务端存储状态"
+    assert secret_path not in os_err_resp.json()["detail"]
+    assert "Permission denied" not in os_err_resp.json()["detail"]
+    assert any(
+        "PermissionError" in record.getMessage() and f"errno={errno.EACCES}" in record.getMessage()
+        for record in caplog.records
+    )
+    assert all(
+        secret_path not in record.getMessage() and "Permission denied" not in record.getMessage()
+        for record in caplog.records
+    )
+
+    # 导出未指定 output_model_dir 时应在路由层回退到默认 Kronos 模型目录
+    default_export_dir = isolated_runtime.settings.resolved_data_dir / "models" / "kronos" / "v_test"
+    with (
+        patch.object(isolated_runtime, "default_model_output_dir", return_value=default_export_dir) as default_dir_mock,
+        patch.object(
+            isolated_runtime.kronos_pipeline,
+            "export_model",
+            side_effect=KronosDatasetError("stop_after_route"),
+        ) as export_mock,
+    ):
+        assert client.post("/api/v1/kronos/export", json={}).status_code == 400
+    default_dir_mock.assert_called_once_with("kronos")
+    assert export_mock.call_args.args[0].output_model_dir == str(default_export_dir)
+
+    # 一键流水线应在路由边界清空 train/backtest 子阶段路径字段，避免外部路径覆盖穿透至 Service
+    with patch.object(
+        isolated_runtime.kronos_pipeline,
+        "run_full_pipeline",
+        side_effect=KronosDatasetError("stop_after_route"),
+    ) as pipeline_mock:
+        pipeline_resp = client.post(
+            "/api/v1/kronos/pipeline",
+            json={
+                "train": {"dataset_dir": "../escape_ds", "output_model_dir": "../escape_model"},
+                "backtest": {"model_dir": "../escape_model", "dataset_dir": "../escape_ds"},
+            },
+        )
+    assert pipeline_resp.status_code == 400
+    forwarded_pipeline_req = pipeline_mock.call_args.args[0]
+    assert forwarded_pipeline_req.train.dataset_dir is None
+    assert forwarded_pipeline_req.train.output_model_dir is None
+    assert forwarded_pipeline_req.backtest.model_dir is None
+    assert forwarded_pipeline_req.backtest.dataset_dir is None
+
+
+def test_kronos_pipeline_route_path_bounds_and_lock_conflicts(
+    isolated_runtime: RuntimeDependencies,
+) -> None:
+    """验证 /api/v1/kronos/pipeline 的嵌套输出路径越界拦截与 409 锁冲突映射。"""
+    # prepare.output_dir 与顶层 output_model_dir 越界或指向保留目录均应返回 400 且不触发 Service
+    with patch.object(isolated_runtime.kronos_pipeline, "run_full_pipeline") as pipeline_mock:
+        assert client.post("/api/v1/kronos/pipeline", json={"prepare": {"output_dir": "../escape"}}).status_code == 400
+        assert (
+            client.post(
+                "/api/v1/kronos/pipeline", json={"prepare": {"output_dir": "kronos_experiments/sub"}}
+            ).status_code
+            == 400
+        )
+        assert client.post("/api/v1/kronos/pipeline", json={"output_model_dir": "../escape"}).status_code == 400
+        assert (
+            client.post("/api/v1/kronos/pipeline", json={"output_model_dir": "kronos_experiments/sub"}).status_code
+            == 400
+        )
+        pipeline_mock.assert_not_called()
+
+    # 进程内互斥锁与跨进程文件锁冲突均应返回 409
+    with isolated_runtime.kronos_lock:
+        assert client.post("/api/v1/kronos/pipeline", json={}).status_code == 409
+    with isolated_runtime.kronos_file_lock("research"):
+        assert client.post("/api/v1/kronos/pipeline", json={}).status_code == 409
+
+
+def test_kronos_forecast_route_path_guard_and_error_mapping(
+    isolated_runtime: RuntimeDependencies,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """验证 /api/v1/kronos/forecast 的 model_dir 路径边界校验与异常状态码映射。"""
+    # model_dir 路径穿越应返回 400 且不进入 Service
+    with patch.object(isolated_runtime.kronos_pipeline, "forecast_klines") as forecast_mock:
+        escape_resp = client.post("/api/v1/kronos/forecast", json={"model_dir": "../escape_model"})
+        assert escape_resp.status_code == 400
+        forecast_mock.assert_not_called()
+
+    # 参数越界应返回 422
+    assert client.post("/api/v1/kronos/forecast", json={"lookback": 1}).status_code == 422
+    assert client.post("/api/v1/kronos/forecast", json={"pred_len": 0}).status_code == 422
+
+    # 合法相对 model_dir 应在路由层解析到 DATA_DIR 下并透传
+    expected_model_dir = str((isolated_runtime.settings.resolved_data_dir / "models" / "kronos" / "v1").resolve())
+    with patch.object(
+        isolated_runtime.kronos_pipeline,
+        "forecast_klines",
+        side_effect=KronosDatasetError("bars_missing"),
+    ) as forecast_mock:
+        ds_err_resp = client.post("/api/v1/kronos/forecast", json={"model_dir": "models/kronos/v1"})
+    assert ds_err_resp.status_code == 400
+    assert ds_err_resp.json()["detail"] == "bars_missing"
+    assert forecast_mock.call_args.args[0].model_dir == expected_model_dir
+
+    # KronosTrainingError -> 503，BlockingIOError -> 409
+    with patch.object(
+        isolated_runtime.kronos_pipeline,
+        "forecast_klines",
+        side_effect=KronosTrainingError("model unavailable"),
+    ):
+        train_err_resp = client.post("/api/v1/kronos/forecast", json={})
+    assert train_err_resp.status_code == 503
+    assert train_err_resp.json()["detail"] == "model unavailable"
+
+    with patch.object(
+        isolated_runtime.kronos_pipeline,
+        "forecast_klines",
+        side_effect=BlockingIOError("locked"),
+    ):
+        lock_err_resp = client.post("/api/v1/kronos/forecast", json={})
+    assert lock_err_resp.status_code == 409
+
+    # OSError -> 500 统一脱敏，不泄露宿主机路径与底层错误信息
+    secret_path = str(isolated_runtime.settings.resolved_data_dir / "models" / "kronos" / "secret.bin")
+    with (
+        caplog.at_level(logging.WARNING, logger="src.routers.v1.kronos"),
+        patch.object(
+            isolated_runtime.kronos_pipeline,
+            "forecast_klines",
+            side_effect=PermissionError(errno.EACCES, "Permission denied", secret_path),
+        ),
+    ):
+        os_err_resp = client.post("/api/v1/kronos/forecast", json={})
+    assert os_err_resp.status_code == 500
+    assert os_err_resp.json()["detail"] == "Kronos 文件读写失败，请检查服务端存储状态"
+    assert secret_path not in os_err_resp.json()["detail"]
+    assert "Permission denied" not in os_err_resp.json()["detail"]
+    assert any(
+        "PermissionError" in record.getMessage() and f"errno={errno.EACCES}" in record.getMessage()
+        for record in caplog.records
+    )
+    assert all(
+        secret_path not in record.getMessage() and "Permission denied" not in record.getMessage()
+        for record in caplog.records
+    )

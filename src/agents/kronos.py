@@ -1,9 +1,16 @@
-"""固定上游版本的 Kronos 本地模型加载、推理、校准映射及冻结分词器的主干微调。"""
+"""Kronos 多周期 K 线本地推理、收益校准、微调与主流程 NetReturnModelProtocol 适配器。"""
 
 from __future__ import annotations
 
+import hashlib
+import importlib
 import importlib.util
+import json
+import math
 import sys
+from collections import OrderedDict
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import RLock
 from types import ModuleType
@@ -12,67 +19,91 @@ from typing import Any, ClassVar
 import numpy as np
 
 from src.clients.kronos_assets import KronosAssetsClient
-from src.contracts.domains.feature import ModelPrediction
-from src.contracts.domains.kronos import KronosCalibratedForecast
+from src.contracts.domains.feature import FeatureSet, ModelPrediction
+from src.contracts.domains.kronos import KronosActiveAssets, KronosFreq, KronosPredictedBar
+from src.contracts.domains.market_bar import KLineBar
 from src.contracts.enums.trading import HoldingPeriod
+from src.contracts.exceptions import KronosDatasetError, KronosTrainingError
+
+KLineLoader = Callable[[str, KronosFreq, datetime, int], list[KLineBar]]
+AssetsResolver = Callable[[], KronosActiveAssets | None]
 
 
 class KronosAgent:
-    """将上游 K 线模型限定在显式准备的本地权重和代码版本。"""
+    """统一管理 Kronos 本地模型生命周期、多周期 K 线预测、主干微调与主流程净收益预测。"""
 
-    _VERSION: ClassVar[str] = "kronos_v1"
-    _LOCK = RLock()
+    _VERSION: ClassVar[str] = "kronos_v2"
+    _LOCK: ClassVar[RLock] = RLock()
+    _MAX_CACHE_SIZE: ClassVar[int] = 256
+    _FREQ_DELTA: ClassVar[dict[KronosFreq, timedelta]] = {
+        "m5": timedelta(minutes=5),
+        "m15": timedelta(minutes=15),
+        "m30": timedelta(minutes=30),
+        "m60": timedelta(hours=1),
+        "4h": timedelta(hours=4),
+        "day": timedelta(days=1),
+        "week": timedelta(weeks=1),
+    }
+
+    MANIFEST_NAME: ClassVar[str] = "manifest.json"
+    CHECKSUM_NAME: ClassVar[str] = "export_checksum.json"
 
     def __init__(
         self,
-        source: str | Path,
-        model: str | Path,
-        tokenizer: str | Path,
         *,
-        device: str = "cpu",
+        is_enabled: bool = True,
+        source: str | Path | None = None,
+        model_path: str | Path | None = None,
+        tokenizer_path: str | Path | None = None,
+        device: str = "auto",
+        context_length: int = 512,
         model_dir: str | Path | None = None,
         manifest: dict[str, Any] | None = None,
+        kline_loader: KLineLoader | None = None,
+        assets_resolver: AssetsResolver | None = None,
     ) -> None:
-        import torch
-
-        source_path = Path(source)
-        model_path = Path(model)
-        tokenizer_path = Path(tokenizer)
-        self._torch = torch
-        self._source = source_path
-        self._model_path = model_path
-        self._tokenizer_path = tokenizer_path
+        self._enabled = is_enabled
+        self._source = Path(source) if source is not None else None
+        self._model_path = Path(model_path) if model_path is not None else None
+        self._tokenizer_path = Path(tokenizer_path) if tokenizer_path is not None else None
         self._device = device
+        self._context_length = max(16, min(int(context_length), 512))
         self._model_dir = Path(model_dir) if model_dir is not None else None
         self._manifest = manifest
-        for checkpoint in (model_path, tokenizer_path):
-            if not (checkpoint / "model.safetensors").is_file() or not (checkpoint / "config.json").is_file():
-                raise ValueError("Kronos 检查点需要 config.json 和 model.safetensors")
-        with self._LOCK:
-            upstream = self._load_source(source_path)
-        self._predictor = upstream.KronosPredictor(
-            upstream.Kronos.from_pretrained(str(model_path), local_files_only=True),
-            upstream.KronosTokenizer.from_pretrained(str(tokenizer_path), local_files_only=True),
-            device=device,
-            max_context=512,
-        )
-        self._predictor.model.eval()
-        self._predictor.tokenizer.eval()
-        self._predictor.tokenizer.requires_grad_(False)
-        self._time_features = importlib.import_module("model.kronos").calc_time_stamps
+        self._kline_loader = kline_loader
+        self._assets_resolver = assets_resolver
+        self._torch: Any = None
+        self._predictor: Any = None
+        self._time_features: Any = None
+        self._resolved_device: str | None = None
+        self._cache_lock: RLock = RLock()
+        self._prediction_cache: OrderedDict[tuple[int, str], ModelPrediction] = OrderedDict()
+
+    @staticmethod
+    def _resolve_device(device: str, torch_mod: Any) -> str:
+        """解析运行设备，支持 auto 自动选择 cuda / mps / cpu。"""
+        if device != "auto":
+            return device
+        if torch_mod.cuda.is_available():
+            return "cuda"
+        mps = getattr(torch_mod.backends, "mps", None)
+        if mps is not None and mps.is_available():
+            return "mps"
+        return "cpu"
 
     @classmethod
     def _load_source(cls, source: Path) -> ModuleType:
+        """按完整校验和加载上游 Kronos 源码包。"""
         KronosAssetsClient.verify_source(source)
         package = sys.modules.get("model")
         path = source / "model" / "__init__.py"
         if package is not None:
             if Path(str(package.__file__)).resolve() != path.resolve():
-                raise RuntimeError("进程中已加载其他 model 包")
+                raise KronosTrainingError("进程中已加载其他 model 包")
             return package
         spec = importlib.util.spec_from_file_location("model", path)
         if spec is None or spec.loader is None:
-            raise RuntimeError("无法加载 Kronos 上游模块")
+            raise KronosTrainingError("无法加载 Kronos 上游模块")
         package = importlib.util.module_from_spec(spec)
         sys.modules["model"] = package
         try:
@@ -84,184 +115,559 @@ class KronosAgent:
             raise
         return package
 
+    def _refresh_missing_assets(self) -> None:
+        """按需通过资产回调补全尚未配置的源码、主干权重与分词器路径。"""
+        if self._assets_resolver is None:
+            return
+        if self._source is not None and self._model_path is not None and self._tokenizer_path is not None:
+            return
+        assets = self._assets_resolver()
+        if assets is None:
+            return
+        if self._source is None and assets.source:
+            self._source = Path(assets.source)
+        if self._model_path is None and assets.model:
+            self._model_path = Path(assets.model)
+        if self._tokenizer_path is None and assets.tokenizer:
+            self._tokenizer_path = Path(assets.tokenizer)
+
+    def _load(self) -> None:
+        """延迟加载 torch、上游 KronosPredictor、主干权重与冻结分词器。"""
+        if self._predictor is not None:
+            return
+        with self._LOCK:
+            if self._predictor is not None:
+                return
+            if not self._enabled:
+                raise KronosTrainingError("Kronos 推理未启用")
+            self._refresh_missing_assets()
+            if self._source is None or self._model_path is None or self._tokenizer_path is None:
+                raise KronosTrainingError("Kronos 上游源码或权重路径未配置，请先执行 bootstrap")
+            try:
+                import torch
+            except ImportError as exc:
+                raise KronosTrainingError("未安装 Kronos 运行依赖 torch，请使用 --extra kronos 安装") from exc
+            for checkpoint in (self._model_path, self._tokenizer_path):
+                if not (checkpoint / "model.safetensors").is_file() or not (checkpoint / "config.json").is_file():
+                    raise KronosDatasetError("Kronos 检查点需要 config.json 和 model.safetensors")
+            resolved_device = self._resolve_device(self._device, torch)
+            upstream = self._load_source(self._source)
+            predictor = upstream.KronosPredictor(
+                upstream.Kronos.from_pretrained(str(self._model_path), local_files_only=True),
+                upstream.KronosTokenizer.from_pretrained(str(self._tokenizer_path), local_files_only=True),
+                device=resolved_device,
+                max_context=self._context_length,
+            )
+            predictor.model.eval()
+            predictor.tokenizer.eval()
+            predictor.tokenizer.requires_grad_(False)
+            self._torch = torch
+            self._time_features = importlib.import_module("model.kronos").calc_time_stamps
+            self._resolved_device = resolved_device
+            self._predictor = predictor
+
+    @staticmethod
+    def _to_utc(dt: datetime) -> datetime:
+        """将时间戳统一规整为 UTC 时区感知时间，朴素时间按 UTC 解释。"""
+        return dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+    @staticmethod
+    def _normalize_bar(
+        bar_time: datetime,
+        raw_open: float,
+        raw_high: float,
+        raw_low: float,
+        raw_close: float,
+        raw_vol: float,
+    ) -> KronosPredictedBar:
+        """规整单根预测 K 线，确保 OHLC 顺序合法且数值有限。"""
+        if not math.isfinite(raw_close) or raw_close <= 0:
+            raise KronosTrainingError("Kronos 返回无效预测收盘价")
+        open_price = raw_open if math.isfinite(raw_open) and raw_open > 0 else raw_close
+        high_price = max(raw_high if math.isfinite(raw_high) and raw_high > 0 else raw_close, open_price, raw_close)
+        low_price = min(raw_low if math.isfinite(raw_low) and raw_low > 0 else raw_close, open_price, raw_close)
+        volume = raw_vol if math.isfinite(raw_vol) and raw_vol >= 0 else 0.0
+        aware_time = KronosAgent._to_utc(bar_time)
+        return KronosPredictedBar(
+            bar_time=aware_time,
+            open_price=round(float(open_price), 4),
+            high_price=round(float(high_price), 4),
+            low_price=round(float(low_price), 4),
+            close_price=round(float(raw_close), 4),
+            volume=round(float(volume), 4),
+        )
+
+    @staticmethod
+    def sha256_file(path: Path) -> str:
+        """计算单个文件的 SHA-256 十六进制摘要。"""
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1 << 20), b""):
+                digest.update(block)
+        return digest.hexdigest()
+
+    @classmethod
+    def load_manifest(cls, path: Path, *, exported: bool = False) -> dict[str, Any]:
+        """加载并核验 Kronos 模型包中的文件内容与 SHA-256 摘要。"""
+        checksum = path / cls.CHECKSUM_NAME
+        if exported or checksum.is_file():
+            if not checksum.is_file():
+                raise ValueError(f"Kronos 产物缺失：{checksum.name}")
+            files = json.loads(checksum.read_text(encoding="utf-8"))
+            actual = {str(file.relative_to(path)) for file in path.rglob("*") if file.is_file() and file != checksum}
+            if actual != set(files) or cls.MANIFEST_NAME not in actual:
+                raise ValueError("Kronos 模型包文件清单不一致")
+            for name, value in files.items():
+                if cls.sha256_file(path / name) != value:
+                    raise ValueError(f"Kronos 模型校验失败：{name}")
+        manifest_path = path / cls.MANIFEST_NAME
+        if not manifest_path.is_file():
+            raise ValueError(f"Kronos 产物缺失：{manifest_path.name}")
+        return json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    @staticmethod
+    def resolve_artifact_assets(path: Path, manifest: dict[str, Any]) -> tuple[dict[str, Any], Path | None]:
+        """解析模型包内的预训练权重、分词器与可选微调检查点路径。"""
+        checkpoint = manifest.get("checkpoint")
+        if checkpoint not in (None, "checkpoint"):
+            raise ValueError("Kronos 模型检查点路径无效")
+        if path.joinpath("pretrained").is_dir():
+            assets = {**manifest["assets"], "model": str(path / "pretrained"), "tokenizer": str(path / "tokenizer")}
+        else:
+            assets = manifest["assets"]
+        return assets, (path / checkpoint if checkpoint else None)
+
+    @classmethod
+    def build_future_timestamps(cls, last_time: datetime, freq: KronosFreq, steps: int) -> list[datetime]:
+        """按周期生成未来 steps 根 K 线时间戳（自动跳过周末休市日）。"""
+        delta = cls._FREQ_DELTA[freq]
+        cursor = cls._to_utc(last_time)
+        result: list[datetime] = []
+        while len(result) < steps:
+            cursor = cursor + delta
+            if freq != "week" and cursor.weekday() >= 5:
+                continue
+            result.append(cursor)
+        return result
+
+    @property
+    def model_dir(self) -> Path | None:
+        """返回当前模型产物目录。"""
+        return self._model_dir
+
+    @property
+    def manifest(self) -> dict[str, Any]:
+        """返回已加载的模型清单。"""
+        return self._manifest or {}
+
+    @property
+    def context_length(self) -> int:
+        """返回模型上下文长度上限。"""
+        return self._context_length
+
+    @property
+    def horizons(self) -> list[HoldingPeriod]:
+        """返回产物中已校准的持有期列表。"""
+        raw = self.manifest.get("horizons")
+        if not isinstance(raw, dict):
+            return []
+        return [HoldingPeriod(key) for key in raw]
+
+    @property
+    def calibrated_until(self) -> datetime:
+        """返回模型校准结束时刻（UTC）。"""
+        raw = self.manifest.get("calibrated_until")
+        if not isinstance(raw, str) or not raw:
+            raise KronosDatasetError("Kronos 产物缺少 calibrated_until 字段")
+        parsed = datetime.fromisoformat(raw)
+        return self._to_utc(parsed)
+
+    @property
+    def checkpoint_dir(self) -> Path | None:
+        """返回微调检查点目录（未微调返回 None）。"""
+        if self._model_dir is None:
+            return None
+        checkpoint = self.manifest.get("checkpoint")
+        if not isinstance(checkpoint, str) or not checkpoint:
+            return None
+        candidate = self._model_dir / checkpoint
+        return candidate if candidate.is_dir() else None
+
     @classmethod
     def from_model_dir(
         cls,
         model_dir: str | Path,
         *,
-        source: str | Path,
-        device: str = "cpu",
+        source: str | Path | None = None,
+        device: str = "auto",
         exported: bool = False,
         use_baseline: bool = False,
+        kline_loader: KLineLoader | None = None,
     ) -> KronosAgent:
         """从暂存或已导出模型目录加载并校验 Kronos 模型实例。"""
         directory = Path(model_dir)
-        manifest = KronosAssetsClient.load_manifest(directory, exported=exported)
-        assets, checkpoint_path = KronosAssetsClient.resolve_artifact_assets(directory, manifest)
+        manifest = cls.load_manifest(directory, exported=exported)
+        assets, checkpoint_path = cls.resolve_artifact_assets(directory, manifest)
         model_path = Path(assets["model"]) if use_baseline or checkpoint_path is None else checkpoint_path
+        resolved_source = (
+            Path(source)
+            if source is not None
+            else (Path(assets["source"]) if isinstance(assets.get("source"), str) else None)
+        )
         return cls(
-            source,
-            model_path,
-            Path(assets["tokenizer"]),
+            is_enabled=True,
+            source=resolved_source,
+            model_path=model_path,
+            tokenizer_path=Path(assets["tokenizer"]),
             device=device,
+            context_length=int(manifest.get("context_length", 512)),
             model_dir=directory,
             manifest=manifest,
+            kline_loader=kline_loader,
         )
 
-    @staticmethod
-    def calibrate_forecast(prices: list[float], fit: dict[str, Any], version: str) -> KronosCalibratedForecast | None:
-        """把两步价格路径变换为强类型的预期净收益及盈利概率预测。"""
-        if not fit.get("eligible"):
-            return None
-        expected = fit["intercept"] + fit["coefficient"] * (prices[1] / prices[0] - 1)
-        prediction = ModelPrediction(
-            model_version=version,
-            is_calibrated=not fit["proxy"],
-            horizon=HoldingPeriod.D1,
-            expected_net_return=expected,
-            net_return_lcb=expected + fit["q10"],
-            win_probability=float(np.mean(np.asarray(fit["residuals"]) + expected > 0)),
-            uncertainty=fit["residual_std"],
-        )
-        return KronosCalibratedForecast(
-            prediction=prediction,
-            close_forecast=list(prices),
-            is_proxy=bool(fit["proxy"]),
+    @classmethod
+    def fit_calibration_entry(
+        cls,
+        *,
+        predicted_returns: np.ndarray,
+        actual_returns: np.ndarray,
+        confidence_level: float,
+        steps: int,
+        trained_until: datetime,
+        calibrated_until: datetime,
+    ) -> dict[str, Any]:
+        """按持有期拟合线性收益校准与 Conformal 置信下界残差分位。"""
+        pred = np.asarray(predicted_returns, dtype=np.float64)
+        actual = np.asarray(actual_returns, dtype=np.float64)
+        mask = np.isfinite(pred) & np.isfinite(actual)
+        pred, actual = pred[mask], actual[mask]
+        if len(pred) < 2:
+            raise KronosDatasetError("校准样本数不足，无法拟合 Kronos 收益校准参数")
+        variance = float(np.var(pred))
+        if math.isfinite(variance) and variance > 1e-18:
+            covariance = float(np.mean((pred - pred.mean()) * (actual - actual.mean())))
+            coefficient = float(np.clip(covariance / variance, -5.0, 5.0))
+            intercept = float(actual.mean() - coefficient * pred.mean())
+        else:
+            coefficient = 0.0
+            intercept = float(actual.mean())
+        calibrated = intercept + coefficient * pred
+        residuals = actual - calibrated
+        alpha = max(1e-3, min(0.5, 1.0 - confidence_level))
+        conformal_q = float(np.quantile(residuals, alpha))
+        residual_std = float(np.std(residuals, ddof=1)) if len(residuals) > 1 else 1e-4
+        return {
+            "steps": int(steps),
+            "sample_count": int(len(pred)),
+            "intercept": intercept,
+            "coefficient": coefficient,
+            "conformal_q": conformal_q,
+            "residual_std": max(residual_std, 1e-6),
+            "residuals": [float(v) for v in residuals.tolist()],
+            "confidence_level": float(confidence_level),
+            "trained_until": cls._to_utc(trained_until).isoformat(),
+            "calibrated_until": cls._to_utc(calibrated_until).isoformat(),
+        }
+
+    @classmethod
+    def save_artifact(cls, output_dir: str | Path, *, manifest: dict[str, Any]) -> Path:
+        """将模型清单写入目标目录。"""
+        directory = Path(output_dir)
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / cls.MANIFEST_NAME
+        path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
+        return path
+
+    def is_available(self) -> bool:
+        """判断 Kronos 运行依赖与本地权重资产是否已就绪。"""
+        if not self._enabled:
+            return False
+        if self._predictor is not None:
+            return True
+        with self._LOCK:
+            self._refresh_missing_assets()
+            source = self._source
+            model_path = self._model_path
+            tokenizer_path = self._tokenizer_path
+        if source is None or model_path is None or tokenizer_path is None:
+            return False
+        return (model_path / "model.safetensors").is_file() and (tokenizer_path / "model.safetensors").is_file()
+
+    def clone_isolated(
+        self,
+        *,
+        source: str | Path | None = None,
+        model_path: str | Path | None = None,
+        tokenizer_path: str | Path | None = None,
+        manifest: dict[str, Any] | None = None,
+        kline_loader: KLineLoader | None = None,
+    ) -> KronosAgent:
+        """构造与线上单例完全隔离的离线实例，避免训练或回测污染全局状态。"""
+        with self._LOCK:
+            self._refresh_missing_assets()
+            resolved_source = source if source is not None else self._source
+            resolved_model = model_path if model_path is not None else self._model_path
+            resolved_tokenizer = tokenizer_path if tokenizer_path is not None else self._tokenizer_path
+        return KronosAgent(
+            is_enabled=self._enabled,
+            source=resolved_source,
+            model_path=resolved_model,
+            tokenizer_path=resolved_tokenizer,
+            device=self._device,
+            context_length=self._context_length,
+            model_dir=self._model_dir,
+            manifest=manifest if manifest is not None else self._manifest,
+            kline_loader=kline_loader if kline_loader is not None else self._kline_loader,
+            assets_resolver=self._assets_resolver,
         )
 
-    def forecast(self, values: list[list[float]], history: list[str], future: list[str], seed: int) -> list[float]:
-        """返回未来两个交易日的收盘预测。"""
+    def cache_prediction(self, as_of: datetime, horizon: HoldingPeriod, prediction: ModelPrediction) -> None:
+        """按决策时点与持有期写入预测缓存（供离线回测批量预计算复用）。"""
+        key = (round(as_of.timestamp()), horizon.value)
+        with self._cache_lock:
+            self._prediction_cache[key] = prediction
+            self._prediction_cache.move_to_end(key)
+            while len(self._prediction_cache) > self._MAX_CACHE_SIZE:
+                self._prediction_cache.popitem(last=False)
+
+    def forecast_klines(
+        self,
+        values: list[list[float]],
+        history: list[datetime],
+        future: list[datetime],
+        *,
+        seed: int = 42,
+        sample_count: int = 8,
+    ) -> list[KronosPredictedBar]:
+        """根据历史多周期 OHLCVA K 线序列预测未来多根完整 K 线。"""
+        if not values or len(values) != len(history) or not future:
+            raise KronosDatasetError("Kronos 预测输入序列为空或长度不匹配")
+        self._load()
         import pandas as pd
 
         frame = pd.DataFrame(values, columns=["open", "high", "low", "close", "volume", "amount"])
+        hist_series = pd.Series(pd.to_datetime([self._to_utc(dt).replace(tzinfo=None) for dt in history]))
+        fut_series = pd.Series(pd.to_datetime([self._to_utc(dt).replace(tzinfo=None) for dt in future]))
         with self._LOCK, self._torch.inference_mode(), self._torch.random.fork_rng(devices=[]):
             self._torch.manual_seed(seed)
             result = self._predictor.predict(
                 frame,
-                pd.Series(pd.to_datetime(history)),
-                pd.Series(pd.to_datetime(future)),
+                hist_series,
+                fut_series,
                 pred_len=len(future),
-                sample_count=8,
+                sample_count=sample_count,
                 verbose=False,
             )
-        prices = [float(value) for value in result["close"]]
-        if not all(np.isfinite(price) and price > 0 for price in prices):
-            raise ValueError("Kronos 返回无效预测价格")
-        return prices
+        bars: list[KronosPredictedBar] = []
+        for idx, bar_time in enumerate(future):
+            row_open = float(result["open"].iloc[idx]) if "open" in result else float(result["close"].iloc[idx])
+            row_high = float(result["high"].iloc[idx]) if "high" in result else float(result["close"].iloc[idx])
+            row_low = float(result["low"].iloc[idx]) if "low" in result else float(result["close"].iloc[idx])
+            row_close = float(result["close"].iloc[idx])
+            row_vol = float(result["volume"].iloc[idx]) if "volume" in result else 0.0
+            bars.append(self._normalize_bar(bar_time, row_open, row_high, row_low, row_close, row_vol))
+        return bars
 
-    def predict(
+    def forecast_return(
         self,
         values: list[list[float]],
-        history: list[str],
-        future: list[str],
+        history: list[datetime],
+        future: list[datetime],
         *,
         seed: int = 42,
-        fit: dict[str, Any] | None = None,
-        version: str | None = None,
-        proxy: bool = False,
+        sample_count: int = 8,
+    ) -> tuple[float, list[KronosPredictedBar]]:
+        """预测未来多根 K 线并返回终点相对最新历史收盘价的收益率。"""
+        bars = self.forecast_klines(values, history, future, seed=seed, sample_count=sample_count)
+        last_close = float(values[-1][3])
+        if not math.isfinite(last_close) or last_close <= 0:
+            raise KronosDatasetError("最新历史收盘价无效")
+        raw_return = bars[-1].close_price / last_close - 1.0
+        return raw_return, bars
+
+    def calibrate_return(
+        self,
+        raw_return: float,
+        horizon: HoldingPeriod,
+        *,
+        entry: dict[str, Any] | None = None,
     ) -> ModelPrediction:
-        """执行两步收盘预测并按校准参数输出标准净收益预测。"""
-        resolved_fit = fit
-        if resolved_fit is None:
-            if self._manifest is None:
-                raise ValueError("Kronos 推理缺少校准参数，请通过 from_model_dir 加载或显式传入 fit")
-            resolved_fit = self._manifest.get("proxy_calibration" if proxy else "bank_calibration")
-        if not isinstance(resolved_fit, dict):
-            raise ValueError("Kronos 校准参数缺失或格式无效")
-        resolved_version = version or (
-            str(self._manifest["run_id"])
-            if self._manifest is not None and self._manifest.get("run_id")
-            else self._VERSION
+        """将 Kronos 原始预测收益率映射为经过校准的标准 ModelPrediction。"""
+        resolved = entry
+        if resolved is None:
+            horizons = self.manifest.get("horizons")
+            if isinstance(horizons, dict) and isinstance(horizons.get(horizon.value), dict):
+                resolved = horizons[horizon.value]
+        if not isinstance(resolved, dict):
+            raise KronosDatasetError(f"Kronos 产物缺少 {horizon.value} 持有期校准参数")
+        expected = float(resolved["intercept"]) + float(resolved["coefficient"]) * float(raw_return)
+        lcb = expected + float(resolved["conformal_q"])
+        residuals = resolved.get("residuals")
+        if isinstance(residuals, list) and residuals:
+            win_prob = float(np.mean(np.asarray(residuals, dtype=np.float64) + expected > 0.0))
+        else:
+            std = max(float(resolved.get("residual_std", 1e-4)), 1e-6)
+            win_prob = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, expected / std))))
+        version = str(self.manifest.get("run_id") or self._VERSION)
+        return ModelPrediction(
+            model_version=version,
+            is_calibrated=True,
+            horizon=horizon,
+            expected_net_return=round(expected, 6),
+            net_return_lcb=round(lcb, 6),
+            win_probability=round(max(0.0, min(1.0, win_prob)), 4),
+            uncertainty=round(max(float(resolved.get("residual_std", 1e-4)), 1e-6), 6),
+            feature_importance={"kronos_kline_path": 1.0},
         )
-        prices = self.forecast(values, history, future, seed)
-        calibrated = self.calibrate_forecast(prices, resolved_fit, resolved_version)
-        if calibrated is None:
-            raise ValueError("Kronos 校准参数未达门槛，无法输出有效净收益预测")
-        return calibrated.prediction
+
+    def predict(self, features: FeatureSet, horizon: HoldingPeriod) -> ModelPrediction:
+        """实现主流程 NetReturnModelProtocol：按 features.as_of 拉取 PIT 多周期 K 线并输出净收益预测。"""
+        cache_key = (round(features.as_of.timestamp()), horizon.value)
+        with self._cache_lock:
+            cached = self._prediction_cache.get(cache_key)
+            if cached is not None:
+                self._prediction_cache.move_to_end(cache_key)
+                return cached
+        horizons = self.manifest.get("horizons")
+        if not isinstance(horizons, dict) or horizon.value not in horizons:
+            raise KronosDatasetError(f"Kronos 模型未训练 {horizon.value} 持有期")
+        if self._kline_loader is None:
+            raise KronosTrainingError("Kronos 线上预测缺少 K 线数据加载器")
+        entry = horizons[horizon.value]
+        product_code = str(self.manifest["product_code"])
+        freq: KronosFreq = self.manifest["freq"]
+        context_length = int(self.manifest.get("context_length", self._context_length))
+        steps = int(entry["steps"])
+        bars = self._kline_loader(product_code, freq, features.as_of, context_length)
+        if len(bars) < min(16, context_length):
+            raise KronosDatasetError(f"历史 K 线不足（{len(bars)} 根），无法执行 Kronos 推理")
+        window = bars[-context_length:]
+        values = [
+            [
+                float(bar.open_price),
+                float(bar.high_price),
+                float(bar.low_price),
+                float(bar.close_price),
+                float(bar.volume or 0.0),
+                float(bar.turnover or 0.0),
+            ]
+            for bar in window
+        ]
+        history = [bar.bar_time for bar in window]
+        future = self.build_future_timestamps(history[-1], freq, steps)
+        raw_return, _ = self.forecast_return(
+            values,
+            history,
+            future,
+            seed=int(self.manifest.get("seed", 42)),
+            sample_count=int(self.manifest.get("sample_count", 8)),
+        )
+        prediction = self.calibrate_return(raw_return, horizon, entry=entry)
+        self.cache_prediction(features.as_of, horizon, prediction)
+        return prediction
 
     def get_model_info(self) -> dict[str, Any]:
-        """返回 Kronos 模型版本、路径、设备及校准元信息。"""
+        """返回与 TimesFMMultiFactorAgent / QlibAgent 对齐的模型元信息。"""
         manifest = self._manifest or {}
+        horizons = list(manifest.get("horizons", {}).keys()) if isinstance(manifest.get("horizons"), dict) else []
         return {
             "model_version": self._VERSION,
             "run_id": manifest.get("run_id"),
-            "upstream": manifest.get("upstream", KronosAssetsClient.UPSTREAM),
-            "model_dir": str(self._model_dir) if self._model_dir is not None else None,
-            "model_path": str(self._model_path),
-            "tokenizer_path": str(self._tokenizer_path),
-            "device": self._device,
-            "horizon": manifest.get("horizon", HoldingPeriod.D1.value),
+            "backend": "kronos",
+            "enabled": self._enabled,
+            "available": self.is_available(),
+            "device": self._resolved_device or self._device,
+            "context_length": self._context_length,
+            "product_code": manifest.get("product_code"),
+            "freq": manifest.get("freq"),
+            "horizons": horizons,
             "calibrated_until": manifest.get("calibrated_until"),
-            "eligible_candidate": bool(manifest.get("eligible_candidate", False)),
+            "model_dir": str(self._model_dir) if self._model_dir is not None else None,
             "production_approved": False,
         }
 
     def finetune(
         self,
-        train: list[tuple[list[list[float]], list[str]]],
-        validation: list[tuple[list[list[float]], list[str]]],
+        train: list[tuple[list[list[float]], list[datetime]]],
+        validation: list[tuple[list[list[float]], list[datetime]]],
         *,
         output: Path,
+        pred_steps: int,
         epochs: int,
-        seed: int,
-    ) -> None:
-        """以历史窗口统计量归一化，按验证损失保留最佳训练权重。"""
+        lr: float = 1e-4,
+        seed: int = 42,
+    ) -> tuple[int, float | None]:
+        """冻结分词器微调主干权重，按验证集损失保留最佳检查点。"""
+        if not train or not validation:
+            raise KronosDatasetError("Kronos 微调训练集或验证集为空")
+        if pred_steps <= 0:
+            raise KronosDatasetError(f"Kronos 微调预测步数必须大于 0，当前为 {pred_steps}")
+        for split_name, split_samples in (("训练集", train), ("验证集", validation)):
+            for values, timestamps in split_samples:
+                if len(values) <= pred_steps or len(timestamps) <= pred_steps:
+                    raise KronosDatasetError(f"Kronos 微调{split_name}样本长度必须大于预测步数 {pred_steps}")
+        self._load()
         import pandas as pd
 
         torch = self._torch
         model = self._predictor.model
         tokenizer = self._predictor.tokenizer
-        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
         best_loss = float("inf")
-        if not train or not validation:
-            raise ValueError("Kronos 微调训练集或验证集为空")
-        with torch.random.fork_rng(devices=[]):
-            torch.manual_seed(seed)
-            for _ in range(epochs):
-                for training, samples in ((True, train), (False, validation)):
-                    model.train(training)
-                    losses = []
-                    order = np.random.default_rng(seed).permutation(len(samples)) if training else range(len(samples))
-                    for offset in range(0, len(samples), 4):
-                        batch = [samples[int(index)] for index in order[offset : offset + 4]]
-                        values = np.asarray([row[0] for row in batch], dtype=np.float32)
-                        history = values[:, :-2, :]
-                        centered = np.clip(
-                            (values - history.mean(axis=1, keepdims=True))
-                            / (history.std(axis=1, keepdims=True) + 1e-5),
-                            -5,
-                            5,
-                        )
-                        device = self._predictor.device
-                        tensor = torch.as_tensor(centered, device=device)
-                        stamps = torch.as_tensor(
-                            np.asarray(
-                                [self._time_features(pd.Series(pd.to_datetime(row[1]))).to_numpy() for row in batch]
-                            ),
-                            device=device,
-                            dtype=torch.float32,
-                        )
-                        with torch.no_grad():
-                            coarse, fine = tokenizer.encode(tensor, half=True)
-                        with torch.set_grad_enabled(training):
-                            logits = model(coarse[:, :-1], fine[:, :-1], stamps[:, :-1])
-                            loss, _, _ = model.head.compute_loss(
-                                logits[0][:, -2:],
-                                logits[1][:, -2:],
-                                coarse[:, -2:],
-                                fine[:, -2:],
+        rng = np.random.default_rng(seed)
+        try:
+            with torch.random.fork_rng(devices=[]):
+                torch.manual_seed(seed)
+                for _ in range(epochs):
+                    for training, samples in ((True, train), (False, validation)):
+                        model.train(training)
+                        losses: list[float] = []
+                        order = rng.permutation(len(samples)) if training else range(len(samples))
+                        for offset in range(0, len(samples), 4):
+                            batch = [samples[int(index)] for index in order[offset : offset + 4]]
+                            values = np.asarray([row[0] for row in batch], dtype=np.float32)
+                            history = values[:, :-pred_steps, :]
+                            centered = np.clip(
+                                (values - history.mean(axis=1, keepdims=True))
+                                / (history.std(axis=1, keepdims=True) + 1e-5),
+                                -5,
+                                5,
                             )
-                            if training:
-                                optimizer.zero_grad(set_to_none=True)
-                                loss.backward()
-                                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                                optimizer.step()
-                        losses.append(float(loss.detach().cpu()))
-                    if not training and float(np.mean(losses)) < best_loss:
-                        best_loss = float(np.mean(losses))
-                        model.save_pretrained(output)
-        if not np.isfinite(best_loss):
-            raise ValueError("Kronos 微调未生成有效权重")
-        restored: Any = type(model).from_pretrained(str(output), local_files_only=True)
-        model.load_state_dict(restored.state_dict())
-        model.eval()
+                            device = self._predictor.device
+                            tensor = torch.as_tensor(centered, device=device)
+                            stamps = torch.as_tensor(
+                                np.asarray(
+                                    [
+                                        self._time_features(
+                                            pd.Series(
+                                                pd.to_datetime([self._to_utc(dt).replace(tzinfo=None) for dt in row[1]])
+                                            )
+                                        ).to_numpy()
+                                        for row in batch
+                                    ]
+                                ),
+                                device=device,
+                                dtype=torch.float32,
+                            )
+                            with torch.no_grad():
+                                coarse, fine = tokenizer.encode(tensor, half=True)
+                            with torch.set_grad_enabled(training):
+                                loss, _, _ = model.head.compute_loss(
+                                    *model(coarse[:, :-1], fine[:, :-1], stamps[:, :-1, :]),
+                                    coarse[:, 1:],
+                                    fine[:, 1:],
+                                )
+                                if training:
+                                    optimizer.zero_grad()
+                                    loss.backward()
+                                    torch.nn.utils.clip_grad_norm_(model.parameters(), 3.0)
+                                    optimizer.step()
+                                losses.append(float(loss.detach().cpu()))
+                        if not training and losses and float(np.mean(losses)) < best_loss:
+                            best_loss = float(np.mean(losses))
+                            output.mkdir(parents=True, exist_ok=True)
+                            model.save_pretrained(str(output))
+        finally:
+            model.eval()
+        return len(train), (round(best_loss, 6) if math.isfinite(best_loss) else None)

@@ -1,10 +1,12 @@
 import { AlertCircle, Play, SlidersHorizontal, TerminalSquare } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
+import { KronosParamForm } from "./KronosParamForm";
 import { LightGBMParamForm } from "./LightGBMParamForm";
 import { NodeOutputPanel } from "./NodeOutputPanel";
 import { QlibParamForm } from "./QlibParamForm";
 import { TimesFMParamForm } from "./TimesFMParamForm";
 import type {
+  KronosNodeParamsMap,
   LightGBMNodeParamsMap,
   QlibNodeParamsMap,
   TimesFMNodeParamsMap,
@@ -22,6 +24,7 @@ interface NodeInspectorPanelProps {
   timesfmParams: TimesFMNodeParamsMap;
   qlibParams: QlibNodeParamsMap;
   lightgbmParams: LightGBMNodeParamsMap;
+  kronosParams: KronosNodeParamsMap;
   linkedHints: Record<string, string | null | undefined>;
   onUpdateTimesFMParams: <K extends keyof TimesFMNodeParamsMap>(
     nodeId: K,
@@ -35,6 +38,10 @@ interface NodeInspectorPanelProps {
     nodeId: K,
     patch: Partial<LightGBMNodeParamsMap[K]>
   ) => void;
+  onUpdateKronosParams: <K extends keyof KronosNodeParamsMap>(
+    nodeId: K,
+    patch: Partial<KronosNodeParamsMap[K]>
+  ) => void;
   onRunNode: (nodeId: string) => void;
 }
 
@@ -46,10 +53,12 @@ export function NodeInspectorPanel({
   timesfmParams,
   qlibParams,
   lightgbmParams,
+  kronosParams,
   linkedHints,
   onUpdateTimesFMParams,
   onUpdateQlibParams,
   onUpdateLightGBMParams,
+  onUpdateKronosParams,
   onRunNode,
 }: NodeInspectorPanelProps) {
   const [tab, setTab] = useState<"params" | "output">("params");
@@ -69,8 +78,8 @@ export function NodeInspectorPanel({
   }, [nodeDef.id, pipeline, runtime.status, runtime.output, runtime.error]);
 
   const validationError = useMemo(
-    () => validateWorkflowNodeParams(pipeline, nodeDef.id, timesfmParams, qlibParams, lightgbmParams),
-    [pipeline, nodeDef.id, timesfmParams, qlibParams, lightgbmParams]
+    () => validateWorkflowNodeParams(pipeline, nodeDef.id, timesfmParams, qlibParams, lightgbmParams, kronosParams),
+    [pipeline, nodeDef.id, timesfmParams, qlibParams, lightgbmParams, kronosParams]
   );
 
   return (
@@ -151,6 +160,14 @@ export function NodeInspectorPanel({
                 params={qlibParams}
                 linkedHints={linkedHints}
                 onUpdate={onUpdateQlibParams}
+              />
+            ) : pipeline === "kronos" ? (
+              <KronosParamForm
+                key={nodeDef.id}
+                nodeId={nodeDef.id}
+                params={kronosParams}
+                linkedHints={linkedHints}
+                onUpdate={onUpdateKronosParams}
               />
             ) : (
               <LightGBMParamForm

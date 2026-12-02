@@ -1,308 +1,430 @@
-"""Kronos 严格样本外 PIT 回测引擎：预测层评估、TimesFM 基准对照与影子账本交易回放。"""
+"""Kronos 多周期 K 线严格样本外 PIT 回测：预测层指标评估与主流程交易层影子仿真。"""
 
 from __future__ import annotations
 
-from collections import Counter
-from datetime import date, timedelta
+import math
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import numpy as np
+from scipy.stats import spearmanr
 
 from src.agents.kronos import KronosAgent
-from src.agents.timesfm import TimesFMAgent
-from src.contracts.domains.kronos import KronosCalibratedForecast, KronosPredictionMetrics, KronosTradingMetrics
+from src.contracts.domains.benchmark import BacktestKLineBar, BacktestSummary
+from src.contracts.domains.feature import FeatureSet, ModelPrediction
+from src.contracts.domains.kronos import KronosDatasetManifest, KronosHorizonBacktestMetrics
+from src.contracts.domains.market_bar import XAUUSD_PRODUCT
+from src.contracts.domains.product import FeeRule
 from src.contracts.domains.quote import QuoteRaw
-from src.contracts.enums.trading import RiskState, TradeDirection
+from src.contracts.domains.reference_quote import ReferenceProductCatalog
+from src.contracts.enums.trading import DataQualityState, HoldingPeriod
+from src.contracts.exceptions import KronosDatasetError
 from src.contracts.schemas.kronos import KronosBacktestReport, KronosBacktestRequest
-from src.services.execution.shadow_ledger import ShadowLedger
+from src.services.decision.baseline import BaselineEngine
+from src.services.decision.decision_engine import DecisionEngine
+from src.services.execution.rfq_execution import RFQExecutionEngine
+from src.services.execution.shadow_runner import ShadowRunner
 from src.services.kronos.dataset_builder import KronosDatasetBuilder
-from src.services.kronos.execution import KronosExecution
-from src.services.kronos.market import KronosMarket
+from src.services.kronos.trainer import KronosTrainer
+from src.services.market.session_calendar import SessionCalendar
+from src.services.prediction.feature_engine import FeatureEngine
+from src.services.prediction.predictor import ModelPredictor
+from src.services.risk.risk_engine import RiskEngine
+
+
+class _MappedModel:
+    """将主流程影子仿真请求的持有期映射到已训练持有期，直接查预计算表并在非决策步返回中性观望预测。"""
+
+    def __init__(
+        self,
+        inner: KronosAgent,
+        mapping: dict[HoldingPeriod, HoldingPeriod],
+        precomputed: dict[tuple[int, HoldingPeriod], ModelPrediction],
+        *,
+        decision_epochs: set[int] | None = None,
+    ) -> None:
+        self._inner = inner
+        self._mapping = mapping
+        self._precomputed = precomputed
+        self._decision_epochs = decision_epochs
+
+    def predict(self, features: FeatureSet, horizon: HoldingPeriod) -> ModelPrediction:
+        """按映射后的持有期从预计算表输出预测，保留请求持有期标识。"""
+        epoch = round(features.as_of.timestamp())
+        if self._decision_epochs is not None and epoch not in self._decision_epochs:
+            return ModelPrediction(
+                horizon=horizon,
+                expected_net_return=0.0,
+                net_return_lcb=0.0,
+                win_probability=0.5,
+                uncertainty=1e-6,
+                feature_importance={},
+            )
+        mapped = self._mapping.get(horizon, horizon)
+        pred = self._precomputed.get((epoch, mapped))
+        if pred is None:
+            raise KronosDatasetError(
+                f"影子回测缺少预计算预测：as_of={features.as_of.isoformat()} horizon={mapped.value}"
+            )
+        return pred.model_copy(update={"horizon": horizon})
+
+    def get_model_info(self) -> dict[str, Any]:
+        """返回底层 Kronos 模型元信息。"""
+        return self._inner.get_model_info()
 
 
 class KronosBacktestEngine:
-    """在冻结校准结束后按日线时钟执行 Kronos 预测评估与交易层回放。"""
+    """在严格晚于校准结束的样本外区间评估 Kronos 预测质量并复用主流程执行交易仿真。"""
 
     def __init__(
         self,
         builder: KronosDatasetBuilder,
-        market: KronosMarket,
-        execution: KronosExecution,
+        trainer: KronosTrainer,
+        kronos_agent: KronosAgent,
+        decision_engine: DecisionEngine,
+        risk_engine: RiskEngine,
+        fee_rule: FeeRule,
         *,
-        timesfm: TimesFMAgent | None = None,
+        agent_factory: Callable[[Path | None], KronosAgent] | None = None,
+        execution_delay_seconds: float = 0.0,
     ) -> None:
         self._builder = builder
-        self._market = market
-        self._execution = execution
-        self._state = market.state
-        self._timesfm = timesfm
+        self._trainer = trainer
+        self._agent = kronos_agent
+        self._decision = decision_engine
+        self._risk = risk_engine
+        self._fee_rule = fee_rule
+        self._agent_factory = agent_factory
+        self._execution_delay_seconds = max(0.0, execution_delay_seconds)
 
     @staticmethod
-    def _predict(agent: KronosAgent, row: dict[str, Any], seed: int) -> list[float]:
-        return agent.forecast(row["inputs"], row["history"], row["target"], seed)
+    def _utc(epoch: float) -> datetime:
+        return datetime.fromtimestamp(float(epoch), UTC)
 
     @staticmethod
-    def _error(row: dict[str, Any], prediction: list[float]) -> float:
-        return float(
-            np.mean([abs(actual[3] - estimate) for actual, estimate in zip(row["labels"], prediction, strict=True)])
+    def _to_utc(dt: datetime) -> datetime:
+        return dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+    @staticmethod
+    def _is_cny_per_g_product(product_code: str) -> bool:
+        try:
+            return ReferenceProductCatalog.get(product_code).unit == "CNY/g"
+        except ValueError:
+            return product_code != XAUUSD_PRODUCT
+
+    @staticmethod
+    def _to_quotes(
+        arrays: dict[str, np.ndarray],
+        manifest: KronosDatasetManifest,
+        indices: np.ndarray,
+        *,
+        calendar: SessionCalendar | None = None,
+    ) -> list[QuoteRaw]:
+        quotes: list[QuoteRaw] = []
+        for index in indices:
+            idx = int(index)
+            at = datetime.fromtimestamp(float(arrays["times"][idx]), UTC)
+            tradable = calendar.is_trading_time(at) if calendar is not None else True
+            quotes.append(
+                QuoteRaw(
+                    quote_id=f"kronos_bt_{idx}",
+                    source_id="KRONOS_BACKTEST",
+                    product_code=manifest.product_code,
+                    bid_price=float(arrays["bid"][idx]),
+                    ask_price=float(arrays["ask"][idx]),
+                    quote_at=at,
+                    received_at=at,
+                    available_at=at,
+                    is_tradable=tradable,
+                    is_synthetic=True,
+                    quality_state=DataQualityState.NORMAL,
+                )
+            )
+        return quotes
+
+    @staticmethod
+    def _to_kline_bars(arrays: dict[str, np.ndarray], indices: np.ndarray) -> list[BacktestKLineBar]:
+        bars: list[BacktestKLineBar] = []
+        for index in indices:
+            idx = int(index)
+            at = datetime.fromtimestamp(float(arrays["times"][idx]), UTC)
+            open_price = float(arrays["open"][idx])
+            high_price = float(arrays["high"][idx])
+            low_price = float(arrays["low"][idx])
+            close_price = float(arrays["close"][idx])
+            if not (math.isfinite(close_price) and close_price > 0):
+                continue
+            bars.append(
+                BacktestKLineBar(
+                    bar_time=at,
+                    open_price=round(open_price, 4),
+                    high_price=round(max(high_price, open_price, close_price), 4),
+                    low_price=round(min(low_price, open_price, close_price), 4),
+                    close_price=round(close_price, 4),
+                )
+            )
+        return bars
+
+    @staticmethod
+    def _correlations(pred: np.ndarray, actual: np.ndarray) -> tuple[float | None, float | None]:
+        if len(pred) < 3 or float(np.std(pred)) < 1e-15 or float(np.std(actual)) < 1e-15:
+            return None, None
+        ic = float(np.corrcoef(pred, actual)[0, 1])
+        rank = float(getattr(spearmanr(pred, actual), "statistic", float("nan")))
+        return (ic if math.isfinite(ic) else None, rank if math.isfinite(rank) else None)
+
+    def _resolve_eval_agent(self, model: KronosAgent) -> KronosAgent:
+        checkpoint = model.checkpoint_dir
+        if self._agent_factory is not None:
+            return self._agent_factory(checkpoint)
+        if model.is_available():
+            return model.clone_isolated()
+        return self._agent.clone_isolated(model_path=checkpoint, manifest=model.manifest)
+
+    def _evaluate_horizon(
+        self,
+        model: KronosAgent,
+        arrays: dict[str, np.ndarray],
+        horizon: HoldingPeriod,
+        window: tuple[float, float],
+        *,
+        precomputed: dict[int, float],
+    ) -> KronosHorizonBacktestMetrics | None:
+        key = horizon.value
+        idx = arrays[f"idx_{key}"]
+        label = arrays[f"label_{key}"]
+        label_end = arrays[f"label_end_{key}"]
+        as_of = arrays["times"][idx]
+        keep = (as_of > window[0]) & (label_end <= window[1])
+        idx, label = idx[keep], label[keep]
+        if len(idx) == 0:
+            return None
+        preds: list[float] = []
+        probs: list[float] = []
+        lcbs: list[float] = []
+        for raw_i in idx:
+            pred = model.calibrate_return(precomputed[int(raw_i)], horizon)
+            preds.append(pred.expected_net_return)
+            probs.append(pred.win_probability)
+            lcbs.append(pred.net_return_lcb)
+        pred_arr = np.asarray(preds, dtype=np.float64)
+        actual = label.astype(np.float64)
+        ic, rank_ic = self._correlations(pred_arr, actual)
+        return KronosHorizonBacktestMetrics(
+            horizon=horizon,
+            sample_count=len(actual),
+            mae=round(float(np.mean(np.abs(pred_arr - actual))), 6),
+            directional_accuracy=round(float(np.mean((pred_arr > 0) == (actual > 0))), 4),
+            brier_score=round(float(np.mean((np.asarray(probs) - (actual > 0)) ** 2)), 6),
+            lcb_coverage=round(float(np.mean(actual >= np.asarray(lcbs))), 4),
+            ic=ic,
+            rank_ic=rank_ic,
+            mean_predicted_return=round(float(np.mean(pred_arr)), 6),
+            mean_actual_return=round(float(np.mean(actual)), 6),
         )
 
-    def _actual_return(self, sample: dict[str, Any], quotes: dict[str, Any], *, proxy: bool) -> float | None:
-        mode = "proxy" if proxy else "bank"
-        first, second = (quotes.get(day, {}).get(mode) for day in sample["target"])
-        if proxy:
-            if not sample["labels"] and second is None:
-                return None
-            entry = first["ask_price"] if first else sample["inputs"][-1][3] * 1.001
-            exit_ = second["bid_price"] if second else sample["labels"][0][3] * 0.999
-        elif first is not None and second is not None:
-            entry, exit_ = first["ask_price"], second["bid_price"]
-        else:
-            return None
-        return exit_ * (1 - self._execution.fee.sell_fee_rate) / (entry * (1 + self._execution.fee.buy_fee_rate)) - 1
-
-    def _replay(
+    def _shadow(
         self,
-        signals: dict[date, tuple[date, KronosCalibratedForecast]],
-        days: list[date],
-        execution: str,
-        versions: dict[str, list[dict[str, Any]]],
-        quotes: dict[str, Any],
+        model: KronosAgent,
+        arrays: dict[str, np.ndarray],
+        manifest: KronosDatasetManifest,
+        oos_indices: np.ndarray,
+        decision_indices: np.ndarray,
+        request: KronosBacktestRequest,
         *,
-        double_cost: bool = False,
-    ) -> dict[str, Any]:
-        ledger = ShadowLedger(self._execution.initial_cash, self._execution.fee)
-        risk_state = RiskState.NORMAL
-        exit_at = None
-        peak = equity = self._execution.initial_cash
-        baseline_price = None
-        last_bid = None
-        dca_ledger = ShadowLedger(self._execution.initial_cash, self._execution.fee)
-        buy_hold = ShadowLedger(self._execution.initial_cash, self._execution.fee)
-        drawdown = turnover = fees = 0.0
-        fills: list[dict[str, Any]] = []
-        equity_curve: list[dict[str, Any]] = []
-        reasons: Counter[str] = Counter()
-        covered = round_trips = 0
-        prior_sessions = self._market.sessions(days[0] - timedelta(days=30), days[0]) if days else []
-        preceding: list[date | None] = [prior_sessions[-2] if len(prior_sessions) > 1 else None, *days]
-        for index, day in enumerate(days):
-            end = self._market.at(day, "execution_end")
-            raw = quotes.get(day.isoformat(), {}).get(execution)
-            quote = QuoteRaw.model_validate(raw) if raw else None
-            if quote is None and execution == "proxy":
-                prior = preceding[index]
-                bar = self._market.input_as_of(versions, prior, end, proxy=True) if prior else None
-                if bar:
-                    price = bar["values"][3]
-                    quote = QuoteRaw(
-                        quote_id=f"proxy_sge_previous_close_{day}",
-                        source_id="PROXY_SGE_PREVIOUS_CLOSE",
-                        quote_at=end,
-                        received_at=end,
-                        available_at=end,
-                        is_tradable=True,
-                        is_synthetic=True,
-                        bid_price=price * 0.999,
-                        ask_price=price * 1.001,
-                    )
-            if quote is None:
-                reasons["NO_ELIGIBLE_QUOTE"] += 1
-                continue
-            covered += 1
-            last_bid = quote.bid_price
-            for account, due in ((buy_hold, baseline_price is None), (dca_ledger, index % 5 == 0)):
-                if due:
-                    decision, _, _ = self._execution.authorize(
-                        account,
-                        quote,
-                        TradeDirection.BUY,
-                        f"base-{day}",
-                        end,
-                        RiskState.NORMAL,
-                    )
-                    fill = self._execution.simulate(decision, quote, double_cost=double_cost)
-                    if fill is not None and self._execution.affordable(account, fill):
-                        self._execution.book(account, fill)
-                        if account is buy_hold:
-                            baseline_price = quote.ask_price
-            inventory = ledger.take_snapshot().gold_total_g
-            direction = None
-            if inventory > 0 and exit_at is not None and day >= exit_at:
-                direction = TradeDirection.SELL
-            elif inventory == 0 and day in signals and signals[day][1].prediction.net_return_lcb > 0:
-                direction = TradeDirection.BUY
-            elif day not in signals:
-                reasons["NO_DAILY_SIGNAL"] += 1
-            if direction is not None:
-                decision, risk_state, violations = self._execution.authorize(
-                    ledger,
-                    quote,
-                    direction,
-                    f"bt-{day}-{direction.value}",
-                    end,
-                    risk_state,
-                )
-                reasons.update(violations)
-                fill = self._execution.simulate(decision, quote, double_cost=double_cost)
-                if fill is not None and self._execution.affordable(ledger, fill):
-                    self._execution.book(ledger, fill)
-                    fills.append(fill)
-                    fees += fill["fee"]
-                    turnover += fill["price"] * fill["grams"]
-                    if direction == TradeDirection.BUY:
-                        exit_at = signals[day][0]
-                    else:
-                        exit_at = None
-                        round_trips += 1
-                elif not violations:
-                    reasons["RFQ_REJECTED"] += 1
-            equity = ledger.get_total_equity(quote.bid_price)
-            peak = max(peak, equity)
-            drawdown = max(drawdown, (peak - equity) / peak)
-            equity_curve.append({"day": day.isoformat(), "equity": equity})
-        cash = self._execution.initial_cash
-        return {
-            "trading_days": len(days),
-            "covered_windows": covered,
-            "coverage": covered / max(1, len(days)),
-            "round_trips": round_trips,
-            "net_return": equity / cash - 1,
-            "max_drawdown": drawdown,
-            "turnover_cny": turnover,
-            "fees_cny": fees,
-            "risk_state": risk_state.value,
-            "fills": fills,
-            "equity_curve": equity_curve,
-            "reasons": dict(reasons),
-            "baselines": {
-                "cash": 0.0,
-                "buy_hold": buy_hold.get_total_equity(last_bid) / cash - 1 if last_bid else 0.0,
-                "dca": dca_ledger.get_total_equity(last_bid) / cash - 1 if last_bid else 0.0,
-            },
-        }
-
-    @staticmethod
-    def calibrate_forecast(prices: list[float], fit: dict[str, Any], version: str) -> KronosCalibratedForecast | None:
-        """把两步价格路径变换为可审计的预期净收益及盈利概率。"""
-        return KronosAgent.calibrate_forecast(prices, fit, version)
+        mapping: dict[HoldingPeriod, HoldingPeriod],
+        precomputed_by_horizon: dict[HoldingPeriod, dict[int, float]],
+    ) -> tuple[BacktestSummary, dict[str, str]]:
+        mapped_report = {h.value: m.value for h, m in mapping.items() if h != m}
+        decision_epochs = {round(float(arrays["times"][index])) for index in decision_indices}
+        precomputed_predictions: dict[tuple[int, HoldingPeriod], ModelPrediction] = {}
+        for mapped in dict.fromkeys(mapping.values()):
+            ret_map = precomputed_by_horizon[mapped]
+            for index in decision_indices:
+                idx = int(index)
+                epoch = round(float(arrays["times"][idx]))
+                precomputed_predictions[(epoch, mapped)] = model.calibrate_return(ret_map[idx], mapped)
+        active_epochs = decision_epochs if len(decision_indices) < len(oos_indices) else None
+        predictor = ModelPredictor(
+            fee_rule=self._fee_rule,
+            model=_MappedModel(
+                model,
+                mapping,
+                precomputed_predictions,
+                decision_epochs=active_epochs,
+            ),
+        )
+        warmup_start = max(0, int(oos_indices[0]) - manifest.context_length)
+        warmup = self._to_quotes(
+            arrays,
+            manifest,
+            np.arange(warmup_start, int(oos_indices[0])),
+            calendar=self._builder.calendar,
+        )
+        decision_engine = self._decision.for_backtest(
+            edge_threshold=request.edge_threshold,
+            use_lcb_gate=request.use_lcb_gate,
+            apply_news_risk=request.apply_news_risk,
+        )
+        runner = ShadowRunner(
+            initial_cash=request.initial_cash,
+            feature_engine=FeatureEngine(calendar=self._builder.calendar).with_warmup(warmup),
+            predictor=predictor,
+            decision_engine=decision_engine,
+            risk_engine=self._risk,
+            rfq_engine=RFQExecutionEngine(fee_rule=self._fee_rule),
+            fee_rule=self._fee_rule,
+            execution_delay_seconds=self._execution_delay_seconds,
+        )
+        quotes = self._to_quotes(arrays, manifest, oos_indices, calendar=self._builder.calendar)
+        shadow = runner.run_shadow_simulation(quotes=quotes, trade_grams_per_order=request.trade_grams_per_order)
+        baseline = BaselineEngine(
+            initial_cash=request.initial_cash,
+            fee_rule=self._fee_rule,
+            calendar=self._builder.calendar,
+        ).compare_all(quotes=quotes, dca_step_interval=request.dca_step_interval)
+        by_name = {item.strategy_name: item for item in baseline.metrics}
+        bh = by_name.get("BUY_AND_HOLD")
+        dca = by_name.get("DCA")
+        kline_bars = self._to_kline_bars(arrays, oos_indices)
+        synthetic_count = sum(1 for quote in quotes if quote.is_synthetic)
+        summary = BacktestSummary(
+            product_code=manifest.product_code,
+            quote_count=len(quotes),
+            kline_interval=manifest.freq,
+            kline_bars=kline_bars,
+            shadow_report=shadow,
+            baseline_report=baseline,
+            excess_return_vs_buy_and_hold=round(shadow.total_return_pct - bh.total_return_pct, 6) if bh else None,
+            excess_return_vs_dca=round(shadow.total_return_pct - dca.total_return_pct, 6) if dca else None,
+            is_proxy_cost_backtest=synthetic_count > 0,
+            synthetic_quote_count=synthetic_count,
+        )
+        return summary, mapped_report
 
     def run(
         self,
         request: KronosBacktestRequest,
         *,
-        manifest: dict[str, Any],
-        agent: KronosAgent,
-        baseline: KronosAgent,
+        model: KronosAgent,
+        dataset_dir: Path,
+        run_id: str | None,
     ) -> KronosBacktestReport:
-        """在冻结校准结束后按日线时钟执行预测和交易回放。"""
-        data = self._builder.load_dataset(request.dataset_dir or manifest["dataset_dir"])
-        if data["manifest"]["dataset_id"] != manifest["dataset_id"]:
-            raise ValueError("Kronos 回测数据集与实验不一致")
-        start = request.start_date or date.fromisoformat(manifest["holdout_start"])
-        if start <= date.fromisoformat(manifest["calibrated_until"]):
-            raise ValueError("回测起点必须晚于 Kronos 校准结束交易日")
-        end = request.end_date or date.fromisoformat(data["manifest"]["end_date"])
-        if end < start or end.isoformat() > data["manifest"]["end_date"]:
-            raise ValueError("回测日期必须在数据集结束日期内，且开始日期不得晚于结束日期")
-        proxy = request.execution == "proxy"
-        config = manifest["config"]
-        fit = manifest["proxy_calibration" if proxy else "bank_calibration"]
-        samples = [
-            row
-            for row in self._builder.build_samples(data, config["lookback"], proxy=proxy, require_labels=False)
-            if start.isoformat() <= row["day"] and row["target"][-1] <= end.isoformat()
-        ]
-        signals: dict[date, tuple[date, KronosCalibratedForecast]] = {}
-        mae: list[float] = []
-        baseline_mae: list[float] = []
-        correct: list[bool] = []
-        calibration_errors: list[float] = []
-        lcb_coverage: list[bool] = []
-        quotes = data.get("quotes", {})
-        for row in samples:
-            prices = self._predict(agent, row, config["seed"])
-            base = prices if agent is baseline else self._predict(baseline, row, config["seed"])
-            if row["labels"]:
-                mae.append(self._error(row, prices))
-                baseline_mae.append(self._error(row, base))
-                correct.append((prices[1] > prices[0]) == (row["labels"][1][3] > row["labels"][0][3]))
-            forecast = self.calibrate_forecast(prices, fit, manifest["run_id"])
-            if forecast is not None:
-                entry, exit_ = (date.fromisoformat(raw) for raw in row["target"])
-                signals[entry] = (exit_, forecast)
-                actual = self._actual_return(row, quotes, proxy=proxy)
-                if actual is not None:
-                    calibration_errors.append((forecast.prediction.win_probability - float(actual > 0)) ** 2)
-                    lcb_coverage.append(actual >= forecast.prediction.net_return_lcb)
-        timesfm_mae = None
-        timesfm_status = "DISABLED"
-        if self._timesfm is not None and mae:
-            labeled = [row for row in samples if row["labels"]]
-            contexts = [np.asarray([value[3] for value in row["inputs"]], dtype=np.float32) for row in labeled]
-            try:
-                isolated = self._timesfm.clone_isolated()
-                first = isolated.predict_multifactor_batch(contexts, 1)
-                second = isolated.predict_multifactor_batch(contexts, 2)
-                timesfm_mae = float(
-                    np.mean(
-                        [
-                            self._error(
-                                row,
-                                [
-                                    float(series[-1]) * (1 + a.point_return),
-                                    float(series[-1]) * (1 + b.point_return),
-                                ],
-                            )
-                            for row, series, a, b in zip(labeled, contexts, first, second, strict=True)
-                        ]
-                    )
+        """执行严格样本外 PIT 回测；回测起始早于或等于校准结束时拒绝。"""
+        manifest, arrays = self._builder.load_dataset(dataset_dir)
+        for key, label in (
+            ("product_code", "标的"),
+            ("freq", "周期"),
+            ("context_length", "上下文长度"),
+            ("spread_pct", "点差"),
+            ("buy_fee_rate", "买入费率"),
+            ("sell_fee_rate", "卖出费率"),
+        ):
+            if key in model.manifest and model.manifest[key] != getattr(manifest, key):
+                raise KronosDatasetError(f"数据集与模型的{label}不一致，无法回测")
+        for horizon in model.horizons:
+            steps = manifest.horizon_steps.get(horizon.value)
+            if horizon not in manifest.horizons or steps != model.manifest["horizons"][horizon.value]["steps"]:
+                raise KronosDatasetError(f"数据集与模型的 {horizon.value} 持有期步数不一致，无法回测")
+        need_shadow = self._is_cny_per_g_product(manifest.product_code)
+        if need_shadow and (manifest.buy_fee_rate, manifest.sell_fee_rate) != (
+            self._fee_rule.buy_fee_rate,
+            self._fee_rule.sell_fee_rate,
+        ):
+            raise KronosDatasetError("数据集费用与影子回测运行时费用不一致")
+
+        calibrated_epoch = model.calibrated_until.timestamp()
+        times = arrays["times"]
+        req_start_epoch = self._to_utc(request.start_time).timestamp() if request.start_time is not None else None
+        if req_start_epoch is not None and req_start_epoch <= calibrated_epoch:
+            raise KronosDatasetError("回测起始时间不得早于或等于模型校准结束时间，否则属于样本内回测")
+        start_epoch = max(calibrated_epoch, req_start_epoch) if req_start_epoch is not None else calibrated_epoch
+        end_epoch = self._to_utc(request.end_time).timestamp() if request.end_time is not None else float(times[-1])
+        oos = np.where((times > start_epoch) & (times <= end_epoch))[0]
+        if len(oos) < 2:
+            raise KronosDatasetError("样本外区间内没有足够的 K 线数据")
+        step = max(1, int(manifest.stride))
+        if step > 1 and len(oos) > 2:
+            decision_oos = oos[::step]
+            if decision_oos[-1] != oos[-1]:
+                decision_oos = np.append(decision_oos, oos[-1])
+        else:
+            decision_oos = oos
+
+        eval_idx_parts: list[np.ndarray] = [decision_oos] if need_shadow else []
+        eval_horizons: list[HoldingPeriod] = []
+        for horizon in model.horizons:
+            key = horizon.value
+            h_idx = arrays[f"idx_{key}"]
+            h_as_of = arrays["times"][h_idx]
+            h_end = arrays[f"label_end_{key}"]
+            keep = (h_as_of > start_epoch) & (h_end <= end_epoch)
+            if np.any(keep):
+                eval_idx_parts.append(h_idx[keep])
+                eval_horizons.append(horizon)
+
+        mapping: dict[HoldingPeriod, HoldingPeriod] = {}
+        if need_shadow:
+            trained = model.horizons
+            required = (HoldingPeriod.W1, HoldingPeriod.D1)
+            primary = HoldingPeriod.W1 if HoldingPeriod.W1 in trained else trained[0]
+            mapping = {h: (h if h in trained else primary) for h in required}
+        horizons_to_precompute = list(dict.fromkeys([*eval_horizons, *mapping.values()]))
+
+        precomputed_by_horizon: dict[HoldingPeriod, dict[int, float]] = {}
+        if eval_idx_parts and horizons_to_precompute:
+            infer_indices = np.unique(np.concatenate(eval_idx_parts))
+            eval_agent = self._resolve_eval_agent(model)
+            seed = int(model.manifest.get("seed", 42))
+            sample_count = int(model.manifest.get("sample_count", 8))
+            for horizon in horizons_to_precompute:
+                steps = manifest.horizon_steps.get(horizon.value) or self._builder.horizon_steps(horizon, manifest.freq)
+                rets = self._trainer.extract_returns(
+                    arrays,
+                    manifest,
+                    infer_indices,
+                    steps,
+                    agent=eval_agent,
+                    seed=seed,
+                    sample_count=sample_count,
                 )
-                timesfm_status = "OK"
-            except (RuntimeError, ValueError, OSError, ImportError) as exc:
-                timesfm_status = f"UNAVAILABLE:{type(exc).__name__}"
-        days = self._market.sessions(start, end)
-        result = self._replay(signals, days, request.execution, data["versions"], quotes)
-        stress = self._replay(signals, days, request.execution, data["versions"], quotes, double_cost=True)
-        report: dict[str, Any] = {
-            "run_id": manifest["run_id"],
-            "dataset_id": manifest["dataset_id"],
-            "validation_level": "V0" if proxy else "V1",
-            "prediction": {
-                "samples": len(samples),
-                "mae": float(np.mean(mae)) if mae else None,
-                "zero_shot_mae": float(np.mean(baseline_mae)) if baseline_mae else None,
-                "direction_accuracy": float(np.mean(correct)) if correct else None,
-                "calibration_samples": fit["sample_count"],
-                "calibration_eval_samples": len(calibration_errors),
-                "win_probability_brier": float(np.mean(calibration_errors)) if calibration_errors else None,
-                "lcb_coverage": float(np.mean(lcb_coverage)) if lcb_coverage else None,
-                "labeled_samples": len(mae),
-                "timesfm_mae": timesfm_mae,
-                "timesfm_status": timesfm_status,
-            },
-            "trading": result,
-            "double_cost_net_return": stress["net_return"],
-            "passed": bool(samples)
-            if proxy
-            else (
-                bool(fit.get("eligible"))
-                and manifest["eligible_candidate"]
-                and len(days) >= 60
-                and result["coverage"] >= 0.9
-                and result["round_trips"] >= 10
-                and result["net_return"] > 0
-                and stress["net_return"] >= 0
-                and result["risk_state"] == RiskState.NORMAL.value
-            ),
-        }
-        self._state.put("backtest", f"{manifest['run_id']}:{request.execution}", report, replace=True)
+                precomputed_by_horizon[horizon] = {
+                    int(idx): float(val) for idx, val in zip(infer_indices, rets, strict=True)
+                }
+
+        metrics: dict[str, KronosHorizonBacktestMetrics] = {}
+        for horizon in model.horizons:
+            item = self._evaluate_horizon(
+                model,
+                arrays,
+                horizon,
+                (start_epoch, end_epoch),
+                precomputed=precomputed_by_horizon.get(horizon, {}),
+            )
+            if item is not None:
+                metrics[horizon.value] = item
+
+        summary: BacktestSummary | None = None
+        mapped: dict[str, str] = {}
+        if need_shadow:
+            summary, mapped = self._shadow(
+                model,
+                arrays,
+                manifest,
+                oos,
+                decision_oos,
+                request,
+                mapping=mapping,
+                precomputed_by_horizon=precomputed_by_horizon,
+            )
         return KronosBacktestReport(
-            run_id=report["run_id"],
-            dataset_id=report["dataset_id"],
-            validation_level=report["validation_level"],
-            prediction=KronosPredictionMetrics.model_validate(report["prediction"]),
-            trading=KronosTradingMetrics.model_validate(report["trading"]),
-            double_cost_net_return=report["double_cost_net_return"],
-            passed=report["passed"],
+            run_id=run_id,
+            model_info=model.get_model_info(),
+            holdout_start_at=self._utc(max(start_epoch, float(times[oos[0]]))),
+            holdout_end_at=self._utc(float(times[oos[-1]])),
+            horizon_metrics=metrics,
+            mapped_horizons=mapped,
+            backtest_summary=summary,
         )

@@ -18,11 +18,11 @@ import {
   type WorkflowEdgeDefinition,
   type WorkflowNodeDefinition,
   type WorkflowNodeRuntime,
-  type WorkflowCanvasPipelineId,
+  type WorkflowPipelineId,
 } from "./types";
 
 interface WorkflowCanvasProps {
-  pipeline: WorkflowCanvasPipelineId;
+  pipeline: WorkflowPipelineId;
   nodeDefs: WorkflowNodeDefinition[];
   edgeDefs: WorkflowEdgeDefinition[];
   runtimes: Record<string, WorkflowNodeRuntime>;

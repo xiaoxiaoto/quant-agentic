@@ -4,6 +4,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { api } from "../api/client";
 import type {
   BacktestSummary,
+  KronosBacktestReport,
+  KronosExperimentRecord,
+  KronosExportReport,
+  KronosPrepareReport,
+  KronosStatusResponse,
+  KronosTrainReport,
   LightGBMSamplesReport,
   LightGBMTrainReport,
   LightGBMValidateReport,
@@ -23,7 +29,8 @@ import type {
 } from "../api/types";
 import { ResearchView } from "../components/ResearchView";
 import { ModelWorkflowStudio } from "../components/workflow/ModelWorkflowStudio";
-import { applyQlibResearchPreset, createInitialQlibParams } from "../components/workflow/types";
+import { applyQlibResearchPreset, createInitialQlibParams, extractNodeSummaryChips } from "../components/workflow/types";
+import { validateKronosNodeParams } from "../components/workflow/validation";
 
 // jsdom 不计算布局尺寸，轻量代理 ReactFlow 容器并直接渲染真实的自定义 WorkflowNodeCard
 vi.mock("@xyflow/react", () => ({
@@ -296,29 +303,588 @@ describe("ModelWorkflowStudio", () => {
     expect(onNotify).toHaveBeenCalledWith("ok", "TimesFM 3.0 工作流执行完成");
   });
 
-  it("Kronos 日频工作流将本次数据集与实验传给后续节点", async () => {
+  it("Kronos 多周期工作流将本次数据集与实验传给后续节点", async () => {
     vi.spyOn(api, "getTimesfmStatus").mockResolvedValue(MOCK_TIMESFM_STATUS);
     vi.spyOn(api, "listTimesfmExperiments").mockResolvedValue({ total: 0, experiments: [] });
-    vi.spyOn(api, "getKronosStatus").mockResolvedValue({ assets_ready: true, experiment_count: 1 });
-    vi.spyOn(api, "listKronosExperiments").mockResolvedValue({ total: 0, experiments: [] });
-    const dataset = "/data/kronos/datasets/current";
-    const experiment = { run_id: "kr_latest", experiment_name: "日频", dataset_dir: dataset };
-    const run = vi.spyOn(api, "runKronosNode")
-      .mockResolvedValueOnce({ manifest: { dataset_dir: dataset, days: ["2026-11-26"], coverage: { proxy: 1 } } })
-      .mockResolvedValueOnce({ experiment, sample_count: 42 })
-      .mockResolvedValueOnce({ validation_level: "V0", passed: true })
-      .mockResolvedValueOnce({ run_id: experiment.run_id, verified: true, output_model_dir: "/data/kronos/model" });
+    const kronosStatus: KronosStatusResponse = {
+      kronos_enabled: true,
+      predictor_backend: "kronos",
+      active_model_dir: null,
+      assets_ready: true,
+      dataset_dir: "/data/kronos_datasets",
+      experiment_dir: "/data/kronos_experiments",
+      experiment_count: 1,
+      latest_dataset: null,
+    };
+    vi.spyOn(api, "getKronosStatus").mockResolvedValue(kronosStatus);
+    const listSpy = vi.spyOn(api, "listKronosExperiments").mockResolvedValue({ total: 0, experiments: [] });
+    const dataset = "/data/kronos_datasets/current";
+    const experiment: KronosExperimentRecord = {
+      experiment_name: "多周期",
+      run_id: "kr_latest",
+      dataset_id: "kr_ds_001",
+      dataset_dir: dataset,
+      product_code: "SGE-Au99.99",
+      freq: "day",
+      train_mode: "calibration_only",
+      context_length: 64,
+      horizons: ["1d", "1w"],
+      holdout_ratio: 0.2,
+      holdout_start_at: "2026-09-01T00:00:00Z",
+      holdout_end_at: "2026-11-01T00:00:00Z",
+      oos_summary: {},
+      finetune_summary: {
+        enabled: false,
+        epochs: 0,
+        learning_rate: 0,
+        sample_count: 0,
+        best_val_loss: null,
+        checkpoint_saved: false,
+      },
+      staging_dir: "/data/kronos_experiments/kr_latest",
+      exported_model_dir: null,
+      created_at: "2026-11-27T08:00:00Z",
+    };
+    const prepareReport: KronosPrepareReport = {
+      manifest: {
+        dataset_id: "kr_ds_001",
+        dataset_dir: dataset,
+        product_code: "SGE-Au99.99",
+        freq: "day",
+        kline_source: null,
+        context_length: 64,
+        stride: 1,
+        horizons: ["1d", "1w"],
+        horizon_steps: { "1d": 1, "1w": 5 },
+        total_bars: 120,
+        sample_counts: { "1d": 42, "1w": 38 },
+        start_time: "2026-01-01T00:00:00Z",
+        end_time: "2026-11-01T00:00:00Z",
+        spread_pct: 0.002,
+        buy_fee_rate: 0,
+        sell_fee_rate: 0.004,
+        created_at: "2026-11-27T08:00:00Z",
+      },
+      written_files: 3,
+    };
+    const trainReport: KronosTrainReport = {
+      experiment,
+      sample_counts: { "1d": 42 },
+      walk_forward_folds: {},
+      trained_model_info: null,
+    };
+    const backtestReport: KronosBacktestReport = {
+      run_id: experiment.run_id,
+      model_info: {},
+      holdout_start_at: "2026-09-01T00:00:00Z",
+      holdout_end_at: "2026-11-01T00:00:00Z",
+      horizon_metrics: {},
+      mapped_horizons: {},
+      backtest_summary: null,
+    };
+    const exportReport: KronosExportReport = {
+      run_id: experiment.run_id,
+      output_model_dir: "/data/models/kronos/v1",
+      checksum_path: "/data/models/kronos/v1/SHA256SUMS",
+      files: {},
+      model_info: {},
+      verified: true,
+    };
+    const prepareSpy = vi.spyOn(api, "prepareKronos").mockResolvedValue(prepareReport);
+    const trainSpy = vi.spyOn(api, "trainKronos").mockResolvedValue(trainReport);
+    const backtestSpy = vi.spyOn(api, "backtestKronos").mockResolvedValue(backtestReport);
+    const exportSpy = vi.spyOn(api, "exportKronos").mockResolvedValue(exportReport);
 
     render(<ModelWorkflowStudio onNotify={vi.fn()} />);
-    fireEvent.click(screen.getByRole("tab", { name: "Kronos 积存金日频" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Kronos 多周期 K 线" }));
     await screen.findByText(/权重已就绪/);
+    expect(listSpy).toHaveBeenCalledWith(20, expect.any(AbortSignal));
     fireEvent.click(screen.getByRole("button", { name: "执行全部流程" }));
 
-    await waitFor(() => expect(run).toHaveBeenCalledTimes(4));
-    expect(run).toHaveBeenNthCalledWith(1, "prepare", {});
-    expect(run).toHaveBeenNthCalledWith(2, "train", expect.objectContaining({ dataset_dir: dataset }));
-    expect(run).toHaveBeenNthCalledWith(3, "backtest", { execution: "proxy", run_id: experiment.run_id, dataset_dir: dataset });
-    expect(run).toHaveBeenNthCalledWith(4, "export", { run_id: experiment.run_id });
+    await waitFor(() => expect(exportSpy).toHaveBeenCalledTimes(1));
+    expect(prepareSpy).toHaveBeenCalledWith({ product_code: "SGE-Au99.99", freq: "day", context_length: 64 });
+    expect(trainSpy).toHaveBeenCalledWith(expect.objectContaining({ dataset_dir: dataset }));
+    expect(backtestSpy).toHaveBeenCalledWith({
+      edge_threshold: 0.001,
+      use_lcb_gate: true,
+      run_id: experiment.run_id,
+      dataset_dir: dataset,
+    });
+    expect(exportSpy).toHaveBeenCalledWith({ run_id: experiment.run_id });
+  });
+
+  it("Kronos 节点参数非法或纯空格时在前端拦截执行并给出中文提示", async () => {
+    expect(
+      validateKronosNodeParams("prepare", {
+        prepare: { product_code: "SGE-Au99.99", freq: "day", context_length: 12.5 },
+        train: { train_mode: "calibration_only", n_splits: 3, holdout_ratio: 0.2 },
+        backtest: { edge_threshold: 0.001, use_lcb_gate: true },
+        export: {},
+      })
+    ).toBe("上下文窗口必须为 16 到 512 之间的整数");
+    expect(
+      validateKronosNodeParams("train", {
+        prepare: { product_code: "SGE-Au99.99", freq: "day", context_length: 64 },
+        train: { train_mode: "calibration_only", n_splits: 11, holdout_ratio: 0.2 },
+        backtest: { edge_threshold: 0.001, use_lcb_gate: true },
+        export: {},
+      })
+    ).toBe("滚动验证折数必须为 1 到 10 之间的整数");
+    expect(
+      validateKronosNodeParams("train", {
+        prepare: { product_code: "SGE-Au99.99", freq: "day", context_length: 64 },
+        train: { train_mode: "calibration_only", n_splits: 3, holdout_ratio: 0.5 },
+        backtest: { edge_threshold: 0.001, use_lcb_gate: true },
+        export: {},
+      })
+    ).toBe("样本外留出比例必须在 [0, 0.5) 范围内");
+    expect(
+      validateKronosNodeParams("backtest", {
+        prepare: { product_code: "SGE-Au99.99", freq: "day", context_length: 64 },
+        train: { train_mode: "calibration_only", n_splits: 3, holdout_ratio: 0.2 },
+        backtest: { edge_threshold: undefined, use_lcb_gate: true },
+        export: {},
+      })
+    ).toBe("开仓净收益门槛必须为有效数值");
+    expect(
+      validateKronosNodeParams("export", {
+        prepare: { product_code: "SGE-Au99.99", freq: "day", context_length: 64 },
+        train: { train_mode: "calibration_only", n_splits: 3, holdout_ratio: 0.2 },
+        backtest: { edge_threshold: 0.001, use_lcb_gate: true },
+        export: { output_model_dir: "   " },
+      })
+    ).toBe("模型导出目录不能为空或纯空格");
+
+    vi.spyOn(api, "getTimesfmStatus").mockResolvedValue(MOCK_TIMESFM_STATUS);
+    vi.spyOn(api, "listTimesfmExperiments").mockResolvedValue({ total: 0, experiments: [] });
+    vi.spyOn(api, "getKronosStatus").mockResolvedValue({
+      kronos_enabled: true,
+      predictor_backend: "kronos",
+      active_model_dir: null,
+      assets_ready: true,
+      dataset_dir: "/tmp/kronos/datasets",
+      experiment_dir: "/tmp/kronos/experiments",
+      experiment_count: 0,
+      latest_dataset: null,
+    });
+    vi.spyOn(api, "listKronosExperiments").mockResolvedValue({ total: 0, experiments: [] });
+    const prepareSpy = vi.spyOn(api, "prepareKronos");
+    const trainSpy = vi.spyOn(api, "trainKronos");
+    const onNotify = vi.fn();
+
+    render(<ModelWorkflowStudio onNotify={onNotify} />);
+    fireEvent.click(screen.getByRole("tab", { name: "Kronos 多周期 K 线" }));
+    await screen.findByText(/权重已就绪/);
+
+    const contextInput = screen.getByLabelText("上下文窗口（K 线根数）");
+    fireEvent.change(contextInput, { target: { value: "8" } });
+    expect((screen.getByRole("button", { name: /执行此节点/ }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "运行数据准备" }));
+    expect(prepareSpy).not.toHaveBeenCalled();
+    expect(onNotify).toHaveBeenCalledWith("error", "上下文窗口必须为 16 到 512 之间的整数");
+
+    fireEvent.change(contextInput, { target: { value: "64" } });
+    fireEvent.click(screen.getByText("模型训练"));
+    const expNameInput = screen.getByLabelText("实验名称");
+    fireEvent.change(expNameInput, { target: { value: "   " } });
+    fireEvent.click(screen.getByRole("button", { name: "执行全部流程" }));
+    expect(prepareSpy).not.toHaveBeenCalled();
+    expect(trainSpy).not.toHaveBeenCalled();
+    expect(onNotify).toHaveBeenCalledWith("error", "节点「模型训练」参数无效：实验名称不能为空或纯空格");
+  });
+
+  it("Kronos 切换标的/周期并修改数值参数后传递完整载荷，且正确渲染 backtest_summary 与芯片", async () => {
+    vi.spyOn(api, "getTimesfmStatus").mockResolvedValue(MOCK_TIMESFM_STATUS);
+    vi.spyOn(api, "listTimesfmExperiments").mockResolvedValue({ total: 0, experiments: [] });
+    vi.spyOn(api, "getKronosStatus").mockResolvedValue({
+      kronos_enabled: true,
+      predictor_backend: "kronos",
+      active_model_dir: null,
+      assets_ready: true,
+      dataset_dir: "/data/kronos_datasets",
+      experiment_dir: "/data/kronos_experiments",
+      experiment_count: 0,
+      latest_dataset: null,
+    });
+    vi.spyOn(api, "listKronosExperiments").mockResolvedValue({ total: 0, experiments: [] });
+
+    const datasetDir = "/data/kronos_datasets/xau_m60";
+    const backtestSummary: BacktestSummary = {
+      product_code: "WG-XAUUSD",
+      quote_count: 180,
+      shadow_report: {
+        initial_cash: 100000,
+        final_equity: 104560,
+        total_return_pct: 0.0456,
+        annualized_return_pct: 0.18,
+        max_drawdown_pct: 0.015,
+        sharpe_ratio: 1.65,
+        total_trades: 9,
+        win_rate: 0.67,
+        total_fees_cny: 18,
+        summary: "ok",
+      },
+      baseline_report: {
+        metrics: [],
+        best_strategy: "DCA",
+        summary: "ok",
+      },
+      excess_return_vs_buy_and_hold: 0.021,
+      excess_return_vs_dca: 0.019,
+    };
+    const experiment: KronosExperimentRecord = {
+      experiment_name: "gold_m60_exp",
+      run_id: "kr_m60_001",
+      dataset_id: "kr_ds_m60",
+      dataset_dir: datasetDir,
+      product_code: "WG-XAUUSD",
+      freq: "m60",
+      train_mode: "backbone_finetune",
+      context_length: 128,
+      horizons: ["1d", "1w"],
+      holdout_ratio: 0.25,
+      holdout_start_at: "2026-09-01T00:00:00Z",
+      holdout_end_at: "2026-11-01T00:00:00Z",
+      oos_summary: {},
+      finetune_summary: {
+        enabled: true,
+        epochs: 2,
+        learning_rate: 0.0001,
+        sample_count: 60,
+        best_val_loss: 0.012,
+        checkpoint_saved: true,
+      },
+      staging_dir: "/data/kronos_experiments/kr_m60_001",
+      exported_model_dir: null,
+      created_at: "2026-11-27T08:00:00Z",
+    };
+    const prepareReport: KronosPrepareReport = {
+      manifest: {
+        dataset_id: "kr_ds_m60",
+        dataset_dir: datasetDir,
+        product_code: "WG-XAUUSD",
+        freq: "m60",
+        kline_source: null,
+        context_length: 128,
+        stride: 1,
+        horizons: ["1d", "1w"],
+        horizon_steps: { "1d": 24, "1w": 120 },
+        total_bars: 240,
+        sample_counts: { "1d": 60, "1w": 40 },
+        start_time: "2026-01-01T00:00:00Z",
+        end_time: "2026-11-01T00:00:00Z",
+        spread_pct: 0.002,
+        buy_fee_rate: 0,
+        sell_fee_rate: 0.004,
+        created_at: "2026-11-27T08:00:00Z",
+      },
+      written_files: 3,
+    };
+    const trainReport: KronosTrainReport = {
+      experiment,
+      sample_counts: { "1d": 60, "1w": 40 },
+      walk_forward_folds: {},
+      trained_model_info: null,
+    };
+    const backtestReport: KronosBacktestReport = {
+      run_id: experiment.run_id,
+      model_info: {},
+      holdout_start_at: "2026-09-01T00:00:00Z",
+      holdout_end_at: "2026-11-01T00:00:00Z",
+      horizon_metrics: {},
+      mapped_horizons: {},
+      backtest_summary: backtestSummary,
+    };
+    const exportReport: KronosExportReport = {
+      run_id: experiment.run_id,
+      output_model_dir: "/data/models/kronos/custom",
+      checksum_path: "/data/models/kronos/custom/SHA256SUMS",
+      files: {},
+      model_info: {},
+      verified: true,
+    };
+
+    expect(extractNodeSummaryChips("kronos", "backtest", backtestReport)).toEqual([
+      { label: "净收益 4.56%", tone: "cyan" },
+    ]);
+    expect(
+      extractNodeSummaryChips("kronos", "backtest", { ...backtestReport, backtest_summary: null })
+    ).toEqual([]);
+    expect(
+      extractNodeSummaryChips("kronos", "backtest", {
+        ...backtestReport,
+        backtest_summary: null,
+        horizon_metrics: {
+          "1d": {
+            horizon: "1d",
+            sample_count: 32,
+            mae: 0.0085,
+            directional_accuracy: 0.625,
+            brier_score: 0.21,
+            lcb_coverage: 0.88,
+            ic: 0.123,
+            rank_ic: 0.145,
+            mean_predicted_return: 0.004,
+            mean_actual_return: 0.003,
+          },
+        },
+      })
+    ).toEqual([
+      { label: "MAE 0.85%", tone: "gold" },
+      { label: "方向 62.5%", tone: "emerald" },
+    ]);
+    expect(extractNodeSummaryChips("kronos", "export", exportReport)).toEqual([
+      { label: "校验通过", tone: "emerald" },
+    ]);
+    expect(
+      extractNodeSummaryChips("kronos", "export", { ...exportReport, verified: false })
+    ).toEqual([{ label: "校验未通过", tone: "rose" }]);
+
+    const prepareSpy = vi.spyOn(api, "prepareKronos").mockResolvedValue(prepareReport);
+    const trainSpy = vi.spyOn(api, "trainKronos").mockResolvedValue(trainReport);
+    const backtestSpy = vi.spyOn(api, "backtestKronos").mockResolvedValue(backtestReport);
+    const exportSpy = vi.spyOn(api, "exportKronos").mockResolvedValue(exportReport);
+    const onNotify = vi.fn();
+
+    render(<ModelWorkflowStudio onNotify={onNotify} />);
+    fireEvent.click(screen.getByRole("tab", { name: "Kronos 多周期 K 线" }));
+    await screen.findByText(/权重已就绪/);
+
+    fireEvent.change(screen.getByLabelText("标的编码"), { target: { value: "WG-XAUUSD" } });
+    fireEvent.change(screen.getByLabelText("K 线周期"), { target: { value: "m60" } });
+    fireEvent.change(screen.getByLabelText("上下文窗口（K 线根数）"), { target: { value: "128" } });
+
+    fireEvent.click(screen.getByText("模型训练"));
+    fireEvent.change(screen.getByLabelText("实验名称"), { target: { value: "  gold_m60_exp  " } });
+    fireEvent.change(screen.getByLabelText("训练模式"), { target: { value: "backbone_finetune" } });
+    fireEvent.change(screen.getByLabelText("滚动验证折数"), { target: { value: "4" } });
+    fireEvent.change(screen.getByLabelText("留出比例"), { target: { value: "0.25" } });
+
+    fireEvent.click(screen.getByText("样本外回测"));
+    fireEvent.change(screen.getByLabelText("开仓净收益门槛"), { target: { value: "0.0025" } });
+
+    fireEvent.click(screen.getByText("模型导出"));
+    fireEvent.change(screen.getByLabelText("模型目录（留空自动生成）"), {
+      target: { value: "  /data/models/kronos/custom  " },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "执行全部流程" }));
+    await waitFor(() => expect(exportSpy).toHaveBeenCalledTimes(1));
+
+    expect(prepareSpy).toHaveBeenCalledWith({
+      product_code: "WG-XAUUSD",
+      freq: "m60",
+      context_length: 128,
+    });
+    expect(trainSpy).toHaveBeenCalledWith({
+      dataset_dir: datasetDir,
+      experiment_name: "gold_m60_exp",
+      train_mode: "backbone_finetune",
+      n_splits: 4,
+      holdout_ratio: 0.25,
+    });
+    expect(backtestSpy).toHaveBeenCalledWith({
+      edge_threshold: 0.0025,
+      use_lcb_gate: true,
+      run_id: experiment.run_id,
+      dataset_dir: datasetDir,
+    });
+    expect(exportSpy).toHaveBeenCalledWith({
+      run_id: experiment.run_id,
+      output_model_dir: "/data/models/kronos/custom",
+    });
+    expect(onNotify).toHaveBeenCalledWith("ok", "Kronos 工作流执行完成");
+
+    expect(screen.getByText("240 K线")).toBeTruthy();
+    expect(screen.getByText("m60")).toBeTruthy();
+    expect(screen.getByText("100 样本")).toBeTruthy();
+    expect(screen.getByText("净收益 4.56%")).toBeTruthy();
+    expect(screen.getByText("校验通过")).toBeTruthy();
+
+    fireEvent.click(screen.getByText("样本外回测"));
+    expect(screen.getByText(/主流程影子净收益 4\.56% · 成交 9 笔/)).toBeTruthy();
+  });
+
+  it("Kronos 缺少前置依赖或上游节点失败时中止后续执行并展示错误提示", async () => {
+    vi.spyOn(api, "getTimesfmStatus").mockResolvedValue(MOCK_TIMESFM_STATUS);
+    vi.spyOn(api, "listTimesfmExperiments").mockResolvedValue({ total: 0, experiments: [] });
+    vi.spyOn(api, "getKronosStatus").mockResolvedValue({
+      kronos_enabled: true,
+      predictor_backend: "kronos",
+      active_model_dir: null,
+      assets_ready: true,
+      dataset_dir: "/data/kronos_datasets",
+      experiment_dir: "/data/kronos_experiments",
+      experiment_count: 0,
+      latest_dataset: null,
+    });
+    vi.spyOn(api, "listKronosExperiments").mockResolvedValue({ total: 0, experiments: [] });
+
+    const prepareSpy = vi.spyOn(api, "prepareKronos").mockResolvedValue({
+      manifest: {
+        dataset_id: "kr_ds_err",
+        dataset_dir: "/data/kronos_datasets/err",
+        product_code: "SGE-Au99.99",
+        freq: "day",
+        kline_source: null,
+        context_length: 64,
+        stride: 1,
+        horizons: ["1d"],
+        horizon_steps: { "1d": 1 },
+        total_bars: 100,
+        sample_counts: { "1d": 30 },
+        start_time: "2026-01-01T00:00:00Z",
+        end_time: "2026-11-01T00:00:00Z",
+        spread_pct: 0.002,
+        buy_fee_rate: 0,
+        sell_fee_rate: 0.004,
+        created_at: "2026-11-27T08:00:00Z",
+      },
+      written_files: 2,
+    });
+    const trainSpy = vi.spyOn(api, "trainKronos").mockRejectedValue(new Error("Kronos 训练任务冲突"));
+    const backtestSpy = vi.spyOn(api, "backtestKronos");
+    const exportSpy = vi.spyOn(api, "exportKronos");
+    const onNotify = vi.fn();
+
+    render(<ModelWorkflowStudio onNotify={onNotify} />);
+    fireEvent.click(screen.getByRole("tab", { name: "Kronos 多周期 K 线" }));
+    await screen.findByText(/权重已就绪/);
+
+    fireEvent.click(screen.getByText("模型训练"));
+    fireEvent.click(screen.getByRole("button", { name: /执行此节点/ }));
+    await waitFor(() => {
+      expect(onNotify).toHaveBeenCalledWith("error", "请先准备数据集或载入历史实验");
+    });
+    expect(screen.getByRole("alert").textContent).toContain("请先准备数据集或载入历史实验");
+    expect(trainSpy).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByText("样本外回测"));
+    fireEvent.click(screen.getByRole("button", { name: /执行此节点/ }));
+    await waitFor(() => {
+      expect(onNotify).toHaveBeenCalledWith("error", "请先训练模型或载入历史实验");
+    });
+    expect(backtestSpy).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "执行全部流程" }));
+    await waitFor(() => {
+      expect(onNotify).toHaveBeenCalledWith("error", "Kronos 训练任务冲突");
+    });
+    expect(prepareSpy).toHaveBeenCalledTimes(1);
+    expect(trainSpy).toHaveBeenCalledTimes(1);
+    expect(backtestSpy).not.toHaveBeenCalled();
+    expect(exportSpy).not.toHaveBeenCalled();
+
+    expect(screen.getByRole("alert").textContent).toContain("Kronos 训练任务冲突");
+  });
+
+  it("Kronos 载入历史实验后自动切换回测节点并带入 run_id 与 dataset_dir 执行下游", async () => {
+    vi.spyOn(api, "getTimesfmStatus").mockResolvedValue(MOCK_TIMESFM_STATUS);
+    vi.spyOn(api, "listTimesfmExperiments").mockResolvedValue({ total: 0, experiments: [] });
+    vi.spyOn(api, "getKronosStatus").mockResolvedValue({
+      kronos_enabled: true,
+      predictor_backend: "kronos",
+      active_model_dir: null,
+      assets_ready: true,
+      dataset_dir: "/data/kronos_datasets",
+      experiment_dir: "/data/kronos_experiments",
+      experiment_count: 1,
+      latest_dataset: null,
+    });
+    const historyExp: KronosExperimentRecord = {
+      experiment_name: "hist_daily_exp",
+      run_id: "kr_hist_001",
+      dataset_id: "kr_ds_hist",
+      dataset_dir: "/data/kronos_datasets/hist_001",
+      product_code: "SGE-Au99.99",
+      freq: "day",
+      train_mode: "calibration_only",
+      context_length: 64,
+      horizons: ["1d"],
+      holdout_ratio: 0.2,
+      holdout_start_at: "2026-09-01T00:00:00Z",
+      holdout_end_at: "2026-11-01T00:00:00Z",
+      oos_summary: {},
+      finetune_summary: {
+        enabled: false,
+        epochs: 0,
+        learning_rate: 0,
+        sample_count: 0,
+        best_val_loss: null,
+        checkpoint_saved: false,
+      },
+      staging_dir: "/data/kronos_experiments/kr_hist_001",
+      exported_model_dir: null,
+      created_at: "2026-11-26T08:00:00Z",
+    };
+    vi.spyOn(api, "listKronosExperiments").mockResolvedValue({
+      total: 1,
+      experiments: [historyExp],
+    });
+    const backtestSpy = vi.spyOn(api, "backtestKronos").mockResolvedValue({
+      run_id: historyExp.run_id,
+      model_info: {},
+      holdout_start_at: "2026-09-01T00:00:00Z",
+      holdout_end_at: "2026-11-01T00:00:00Z",
+      horizon_metrics: {},
+      mapped_horizons: {},
+      backtest_summary: {
+        product_code: "SGE-Au99.99",
+        quote_count: 120,
+        shadow_report: {
+          initial_cash: 100000,
+          final_equity: 98750,
+          total_return_pct: -0.0125,
+          annualized_return_pct: -0.05,
+          max_drawdown_pct: 0.025,
+          sharpe_ratio: -0.4,
+          total_trades: 4,
+          win_rate: 0.25,
+          total_fees_cny: 12,
+          summary: "ok",
+        },
+        baseline_report: {
+          metrics: [],
+          best_strategy: "DCA",
+          summary: "ok",
+        },
+        excess_return_vs_buy_and_hold: -0.01,
+        excess_return_vs_dca: -0.008,
+      },
+    });
+    const exportSpy = vi.spyOn(api, "exportKronos").mockResolvedValue({
+      run_id: historyExp.run_id,
+      output_model_dir: "/data/models/kronos/hist_v1",
+      checksum_path: "/data/models/kronos/hist_v1/SHA256SUMS",
+      files: {},
+      model_info: {},
+      verified: true,
+    });
+
+    render(<ModelWorkflowStudio onNotify={vi.fn()} />);
+    fireEvent.click(screen.getByRole("tab", { name: "Kronos 多周期 K 线" }));
+    await screen.findByText("实验 1");
+
+    fireEvent.click(screen.getByRole("button", { name: /历史实验记录（Kronos）/ }));
+    fireEvent.click(screen.getByRole("button", { name: /载入下游/ }));
+    expect(screen.getByText(/继承实验/)).toBeTruthy();
+    expect(screen.getByLabelText("开仓净收益门槛")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /执行此节点/ }));
+    await waitFor(() => expect(backtestSpy).toHaveBeenCalledTimes(1));
+    expect(backtestSpy).toHaveBeenCalledWith({
+      edge_threshold: 0.001,
+      use_lcb_gate: true,
+      run_id: "kr_hist_001",
+      dataset_dir: "/data/kronos_datasets/hist_001",
+    });
+    expect(await screen.findByText("净收益 -1.25%")).toBeTruthy();
+    expect(await screen.findByText(/主流程影子净收益 -1\.25% · 成交 4 笔/)).toBeTruthy();
+
+    fireEvent.click(screen.getByText("模型导出"));
+    fireEvent.click(screen.getByRole("button", { name: /执行此节点/ }));
+    await waitFor(() => expect(exportSpy).toHaveBeenCalledTimes(1));
+    expect(exportSpy).toHaveBeenCalledWith({ run_id: "kr_hist_001" });
   });
 
   it("上游节点报错时立即中止后续节点执行并展示错误提示", async () => {

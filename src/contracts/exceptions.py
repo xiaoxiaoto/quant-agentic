@@ -19,3 +19,11 @@ class TimesFMDatasetError(ValueError):
 
 class TimesFMTrainingError(RuntimeError):
     """TimesFM 推理特征提取、微调或融合头训练失败时抛出的领域异常。"""
+
+
+class KronosDatasetError(ValueError):
+    """Kronos 数据集无效、样本不足、回测窗口越界或参数校验失败时抛出的领域异常。"""
+
+
+class KronosTrainingError(RuntimeError):
+    """Kronos 依赖不可用、模型加载、推理或微调失败时抛出的领域异常。"""

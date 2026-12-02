@@ -9,6 +9,18 @@ import type {
   JDHoldingsSnapshot,
   KLineBar,
   KLineInterval,
+  KronosBacktestReport,
+  KronosBacktestRequest,
+  KronosExperimentListResponse,
+  KronosExportReport,
+  KronosExportRequest,
+  KronosForecastRequest,
+  KronosForecastResponse,
+  KronosPrepareReport,
+  KronosPrepareRequest,
+  KronosStatusResponse,
+  KronosTrainReport,
+  KronosTrainRequest,
   LightGBMBacktestRequest,
   LightGBMSamplesReport,
   LightGBMSamplesRequest,
@@ -77,16 +89,6 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  getKronosStatus: (signal?: AbortSignal) =>
-    request<{ assets_ready: boolean; experiment_count: number }>("/api/v1/kronos/status", { signal }),
-  listKronosExperiments: (signal?: AbortSignal) =>
-    request<{ total: number; experiments: import("./types").KronosExperiment[] }>("/api/v1/kronos/experiments", {
-      signal,
-    }),
-  runKronosNode: (node: import("./types").KronosNode, payload: Record<string, unknown>) =>
-    request<import("./types").KronosNodeReport>(`/api/v1/kronos/${node}`, {
-      method: "POST", body: JSON.stringify(payload),
-    }),
   getLiveStatus: (signal?: AbortSignal) => request<LiveStatusResponse>("/api/v1/live/status", { signal }),
   runLiveStep: (payload?: { product_code?: string; trade_grams?: number; reference_product_code?: string }) =>
     request<LiveStepResult>("/api/v1/live/step", {
@@ -266,4 +268,35 @@ export const api = {
     }),
   listQlibExperiments: (limit = 20, signal?: AbortSignal) =>
     request<QlibExperimentListResponse>(`/api/v1/qlib/experiments?limit=${limit}`, { signal }),
+
+  // Kronos 多周期 K 线研究与训练工作流
+  getKronosStatus: (signal?: AbortSignal) => request<KronosStatusResponse>("/api/v1/kronos/status", { signal }),
+  prepareKronos: (payload: KronosPrepareRequest) =>
+    request<KronosPrepareReport>("/api/v1/kronos/prepare", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  trainKronos: (payload: KronosTrainRequest) =>
+    request<KronosTrainReport>("/api/v1/kronos/train", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  backtestKronos: (payload: KronosBacktestRequest) =>
+    request<KronosBacktestReport>("/api/v1/kronos/backtest", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  exportKronos: (payload: KronosExportRequest) =>
+    request<KronosExportReport>("/api/v1/kronos/export", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  forecastKronosKlines: (payload: KronosForecastRequest, signal?: AbortSignal) =>
+    request<KronosForecastResponse>("/api/v1/kronos/forecast", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal,
+    }),
+  listKronosExperiments: (limit = 20, signal?: AbortSignal) =>
+    request<KronosExperimentListResponse>(`/api/v1/kronos/experiments?limit=${limit}`, { signal }),
 };

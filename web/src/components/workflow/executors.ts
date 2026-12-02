@@ -1,5 +1,10 @@
 import { api } from "../../api/client";
 import type {
+  KronosBacktestRequest,
+  KronosExportRequest,
+  KronosPrepareReport,
+  KronosTrainReport,
+  KronosTrainRequest,
   LightGBMSamplesReport,
   LightGBMTrainReport,
   QlibExportReport,
@@ -10,6 +15,7 @@ import type {
 } from "../../api/types";
 import {
   QLIB_MODEL_FREQS,
+  type KronosNodeParamsMap,
   type LightGBMNodeParamsMap,
   type QlibNodeParamsMap,
   type TimesFMNodeParamsMap,
@@ -30,12 +36,14 @@ export interface WorkflowParamsByPipeline {
   timesfm: TimesFMNodeParamsMap;
   qlib: QlibNodeParamsMap;
   lightgbm: LightGBMNodeParamsMap;
+  kronos: KronosNodeParamsMap;
 }
 
 export interface WorkflowRuntimesByPipeline {
   timesfm: Record<string, WorkflowNodeRuntime>;
   qlib: Record<string, WorkflowNodeRuntime>;
   lightgbm: Record<string, WorkflowNodeRuntime>;
+  kronos: Record<string, WorkflowNodeRuntime>;
 }
 
 async function executeTimesFMNode(
@@ -206,6 +214,70 @@ async function executeLightGBMNode(
   return undefined;
 }
 
+async function executeKronosNode(
+  nodeId: string,
+  kParams: KronosNodeParamsMap,
+  kRuntimes: Record<string, WorkflowNodeRuntime>,
+  overrides?: WorkflowNodeOverrides
+): Promise<unknown> {
+  if (nodeId === "prepare") {
+    return api.prepareKronos({ ...kParams.prepare });
+  }
+  if (nodeId === "train") {
+    const prepareOut = kRuntimes.prepare?.output as KronosPrepareReport | null;
+    const datasetDir =
+      overrides?.dataset_dir ?? kParams.train.dataset_dir ?? prepareOut?.manifest.dataset_dir;
+    if (!datasetDir) {
+      throw new Error("请先准备数据集或载入历史实验");
+    }
+    const experimentName = kParams.train.experiment_name?.trim();
+    const payload: KronosTrainRequest = {
+      ...kParams.train,
+      dataset_dir: datasetDir,
+    };
+    if (experimentName) {
+      payload.experiment_name = experimentName;
+    } else {
+      delete payload.experiment_name;
+    }
+    return api.trainKronos(payload);
+  }
+  if (nodeId === "backtest") {
+    const trainOut = kRuntimes.train?.output as KronosTrainReport | null;
+    const runId = overrides?.run_id ?? kParams.backtest.run_id ?? trainOut?.experiment.run_id;
+    const datasetDir =
+      overrides?.dataset_dir ?? kParams.backtest.dataset_dir ?? trainOut?.experiment.dataset_dir;
+    if (!runId) {
+      throw new Error("请先训练模型或载入历史实验");
+    }
+    const payload: KronosBacktestRequest = {
+      ...kParams.backtest,
+      run_id: runId,
+      ...(datasetDir ? { dataset_dir: datasetDir } : {}),
+    };
+    return api.backtestKronos(payload);
+  }
+  if (nodeId === "export") {
+    const trainOut = kRuntimes.train?.output as KronosTrainReport | null;
+    const runId = overrides?.run_id ?? kParams.export.run_id ?? trainOut?.experiment.run_id;
+    if (!runId) {
+      throw new Error("请先训练模型或载入历史实验");
+    }
+    const outputModelDir = kParams.export.output_model_dir?.trim();
+    const payload: KronosExportRequest = {
+      ...kParams.export,
+      run_id: runId,
+    };
+    if (outputModelDir) {
+      payload.output_model_dir = outputModelDir;
+    } else {
+      delete payload.output_model_dir;
+    }
+    return api.exportKronos(payload);
+  }
+  return undefined;
+}
+
 export async function executeWorkflowNode(args: {
   pipeline: WorkflowPipelineId;
   nodeId: string;
@@ -219,6 +291,9 @@ export async function executeWorkflowNode(args: {
   }
   if (pipeline === "qlib") {
     return executeQlibNode(nodeId, params.qlib, runtimes.qlib, overrides);
+  }
+  if (pipeline === "kronos") {
+    return executeKronosNode(nodeId, params.kronos, runtimes.kronos, overrides);
   }
   return executeLightGBMNode(nodeId, params.lightgbm, runtimes.lightgbm, overrides);
 }

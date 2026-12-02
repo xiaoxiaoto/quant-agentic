@@ -85,6 +85,27 @@ class Settings(AppSettings, ServerSettings, TradingSettings, ModelSettings, JDSe
             return self.resolved_data_dir / "timesfm_experiments"
         return self.resolve_project_path(self.timesfm_experiment_dir)
 
+    @property
+    def resolved_kronos_model_dir(self) -> Path | None:
+        """返回锚定后的 Kronos 推理模型产物目录。"""
+        if not self.kronos_model_dir:
+            return None
+        return self.resolve_project_path(self.kronos_model_dir)
+
+    @property
+    def resolved_kronos_dataset_dir(self) -> Path:
+        """返回锚定后的 Kronos 数据集根目录，默认跟随 resolved_data_dir。"""
+        if self.kronos_dataset_dir == "data/kronos_datasets":
+            return self.resolved_data_dir / "kronos_datasets"
+        return self.resolve_project_path(self.kronos_dataset_dir)
+
+    @property
+    def resolved_kronos_experiment_dir(self) -> Path:
+        """返回锚定后的 Kronos 实验记录目录，默认跟随 resolved_data_dir。"""
+        if self.kronos_experiment_dir == "data/kronos_experiments":
+            return self.resolved_data_dir / "kronos_experiments"
+        return self.resolve_project_path(self.kronos_experiment_dir)
+
     def resolve_project_path(self, raw_path: str) -> Path:
         """将相对配置路径锚定到项目根目录，绝对路径原样返回。"""
         path = Path(raw_path)

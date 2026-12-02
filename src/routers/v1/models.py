@@ -47,6 +47,7 @@ def model_status(
             "is_calibrated": False,
         },
         "timesfm": runtime.timesfm.get_model_info(),
+        "kronos": runtime.kronos.get_model_info(),
         "news_llm": {
             "enabled": runtime.news_agent is not None,
             "model": runtime.settings.openai_model,
@@ -55,6 +56,7 @@ def model_status(
         "news_sync": runtime.news_sync.status(),
         "qlib": runtime.qlib_research.get_status().model_dump(mode="json"),
         "timesfm_pipeline": runtime.timesfm_pipeline.get_status().model_dump(mode="json"),
+        "kronos_pipeline": runtime.kronos_pipeline.get_status().model_dump(mode="json"),
     }
 
 

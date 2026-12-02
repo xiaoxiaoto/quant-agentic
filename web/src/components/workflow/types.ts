@@ -1,6 +1,14 @@
 import type {
   BacktestSummary,
   HoldingPeriod,
+  KronosBacktestReport,
+  KronosBacktestRequest,
+  KronosExportReport,
+  KronosExportRequest,
+  KronosPrepareReport,
+  KronosPrepareRequest,
+  KronosTrainReport,
+  KronosTrainRequest,
   LightGBMBacktestRequest,
   LightGBMSamplesReport,
   LightGBMSamplesRequest,
@@ -29,14 +37,14 @@ import type {
   TimesFMTrainRequest,
 } from "../../api/types";
 
-export type WorkflowPipelineId = "timesfm" | "qlib" | "lightgbm";
-export type WorkflowCanvasPipelineId = WorkflowPipelineId | "kronos";
+export type WorkflowPipelineId = "timesfm" | "qlib" | "lightgbm" | "kronos";
 export type WorkflowNodeStatus = "idle" | "running" | "success" | "error" | "skipped";
 
 export type TimesFMNodeId = "prepare" | "train" | "backtest" | "export";
 export type QlibNodeId = "export" | "factors" | "train" | "backtest" | "signal";
 export type LightGBMNodeId = "samples" | "validate" | "train" | "backtest";
-export type WorkflowNodeId = TimesFMNodeId | QlibNodeId | LightGBMNodeId;
+export type KronosNodeId = "prepare" | "train" | "backtest" | "export";
+export type WorkflowNodeId = TimesFMNodeId | QlibNodeId | LightGBMNodeId | KronosNodeId;
 
 export type WorkflowNodeIconKey =
   | "database"
@@ -48,7 +56,7 @@ export type WorkflowNodeIconKey =
 
 export interface WorkflowNodeDefinition {
   id: string;
-  pipeline: WorkflowCanvasPipelineId;
+  pipeline: WorkflowPipelineId;
   title: string;
   subtitle: string;
   endpoint: string;
@@ -95,6 +103,13 @@ export interface LightGBMNodeParamsMap {
   validate: LightGBMValidateRequest;
   train: LightGBMTrainRequest;
   backtest: LightGBMBacktestRequest;
+}
+
+export interface KronosNodeParamsMap {
+  prepare: KronosPrepareRequest;
+  train: KronosTrainRequest;
+  backtest: KronosBacktestRequest;
+  export: KronosExportRequest;
 }
 
 export interface SummaryChip {
@@ -287,6 +302,63 @@ export const LIGHTGBM_EDGE_DEFS: WorkflowEdgeDefinition[] = [
   { id: "lgb-e1", source: "samples", target: "validate", label: "samples_path" },
   { id: "lgb-e2", source: "validate", target: "train", label: "samples_path" },
   { id: "lgb-e3", source: "train", target: "backtest", label: "model_dir" },
+];
+
+export const KRONOS_NODE_DEFS: WorkflowNodeDefinition[] = [
+  {
+    id: "prepare",
+    pipeline: "kronos",
+    title: "数据准备",
+    subtitle: "多周期 K 线 PIT 数据",
+    endpoint: "POST /kronos/prepare",
+    icon: "database",
+    position: { x: 20, y: 120 },
+    hasInput: false,
+    hasOutput: true,
+    upstreamIds: [],
+  },
+  {
+    id: "train",
+    pipeline: "kronos",
+    title: "模型训练",
+    subtitle: "收益校准 / 主干微调",
+    endpoint: "POST /kronos/train",
+    icon: "cpu",
+    position: { x: 320, y: 120 },
+    hasInput: true,
+    hasOutput: true,
+    upstreamIds: ["prepare"],
+  },
+  {
+    id: "backtest",
+    pipeline: "kronos",
+    title: "样本外回测",
+    subtitle: "主流程样本外回测",
+    endpoint: "POST /kronos/backtest",
+    icon: "activity",
+    position: { x: 620, y: 120 },
+    hasInput: true,
+    hasOutput: true,
+    upstreamIds: ["train"],
+  },
+  {
+    id: "export",
+    pipeline: "kronos",
+    title: "模型导出",
+    subtitle: "不可变包 + SHA-256",
+    endpoint: "POST /kronos/export",
+    icon: "package",
+    position: { x: 920, y: 120 },
+    hasInput: true,
+    hasOutput: false,
+    upstreamIds: ["train"],
+  },
+];
+
+export const KRONOS_EDGE_DEFS: WorkflowEdgeDefinition[] = [
+  { id: "kronos-e1", source: "prepare", target: "train", label: "dataset_dir" },
+  { id: "kronos-e2", source: "train", target: "backtest", label: "run_id" },
+  { id: "kronos-e3", source: "backtest", target: "export", label: "run_id" },
 ];
 
 export const DEFAULT_TRAINING_TARGET = "SGE-Au99.99";
@@ -584,6 +656,26 @@ export function createInitialLightGBMParams(): LightGBMNodeParamsMap {
   };
 }
 
+export function createInitialKronosParams(): KronosNodeParamsMap {
+  return {
+    prepare: {
+      product_code: DEFAULT_TRAINING_TARGET,
+      freq: "day",
+      context_length: 64,
+    },
+    train: {
+      train_mode: "calibration_only",
+      n_splits: 3,
+      holdout_ratio: 0.2,
+    },
+    backtest: {
+      edge_threshold: 0.001,
+      use_lcb_gate: true,
+    },
+    export: {},
+  };
+}
+
 export function createInitialNodeRuntime(): WorkflowNodeRuntime {
   return {
     enabled: true,
@@ -596,27 +688,51 @@ export function createInitialNodeRuntime(): WorkflowNodeRuntime {
 }
 
 export function extractNodeSummaryChips(
-  pipeline: WorkflowCanvasPipelineId,
+  pipeline: WorkflowPipelineId,
   nodeId: string,
   output: unknown
 ): SummaryChip[] {
   if (!output) return [];
 
   if (pipeline === "kronos") {
-    const report = output as {
-      manifest?: { days: string[] };
-      sample_count?: number;
-      validation_level?: string;
-      passed?: boolean;
-      verified?: boolean;
-    };
-    if (report.manifest) return [{ label: `${report.manifest.days.length} 交易日`, tone: "cyan" }];
-    if (typeof report.sample_count === "number") return [{ label: `${report.sample_count} 样本`, tone: "gold" }];
-    if (report.validation_level) return [
-      { label: report.validation_level, tone: "cyan" },
-      { label: report.passed ? "通过" : "待验证" },
-    ];
-    return report.verified ? [{ label: "校验通过", tone: "cyan" }] : [];
+    if (nodeId === "prepare") {
+      const report = output as KronosPrepareReport;
+      return [
+        { label: `${report.manifest.total_bars} K线`, tone: "cyan" },
+        { label: report.manifest.freq, tone: "gold" },
+      ];
+    }
+    if (nodeId === "train") {
+      const report = output as KronosTrainReport;
+      const total = Object.values(report.sample_counts).reduce((a, b) => a + b, 0);
+      return [{ label: `${total} 样本`, tone: "gold" }];
+    }
+    if (nodeId === "backtest") {
+      const report = output as KronosBacktestReport;
+      const firstMetric = Object.values(report.horizon_metrics ?? {})[0];
+      const chips: SummaryChip[] = [];
+      if (firstMetric) {
+        chips.push({ label: `MAE ${(firstMetric.mae * 100).toFixed(2)}%`, tone: "gold" });
+        chips.push({ label: `方向 ${(firstMetric.directional_accuracy * 100).toFixed(1)}%`, tone: "emerald" });
+      }
+      if (report.backtest_summary) {
+        const pct = (report.backtest_summary.shadow_report.total_return_pct * 100).toFixed(2);
+        chips.push({ label: `净收益 ${pct}%`, tone: "cyan" });
+      }
+      return chips;
+    }
+    if (nodeId === "export") {
+      const report = output as KronosExportReport;
+      if (typeof report.verified === "boolean") {
+        return [
+          {
+            label: report.verified ? "校验通过" : "校验未通过",
+            tone: report.verified ? "emerald" : "rose",
+          },
+        ];
+      }
+      return [];
+    }
   }
 
   if (pipeline === "timesfm") {

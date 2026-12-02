@@ -72,9 +72,6 @@ def mark_executed(
     payload: AlertExecuteRequest | None = None,
 ) -> AlertPayload:
     """用户标记已在银行官方界面完成实际成交；提供成交价与克重时同步登记影子账本。"""
-    alert = runtime.alerts.get_alert(alert_id)
-    if alert is not None and alert.decision_id.startswith("kronos-live-"):
-        raise HTTPException(400, "Kronos 成交需提交银行订单号及实际成交时间，请使用 Kronos 实盘成交入口")
     try:
         if payload is not None:
             return runtime.live.mark_executed(

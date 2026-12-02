@@ -1,6 +1,5 @@
 """机器学习与大模型推理运行配置。"""
 
-from datetime import time
 from typing import Literal
 
 from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
@@ -11,7 +10,7 @@ class ModelSettings(BaseSettings):
     """数值预测模型、时序基础模型与新闻风险大模型配置。"""
 
     lightgbm_model_dir: str | None = None
-    predictor_backend: Literal["auto", "lightgbm", "qlib", "timesfm", "heuristic"] = "auto"
+    predictor_backend: Literal["auto", "lightgbm", "qlib", "timesfm", "kronos", "heuristic"] = "auto"
     qlib_enabled: bool = False
     qlib_provider_uri: str = "data/qlib_data"
     qlib_external_provider_uri: str | None = None
@@ -30,16 +29,15 @@ class ModelSettings(BaseSettings):
     timesfm_dataset_dir: str = "data/timesfm_datasets"
     timesfm_experiment_dir: str = "data/timesfm_experiments"
 
+    kronos_enabled: bool = False
+    kronos_model_name: str = Field(default="NeoQuasar/Kronos-small", min_length=1)
+    kronos_model_revision: str = "901c26c1332695a2a8f243eb2f37243a37bea320"
+    kronos_tokenizer_revision: str = "0e0117387f39004a9016484a186a908917e22426"
+    kronos_device: Literal["auto", "cpu", "mps", "cuda"] = "auto"
+    kronos_context_length: int = Field(default=512, ge=32, le=512)
     kronos_model_dir: str | None = None
-    kronos_device: Literal["cpu", "mps", "cuda"] = "cpu"
-    kronos_shadow_enabled: bool = False
-    kronos_synthetic_enabled: bool = False
-    kronos_live_enabled: bool = False
-    kronos_live_account: str | None = None
-    kronos_live_grams: float = Field(default=1.0, gt=0, allow_inf_nan=False)
-    kronos_freeze: time = time(16, 30)
-    kronos_execution_start: time = time(10)
-    kronos_execution_end: time = time(10, 15)
+    kronos_dataset_dir: str = "data/kronos_datasets"
+    kronos_experiment_dir: str = "data/kronos_experiments"
 
     openai_base_url: str = Field(
         default="https://api.openai.com/v1",
@@ -73,7 +71,6 @@ class ModelSettings(BaseSettings):
         "qlib_macro_csv_dir",
         "timesfm_model_dir",
         "kronos_model_dir",
-        "kronos_live_account",
         mode="before",
     )
     @classmethod
