@@ -34,10 +34,12 @@ class DecisionEngine:
         cooldown_seconds: float = 0.0,
         use_lcb_gate: bool = True,
         max_spread_pct: float = 0.01,
+        exit_threshold: float = -0.005,
     ) -> None:
         self._fee_rule: FeeRule | None = fee_rule
         self._calculator = CostCalculator(fee_rule)
         self._edge_th: float = edge_threshold
+        self._exit_th: float = exit_threshold
         self._calendar: SessionCalendar = calendar or SessionCalendar()
         self._news_engine: NewsRiskEngine = news_engine or NewsRiskEngine()
         self._fusion: MultiWindowFusion = fusion_engine or MultiWindowFusion()
@@ -56,10 +58,11 @@ class DecisionEngine:
         self,
         *,
         edge_threshold: float | None = None,
+        exit_threshold: float | None = None,
         use_lcb_gate: bool | None = None,
         apply_news_risk: bool = False,
     ) -> Self:
-        """派生回测专用决策引擎，支持独立控制开仓门槛、LCB 门禁与实时新闻风控隔离。"""
+        """派生回测专用决策引擎，支持独立控制开仓门槛、平仓阈值、LCB 门禁与实时新闻风控隔离。"""
         return type(self)(
             edge_threshold=self._edge_th if edge_threshold is None else edge_threshold,
             calendar=self._calendar,
@@ -69,6 +72,7 @@ class DecisionEngine:
             cooldown_seconds=self._cooldown_seconds,
             use_lcb_gate=self._use_lcb_gate if use_lcb_gate is None else use_lcb_gate,
             max_spread_pct=self._max_spread_pct,
+            exit_threshold=self._exit_th if exit_threshold is None else exit_threshold,
         )
 
     def is_in_cooldown(self, as_of: datetime, last_signal_at: datetime | None) -> bool:
@@ -165,7 +169,7 @@ class DecisionEngine:
                 target_inv = account.gold_total_g + delta_g
                 metric_tag = "LCB" if self._use_lcb_gate else "EXPECTED"
                 reasons.append(f"EDGE_EXCEEDS_THRESHOLD_{metric_tag}_{entry_metric:.4f}")
-        elif account.gold_available_g > 0 and primary_pred.expected_net_return < -0.005:
+        elif account.gold_available_g > 0 and primary_pred.expected_net_return < self._exit_th:
             # 退出条件：持有持仓且预期显著恶化时触发平仓
             action = DecisionAction.SELL
             delta_g = -account.gold_available_g

@@ -427,6 +427,14 @@ class TrainingPipelineService:
         n_splits: int = 3,
         confidence_level: float = 0.9,
         num_boost_round: int = 80,
+        learning_rate: float = 0.05,
+        max_depth: int = -1,
+        num_leaves: int = 7,
+        min_data_in_leaf: int = 5,
+        reg_alpha: float = 0.0,
+        reg_lambda: float = 0.0,
+        feature_fraction: float = 1.0,
+        bagging_fraction: float = 1.0,
     ) -> tuple[dict[str, list[WalkForwardFoldReport]], dict[str, dict[str, float]]]:
         """执行扩张窗口时间滚动（Walk-Forward）样本外验证，自动清除跨分割点标签。"""
         grouped: dict[HoldingPeriod, list[TrainingSample]] = {}
@@ -464,6 +472,14 @@ class TrainingPipelineService:
                                 tmp_dir,
                                 confidence_level=confidence_level,
                                 num_boost_round=num_boost_round,
+                                learning_rate=learning_rate,
+                                max_depth=max_depth,
+                                num_leaves=num_leaves,
+                                min_data_in_leaf=min_data_in_leaf,
+                                reg_alpha=reg_alpha,
+                                reg_lambda=reg_lambda,
+                                feature_fraction=feature_fraction,
+                                bagging_fraction=bagging_fraction,
                             )
                     except ValueError:
                         continue
@@ -522,6 +538,14 @@ class TrainingPipelineService:
         horizons: list[HoldingPeriod] | None = None,
         n_splits: int = 3,
         num_boost_round: int = 80,
+        learning_rate: float = 0.05,
+        max_depth: int = -1,
+        num_leaves: int = 7,
+        min_data_in_leaf: int = 5,
+        reg_alpha: float = 0.0,
+        reg_lambda: float = 0.0,
+        feature_fraction: float = 1.0,
+        bagging_fraction: float = 1.0,
         confidence_level: float = 0.9,
         export_samples_path: str | None = None,
         output_model_dir: str | None = None,
@@ -547,6 +571,14 @@ class TrainingPipelineService:
             n_splits=n_splits,
             confidence_level=confidence_level,
             num_boost_round=num_boost_round,
+            learning_rate=learning_rate,
+            max_depth=max_depth,
+            num_leaves=num_leaves,
+            min_data_in_leaf=min_data_in_leaf,
+            reg_alpha=reg_alpha,
+            reg_lambda=reg_lambda,
+            feature_fraction=feature_fraction,
+            bagging_fraction=bagging_fraction,
         )
 
         trained_info: dict[str, object] | None = None
@@ -559,6 +591,14 @@ class TrainingPipelineService:
                 output_model_dir,
                 confidence_level=confidence_level,
                 num_boost_round=num_boost_round,
+                learning_rate=learning_rate,
+                max_depth=max_depth,
+                num_leaves=num_leaves,
+                min_data_in_leaf=min_data_in_leaf,
+                reg_alpha=reg_alpha,
+                reg_lambda=reg_lambda,
+                feature_fraction=feature_fraction,
+                bagging_fraction=bagging_fraction,
             )
             trained_info = agent.get_model_info()
             model_dir_str = str(Path(output_model_dir))
@@ -614,6 +654,14 @@ class TrainingPipelineService:
         horizons: list[HoldingPeriod] | None = None,
         n_splits: int = 3,
         num_boost_round: int = 80,
+        learning_rate: float = 0.05,
+        max_depth: int = -1,
+        num_leaves: int = 7,
+        min_data_in_leaf: int = 5,
+        reg_alpha: float = 0.0,
+        reg_lambda: float = 0.0,
+        feature_fraction: float = 1.0,
+        bagging_fraction: float = 1.0,
         confidence_level: float = 0.9,
         exclude_synthetic: bool = True,
     ) -> LightGBMValidateReport:
@@ -635,6 +683,14 @@ class TrainingPipelineService:
             n_splits=n_splits,
             confidence_level=confidence_level,
             num_boost_round=num_boost_round,
+            learning_rate=learning_rate,
+            max_depth=max_depth,
+            num_leaves=num_leaves,
+            min_data_in_leaf=min_data_in_leaf,
+            reg_alpha=reg_alpha,
+            reg_lambda=reg_lambda,
+            feature_fraction=feature_fraction,
+            bagging_fraction=bagging_fraction,
         )
         if not oos_summary:
             raise ValueError(
@@ -659,6 +715,14 @@ class TrainingPipelineService:
         spread_pct: float = 0.002,
         horizons: list[HoldingPeriod] | None = None,
         num_boost_round: int = 80,
+        learning_rate: float = 0.05,
+        max_depth: int = -1,
+        num_leaves: int = 7,
+        min_data_in_leaf: int = 5,
+        reg_alpha: float = 0.0,
+        reg_lambda: float = 0.0,
+        feature_fraction: float = 1.0,
+        bagging_fraction: float = 1.0,
         confidence_level: float = 0.9,
         output_model_dir: str | Path,
         exclude_synthetic: bool = True,
@@ -681,6 +745,14 @@ class TrainingPipelineService:
             output_model_dir,
             confidence_level=confidence_level,
             num_boost_round=num_boost_round,
+            learning_rate=learning_rate,
+            max_depth=max_depth,
+            num_leaves=num_leaves,
+            min_data_in_leaf=min_data_in_leaf,
+            reg_alpha=reg_alpha,
+            reg_lambda=reg_lambda,
+            feature_fraction=feature_fraction,
+            bagging_fraction=bagging_fraction,
         )
         return LightGBMTrainReport(
             product_code=effective_code,

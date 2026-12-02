@@ -16,6 +16,7 @@ from src.contracts.domains.kronos import (
     KronosExperimentRecord,
     KronosFinetuneSummary,
 )
+from src.contracts.enums.trading import HoldingPeriod
 from src.contracts.exceptions import KronosDatasetError
 from src.contracts.schemas.kronos import KronosTrainReport, KronosTrainRequest
 from src.contracts.schemas.model import WalkForwardFoldReport
@@ -145,7 +146,14 @@ class KronosTrainer:
         eval_agent = self._create_isolated_agent(None)
 
         if request.train_mode == "backbone_finetune":
-            primary_horizon = horizons[0]
+            if request.finetune_horizon is not None:
+                if request.finetune_horizon not in horizons:
+                    raise KronosDatasetError(
+                        f"主干微调目标持有期 {request.finetune_horizon.value} 不在本次训练持有期列表中"
+                    )
+                primary_horizon = request.finetune_horizon
+            else:
+                primary_horizon = HoldingPeriod.W1 if HoldingPeriod.W1 in horizons else horizons[0]
             steps = manifest.horizon_steps[primary_horizon.value]
             h_idx = arrays[f"idx_{primary_horizon.value}"]
             h_end = arrays[f"label_end_{primary_horizon.value}"]
@@ -175,25 +183,24 @@ class KronosTrainer:
                 raise KronosDatasetError("微调样本不足，无法划分训练集与验证集")
             finetune_cutoff_epoch = float(ft_val_end[-1])
             checkpoint_dir = staging_dir / "checkpoint"
-            ft_count, best_loss = eval_agent.finetune(
+            finetune_summary = eval_agent.finetune(
                 train_samples,
                 val_samples,
                 output=checkpoint_dir,
                 pred_steps=steps,
                 epochs=request.finetune_epochs,
                 lr=request.finetune_lr,
+                batch_size=request.finetune_batch_size,
+                weight_decay=request.finetune_weight_decay,
+                grad_clip=request.finetune_grad_clip,
                 seed=request.seed,
-            )
-            saved = checkpoint_dir.is_dir() and (checkpoint_dir / "model.safetensors").is_file()
-            finetune_summary = KronosFinetuneSummary(
-                enabled=True,
-                epochs=request.finetune_epochs,
-                learning_rate=request.finetune_lr,
-                sample_count=ft_count,
-                best_val_loss=best_loss,
-                checkpoint_saved=saved,
-            )
-            if saved:
+                use_lora=request.use_lora,
+                lora_rank=request.lora_rank,
+                lora_alpha=request.lora_alpha,
+                lora_dropout=request.lora_dropout,
+                lora_target_modules=request.lora_target_modules,
+            ).model_copy(update={"finetune_horizon": primary_horizon})
+            if finetune_summary.checkpoint_saved:
                 checkpoint_relpath = "checkpoint"
                 eval_agent = self._create_isolated_agent(checkpoint_dir)
 

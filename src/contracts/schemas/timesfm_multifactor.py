@@ -1,5 +1,7 @@
 """TimesFM 多因子数据准备、训练、回测与导出接口契约。"""
 
+from typing import Annotated
+
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from src.contracts.domains.benchmark import BacktestSummary
@@ -78,15 +80,38 @@ class TimesFMTrainRequest(BaseModel):
     )
     n_splits: int = Field(default=3, ge=1, le=10, description="滚动验证折数")
     holdout_ratio: float = Field(default=0.2, ge=0.0, lt=0.5, allow_inf_nan=False, description="样本外留出比例")
-    num_boost_round: int = Field(default=80, ge=10, le=500, description="迭代轮数")
+    num_boost_round: int = Field(default=40, ge=10, le=500, description="迭代轮数")
+    lgb_learning_rate: float = Field(default=0.05, gt=0.0, le=1.0, allow_inf_nan=False, description="LightGBM 学习率")
+    lgb_max_depth: int = Field(default=5, ge=-1, le=16, description="LightGBM 最大树深（-1 表示不限制）")
+    lgb_num_leaves: int = Field(default=15, ge=2, le=63, description="LightGBM 最大叶节点数")
+    lgb_min_data_in_leaf: int = Field(default=5, ge=1, le=200, description="LightGBM 叶节点最小样本数")
+    lgb_reg_alpha: float = Field(default=0.0, ge=0.0, allow_inf_nan=False, description="LightGBM L1 正则系数")
+    lgb_reg_lambda: float = Field(default=0.0, ge=0.0, allow_inf_nan=False, description="LightGBM L2 正则系数")
+    lgb_feature_fraction: float = Field(
+        default=1.0, gt=0.0, le=1.0, allow_inf_nan=False, description="LightGBM 特征采样比例"
+    )
+    lgb_bagging_fraction: float = Field(
+        default=1.0, gt=0.0, le=1.0, allow_inf_nan=False, description="LightGBM 样本采样比例"
+    )
+    ridge_alpha: float = Field(default=100.0, gt=0.0, allow_inf_nan=False, description="岭回归 L2 正则系数")
     confidence_level: float = Field(default=0.9, gt=0.5, lt=1.0, allow_inf_nan=False, description="收益下界置信度")
     batch_size: int = Field(default=16, ge=1, le=64, description="推理批大小")
     max_samples: int | None = Field(default=None, ge=100, description="每持仓周期最大训练样本数（均匀抽样）")
     use_covariates: bool = Field(default=True, description="是否启用协变量条件预测")
-    finetune_epochs: int = Field(default=1, ge=1, le=20, description="微调轮数")
+    finetune_epochs: int = Field(default=3, ge=1, le=20, description="微调轮数")
     finetune_lr: float = Field(default=1e-4, gt=0.0, allow_inf_nan=False, description="微调学习率")
     finetune_batch_size: int = Field(default=4, ge=1, le=32, description="微调批大小")
     unfreeze_last_layers: int = Field(default=0, ge=0, le=8, description="解冻末尾层数")
+    finetune_weight_decay: float = Field(
+        default=0.01, ge=0.0, le=1.0, allow_inf_nan=False, description="主干微调权重衰减"
+    )
+    use_lora: bool = Field(default=False, description="是否启用 LoRA 低秩微调")
+    lora_rank: int = Field(default=16, ge=1, le=128, description="LoRA 秩（r）")
+    lora_alpha: float = Field(default=32.0, gt=0.0, le=512.0, allow_inf_nan=False, description="LoRA 缩放系数（alpha）")
+    lora_dropout: float = Field(default=0.05, ge=0.0, lt=1.0, allow_inf_nan=False, description="LoRA Dropout 比例")
+    lora_target_modules: list[Annotated[str, Field(min_length=1)]] | None = Field(
+        default=None, min_length=1, description="可选 LoRA 目标线性层名称，留空默认匹配注意力投影层"
+    )
     output_model_dir: str | None = Field(default=None, min_length=1, description="模型导出目录（可选）")
 
 

@@ -7,9 +7,11 @@ import { parseFiniteNumber } from "./validation";
 export function HorizonMultiSelect({
   selected,
   onChange,
+  options = ALL_HOLDING_PERIODS,
 }: {
   selected: HoldingPeriod[];
   onChange: (next: HoldingPeriod[]) => void;
+  options?: HoldingPeriod[];
 }) {
   const toggle = (period: HoldingPeriod) => {
     if (selected.includes(period)) {
@@ -21,7 +23,7 @@ export function HorizonMultiSelect({
   };
   return (
     <div className="mt-1 flex flex-wrap gap-1.5">
-      {ALL_HOLDING_PERIODS.map((period) => {
+      {options.map((period) => {
         const active = selected.includes(period);
         return (
           <button
@@ -65,6 +67,7 @@ export function NumericInputField({
   min,
   max,
   step,
+  placeholder,
   className = "block",
 }: {
   label: string;
@@ -73,6 +76,7 @@ export function NumericInputField({
   min?: number;
   max?: number;
   step?: string | number;
+  placeholder?: string;
   className?: string;
 }) {
   const [draft, setDraft] = useState(value !== undefined && Number.isFinite(value) ? String(value) : "");
@@ -93,12 +97,69 @@ export function NumericInputField({
         min={min}
         max={max}
         step={step}
+        placeholder={placeholder}
         value={draft}
         onChange={(e) => {
           const raw = e.target.value;
           setDraft(raw);
           const parsed = parseFiniteNumber(raw);
           lastValueRef.current = parsed;
+          onChange(parsed);
+        }}
+        className="field mt-1 w-full px-2.5 py-1.5"
+      />
+    </label>
+  );
+}
+
+function formatCommaList(items: string[] | undefined): string {
+  return (items ?? []).join(",");
+}
+
+function parseCommaList(raw: string): string[] | undefined {
+  const items = raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return items.length > 0 ? items : undefined;
+}
+
+export function CommaListInputField({
+  label,
+  value,
+  onChange,
+  placeholder,
+  className = "block",
+}: {
+  label: string;
+  value: string[] | undefined;
+  onChange: (next: string[] | undefined) => void;
+  placeholder?: string;
+  className?: string;
+}) {
+  const [draft, setDraft] = useState(() => formatCommaList(value));
+  const lastSyncedRef = useRef(formatCommaList(value));
+
+  useEffect(() => {
+    const formatted = formatCommaList(value);
+    if (formatted !== lastSyncedRef.current) {
+      lastSyncedRef.current = formatted;
+      setDraft(formatted);
+    }
+  }, [value]);
+
+  return (
+    <label className={className}>
+      <span className="text-slate-400">{label}</span>
+      <input
+        type="text"
+        value={draft}
+        placeholder={placeholder}
+        onChange={(e) => {
+          const raw = e.target.value;
+          setDraft(raw);
+          const parsed = parseCommaList(raw);
+          lastSyncedRef.current = formatCommaList(parsed);
           onChange(parsed);
         }}
         className="field mt-1 w-full px-2.5 py-1.5"

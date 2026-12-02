@@ -394,6 +394,14 @@ export interface LightGBMValidateRequest {
   horizons?: HoldingPeriod[];
   n_splits?: number;
   num_boost_round?: number;
+  learning_rate?: number;
+  max_depth?: number;
+  num_leaves?: number;
+  min_data_in_leaf?: number;
+  reg_alpha?: number;
+  reg_lambda?: number;
+  feature_fraction?: number;
+  bagging_fraction?: number;
   confidence_level?: number;
   exclude_synthetic?: boolean;
 }
@@ -415,6 +423,14 @@ export interface LightGBMTrainRequest {
   spread_pct?: number;
   horizons?: HoldingPeriod[];
   num_boost_round?: number;
+  learning_rate?: number;
+  max_depth?: number;
+  num_leaves?: number;
+  min_data_in_leaf?: number;
+  reg_alpha?: number;
+  reg_lambda?: number;
+  feature_fraction?: number;
+  bagging_fraction?: number;
   confidence_level?: number;
   output_model_dir?: string;
   exclude_synthetic?: boolean;
@@ -456,7 +472,7 @@ export interface KLineBar {
 // TimesFM 3.0 多因子研究与训练工作流契约
 // ============================================================================
 
-export type HoldingPeriod = "1h" | "4h" | "1d" | "1w";
+export type HoldingPeriod = "1h" | "4h" | "1d" | "3d" | "1w" | "2w" | "1m";
 export type TimesFMSourceMode = "quotes" | "reference" | "kline";
 export type TimesFMFreq = "1h" | "day";
 export type TimesFMFactorPreset = "gold_multifactor" | "gold_ohlcv_multifactor";
@@ -489,6 +505,10 @@ export interface TimesFMDatasetManifest {
 
 export interface TimesFMFinetuneSummary {
   enabled: boolean;
+  use_lora?: boolean;
+  lora_rank?: number | null;
+  lora_alpha?: number | null;
+  lora_adapted_layers?: number;
   epochs: number;
   learning_rate: number;
   unfreeze_last_layers: number;
@@ -574,6 +594,15 @@ export interface TimesFMTrainRequest {
   n_splits?: number;
   holdout_ratio?: number;
   num_boost_round?: number;
+  lgb_learning_rate?: number;
+  lgb_max_depth?: number;
+  lgb_num_leaves?: number;
+  lgb_min_data_in_leaf?: number;
+  lgb_reg_alpha?: number;
+  lgb_reg_lambda?: number;
+  lgb_feature_fraction?: number;
+  lgb_bagging_fraction?: number;
+  ridge_alpha?: number;
   confidence_level?: number;
   batch_size?: number;
   max_samples?: number;
@@ -582,6 +611,12 @@ export interface TimesFMTrainRequest {
   finetune_lr?: number;
   finetune_batch_size?: number;
   unfreeze_last_layers?: number;
+  finetune_weight_decay?: number;
+  use_lora?: boolean;
+  lora_rank?: number;
+  lora_alpha?: number;
+  lora_dropout?: number;
+  lora_target_modules?: string[];
   output_model_dir?: string;
 }
 
@@ -813,10 +848,15 @@ export interface QlibTrainRequest {
   use_robust_zscore?: boolean;
   n_splits?: number;
   num_boost_round?: number;
+  lgb_learning_rate?: number;
   lgb_max_depth?: number;
   lgb_num_leaves?: number;
+  lgb_min_data_in_leaf?: number;
   lgb_reg_alpha?: number;
   lgb_reg_lambda?: number;
+  lgb_feature_fraction?: number;
+  lgb_bagging_fraction?: number;
+  ridge_alpha?: number;
   confidence_level?: number;
   spread_pct?: number;
   output_model_dir?: string;
@@ -849,6 +889,16 @@ export interface QlibBacktestRequest {
   use_robust_zscore?: boolean;
   n_splits?: number;
   num_boost_round?: number;
+  lgb_learning_rate?: number;
+  lgb_max_depth?: number;
+  lgb_num_leaves?: number;
+  lgb_min_data_in_leaf?: number;
+  lgb_reg_alpha?: number;
+  lgb_reg_lambda?: number;
+  lgb_feature_fraction?: number;
+  lgb_bagging_fraction?: number;
+  ridge_alpha?: number;
+  confidence_level?: number;
   buy_thresh?: number;
   sell_thresh?: number;
   use_lcb_gate?: boolean;
@@ -942,6 +992,13 @@ export interface KronosDatasetManifest {
 
 export interface KronosFinetuneSummary {
   enabled: boolean;
+  finetune_horizon?: HoldingPeriod | null;
+  use_lora?: boolean;
+  lora_rank?: number | null;
+  lora_alpha?: number | null;
+  lora_adapted_layers?: number;
+  trainable_params?: number;
+  total_params?: number;
   epochs: number;
   learning_rate: number;
   sample_count: number;
@@ -954,6 +1011,9 @@ export interface KronosHorizonBacktestMetrics {
   sample_count: number;
   mae: number;
   directional_accuracy: number;
+  gross_directional_accuracy?: number | null;
+  positive_pred_rate?: number | null;
+  positive_actual_rate?: number | null;
   brier_score: number;
   lcb_coverage: number;
   ic: number | null;
@@ -1023,7 +1083,16 @@ export interface KronosTrainRequest {
   seed?: number;
   sample_count?: number;
   finetune_epochs?: number;
+  finetune_horizon?: HoldingPeriod | null;
   finetune_lr?: number;
+  finetune_batch_size?: number;
+  finetune_weight_decay?: number;
+  finetune_grad_clip?: number;
+  use_lora?: boolean;
+  lora_rank?: number;
+  lora_alpha?: number;
+  lora_dropout?: number;
+  lora_target_modules?: string[];
   output_model_dir?: string;
 }
 
@@ -1042,6 +1111,7 @@ export interface KronosBacktestRequest {
   trade_grams_per_order?: number;
   dca_step_interval?: number;
   edge_threshold?: number;
+  exit_threshold?: number;
   use_lcb_gate?: boolean;
   apply_news_risk?: boolean;
   start_time?: string | null;

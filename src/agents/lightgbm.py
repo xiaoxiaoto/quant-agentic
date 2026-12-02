@@ -152,10 +152,32 @@ class LightGBMAgent:
         output_dir: str | Path,
         confidence_level: float = 0.9,
         num_boost_round: int = 80,
+        *,
+        learning_rate: float = 0.05,
+        max_depth: int = -1,
+        num_leaves: int = 7,
+        min_data_in_leaf: int = 5,
+        reg_alpha: float = 0.0,
+        reg_lambda: float = 0.0,
+        feature_fraction: float = 1.0,
+        bagging_fraction: float = 1.0,
     ) -> LightGBMAgent:
         """按时间保留后 25% 校准，并剔除跨越分割点的训练标签。"""
         if not 0.5 < confidence_level < 1 or num_boost_round < 1:
             raise ValueError("置信水平或训练轮数无效")
+        if not math.isfinite(learning_rate) or not 0.0 < learning_rate <= 1.0:
+            raise ValueError("学习率必须在 (0, 1] 范围内")
+        if max_depth < -1 or num_leaves < 2 or min_data_in_leaf < 1:
+            raise ValueError("树深、叶节点数或叶节点最小样本数无效")
+        if not math.isfinite(reg_alpha) or reg_alpha < 0.0 or not math.isfinite(reg_lambda) or reg_lambda < 0.0:
+            raise ValueError("正则系数必须为非负有限数")
+        if (
+            not math.isfinite(feature_fraction)
+            or not 0.0 < feature_fraction <= 1.0
+            or not math.isfinite(bagging_fraction)
+            or not 0.0 < bagging_fraction <= 1.0
+        ):
+            raise ValueError("特征采样比例与样本采样比例必须在 (0, 1] 范围内")
         grouped: dict[HoldingPeriod, list[TrainingSample]] = {}
         source = samples[0].source if samples else None
         for sample in samples:
@@ -192,9 +214,15 @@ class LightGBMAgent:
                 "seed": 42,
                 "deterministic": True,
                 "force_col_wise": True,
-                "num_leaves": 7,
-                "min_data_in_leaf": 5,
-                "learning_rate": 0.05,
+                "max_depth": max_depth,
+                "num_leaves": num_leaves,
+                "min_data_in_leaf": min_data_in_leaf,
+                "learning_rate": learning_rate,
+                "lambda_l1": reg_alpha,
+                "lambda_l2": reg_lambda,
+                "feature_fraction": feature_fraction,
+                "bagging_fraction": bagging_fraction,
+                "bagging_freq": 1 if bagging_fraction < 1.0 else 0,
             }
             regressor = lgb.train(
                 {**parameters, "objective": "regression"},

@@ -9,7 +9,13 @@ import type {
   TimesFMTrainMode,
   TimesFMTrainRequest,
 } from "../../api/types";
-import { HorizonMultiSelect, LinkedBadge, NumericInputField, TargetSymbolSelect } from "./WorkflowFormFields";
+import {
+  CommaListInputField,
+  HorizonMultiSelect,
+  LinkedBadge,
+  NumericInputField,
+  TargetSymbolSelect,
+} from "./WorkflowFormFields";
 import { generateVersionedModelDir, type TimesFMNodeParamsMap } from "./types";
 
 interface TimesFMParamFormProps {
@@ -161,47 +167,10 @@ export function TimesFMParamForm({ nodeId, params, linkedHints, onUpdate }: Time
             <option value="ridge">岭回归 (ridge)</option>
           </select>
         </label>
-        <NumericInputField
-          label="滚动验证折数"
-          min={1}
-          max={10}
-          value={p.n_splits}
-          onChange={(n_splits) => onUpdate("train", { n_splits })}
-        />
-        <NumericInputField
-          label="样本外留出比例"
-          step="0.05"
-          min={0}
-          max={0.45}
-          value={p.holdout_ratio}
-          onChange={(holdout_ratio) => onUpdate("train", { holdout_ratio })}
-        />
-        <NumericInputField
-          label="迭代轮数"
-          min={10}
-          max={500}
-          value={p.num_boost_round}
-          onChange={(num_boost_round) => onUpdate("train", { num_boost_round })}
-        />
-        <NumericInputField
-          label="推理批大小"
-          min={1}
-          max={64}
-          value={p.batch_size}
-          onChange={(batch_size) => onUpdate("train", { batch_size })}
-        />
-        <label className="col-span-2 inline-flex items-center gap-2 text-slate-300">
-          <input
-            type="checkbox"
-            checked={p.use_covariates ?? true}
-            onChange={(e) => onUpdate("train", { use_covariates: e.target.checked })}
-            className="accent-amber-400"
-          />
-          启用协变量条件预测
-        </label>
 
         {p.train_mode === "backbone_finetune" && (
-          <>
+          <div className="col-span-2 grid grid-cols-2 gap-3 rounded-lg border border-amber-400/25 bg-amber-400/[0.04] p-2.5">
+            <div className="col-span-2 text-[11px] font-medium text-amber-200">主干微调与 LoRA 参数</div>
             <NumericInputField
               label="微调轮数"
               min={1}
@@ -229,8 +198,183 @@ export function TimesFMParamForm({ nodeId, params, linkedHints, onUpdate }: Time
               value={p.unfreeze_last_layers}
               onChange={(unfreeze_last_layers) => onUpdate("train", { unfreeze_last_layers })}
             />
-          </>
+            <NumericInputField
+              label="微调权重衰减"
+              step="0.005"
+              min={0}
+              max={1}
+              value={p.finetune_weight_decay}
+              onChange={(finetune_weight_decay) => onUpdate("train", { finetune_weight_decay })}
+            />
+            <label className="col-span-2 inline-flex items-center gap-2 text-slate-300">
+              <input
+                type="checkbox"
+                checked={p.use_lora ?? false}
+                onChange={(e) => onUpdate("train", { use_lora: e.target.checked })}
+                className="accent-amber-400"
+              />
+              启用 LoRA 低秩微调
+            </label>
+            {p.use_lora && (
+              <>
+                <NumericInputField
+                  label="LoRA 秩 (r)"
+                  min={1}
+                  max={128}
+                  value={p.lora_rank}
+                  onChange={(lora_rank) => onUpdate("train", { lora_rank })}
+                />
+                <NumericInputField
+                  label="LoRA 缩放系数 (alpha)"
+                  step="1"
+                  min={1}
+                  max={512}
+                  value={p.lora_alpha}
+                  onChange={(lora_alpha) => onUpdate("train", { lora_alpha })}
+                />
+                <NumericInputField
+                  label="LoRA Dropout"
+                  step="0.05"
+                  min={0}
+                  max={0.95}
+                  value={p.lora_dropout}
+                  onChange={(lora_dropout) => onUpdate("train", { lora_dropout })}
+                />
+                <CommaListInputField
+                  label="LoRA 目标层（可选，逗号分隔）"
+                  value={p.lora_target_modules}
+                  placeholder="留空默认 query_proj,key_proj,value_proj,out_proj"
+                  onChange={(lora_target_modules) => onUpdate("train", { lora_target_modules })}
+                  className="col-span-2 block"
+                />
+              </>
+            )}
+          </div>
         )}
+        <NumericInputField
+          label="滚动验证折数"
+          min={1}
+          max={10}
+          value={p.n_splits}
+          onChange={(n_splits) => onUpdate("train", { n_splits })}
+        />
+        <NumericInputField
+          label="样本外留出比例"
+          step="0.05"
+          min={0}
+          max={0.45}
+          value={p.holdout_ratio}
+          onChange={(holdout_ratio) => onUpdate("train", { holdout_ratio })}
+        />
+        <NumericInputField
+          label="收益下界置信度"
+          step="0.05"
+          min={0.55}
+          max={0.99}
+          value={p.confidence_level}
+          onChange={(confidence_level) => onUpdate("train", { confidence_level })}
+        />
+        <NumericInputField
+          label="最大训练样本数（可选）"
+          min={100}
+          placeholder="留空不限"
+          value={p.max_samples}
+          onChange={(max_samples) => onUpdate("train", { max_samples })}
+        />
+        <NumericInputField
+          label="推理批大小"
+          min={1}
+          max={64}
+          value={p.batch_size}
+          onChange={(batch_size) => onUpdate("train", { batch_size })}
+        />
+        {(p.head_model_type ?? "lgb") === "lgb" ? (
+          <>
+            <NumericInputField
+              label="迭代轮数"
+              min={10}
+              max={500}
+              value={p.num_boost_round}
+              onChange={(num_boost_round) => onUpdate("train", { num_boost_round })}
+            />
+            <NumericInputField
+              label="学习率"
+              step="0.01"
+              min={0.001}
+              max={1}
+              value={p.lgb_learning_rate}
+              onChange={(lgb_learning_rate) => onUpdate("train", { lgb_learning_rate })}
+            />
+            <NumericInputField
+              label="最大树深（-1 不限）"
+              min={-1}
+              max={16}
+              value={p.lgb_max_depth}
+              onChange={(lgb_max_depth) => onUpdate("train", { lgb_max_depth })}
+            />
+            <NumericInputField
+              label="最大叶节点数"
+              min={2}
+              max={63}
+              value={p.lgb_num_leaves}
+              onChange={(lgb_num_leaves) => onUpdate("train", { lgb_num_leaves })}
+            />
+            <NumericInputField
+              label="叶节点最小样本数"
+              min={1}
+              max={200}
+              value={p.lgb_min_data_in_leaf}
+              onChange={(lgb_min_data_in_leaf) => onUpdate("train", { lgb_min_data_in_leaf })}
+            />
+            <NumericInputField
+              label="L1 正则系数"
+              step="0.1"
+              min={0}
+              value={p.lgb_reg_alpha}
+              onChange={(lgb_reg_alpha) => onUpdate("train", { lgb_reg_alpha })}
+            />
+            <NumericInputField
+              label="L2 正则系数"
+              step="0.1"
+              min={0}
+              value={p.lgb_reg_lambda}
+              onChange={(lgb_reg_lambda) => onUpdate("train", { lgb_reg_lambda })}
+            />
+            <NumericInputField
+              label="特征采样比例"
+              step="0.1"
+              min={0.1}
+              max={1}
+              value={p.lgb_feature_fraction}
+              onChange={(lgb_feature_fraction) => onUpdate("train", { lgb_feature_fraction })}
+            />
+            <NumericInputField
+              label="样本采样比例"
+              step="0.1"
+              min={0.1}
+              max={1}
+              value={p.lgb_bagging_fraction}
+              onChange={(lgb_bagging_fraction) => onUpdate("train", { lgb_bagging_fraction })}
+            />
+          </>
+        ) : (
+          <NumericInputField
+            label="岭回归 L2 正则系数"
+            step="0.1"
+            min={0.0001}
+            value={p.ridge_alpha}
+            onChange={(ridge_alpha) => onUpdate("train", { ridge_alpha })}
+          />
+        )}
+        <label className="col-span-2 inline-flex items-center gap-2 text-slate-300">
+          <input
+            type="checkbox"
+            checked={p.use_covariates ?? true}
+            onChange={(e) => onUpdate("train", { use_covariates: e.target.checked })}
+            className="accent-amber-400"
+          />
+          启用协变量条件预测
+        </label>
       </div>
     );
   }

@@ -30,9 +30,9 @@ class ModelSettings(BaseSettings):
     timesfm_experiment_dir: str = "data/timesfm_experiments"
 
     kronos_enabled: bool = False
-    kronos_model_name: str = Field(default="NeoQuasar/Kronos-small", min_length=1)
-    kronos_model_revision: str = "901c26c1332695a2a8f243eb2f37243a37bea320"
-    kronos_tokenizer_revision: str = "0e0117387f39004a9016484a186a908917e22426"
+    kronos_model_name: str = Field(default="NeoQuasar/Kronos-base", min_length=1)
+    kronos_model_revision: str | None = None
+    kronos_tokenizer_revision: str | None = None
     kronos_device: Literal["auto", "cpu", "mps", "cuda"] = "auto"
     kronos_context_length: int = Field(default=512, ge=32, le=512)
     kronos_model_dir: str | None = None
@@ -71,10 +71,12 @@ class ModelSettings(BaseSettings):
         "qlib_macro_csv_dir",
         "timesfm_model_dir",
         "kronos_model_dir",
+        "kronos_model_revision",
+        "kronos_tokenizer_revision",
         mode="before",
     )
     @classmethod
-    def _normalize_empty_model_dir(cls, value: object) -> object:
+    def _normalize_empty_optional_str(cls, value: object) -> object:
         """将空白字符串环境变量归一化为 None。"""
         if isinstance(value, str) and not value.strip():
             return None

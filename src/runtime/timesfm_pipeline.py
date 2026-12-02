@@ -74,15 +74,21 @@ class TimesFMPipelineCommand:
         parser.add_argument("--train-horizons", nargs="+", default=None, help="缺省使用数据集全部持有期")
         parser.add_argument("--splits", type=int, default=3)
         parser.add_argument("--holdout-ratio", type=float, default=0.2)
-        parser.add_argument("--rounds", type=int, default=80)
+        parser.add_argument("--rounds", type=int, default=40)
         parser.add_argument("--confidence", type=float, default=0.9)
         parser.add_argument("--batch-size", type=int, default=16)
         parser.add_argument("--max-samples", type=int, default=None)
         parser.add_argument("--no-covariates", action="store_true")
-        parser.add_argument("--epochs", type=int, default=1)
+        parser.add_argument("--epochs", type=int, default=3)
         parser.add_argument("--lr", type=float, default=1e-4)
         parser.add_argument("--finetune-batch-size", type=int, default=4)
         parser.add_argument("--unfreeze-layers", type=int, default=0)
+        parser.add_argument("--finetune-weight-decay", type=float, default=0.01)
+        parser.add_argument("--use-lora", action="store_true")
+        parser.add_argument("--lora-rank", type=int, default=16)
+        parser.add_argument("--lora-alpha", type=float, default=32.0)
+        parser.add_argument("--lora-dropout", type=float, default=0.05)
+        parser.add_argument("--lora-target-modules", nargs="+", default=None)
 
     @classmethod
     def _add_backtest_args(cls, parser: argparse.ArgumentParser) -> None:
@@ -131,6 +137,12 @@ class TimesFMPipelineCommand:
             finetune_lr=args.lr,
             finetune_batch_size=args.finetune_batch_size,
             unfreeze_last_layers=args.unfreeze_layers,
+            finetune_weight_decay=args.finetune_weight_decay,
+            use_lora=args.use_lora,
+            lora_rank=args.lora_rank,
+            lora_alpha=args.lora_alpha,
+            lora_dropout=args.lora_dropout,
+            lora_target_modules=args.lora_target_modules,
             output_model_dir=getattr(args, "output_model", None) if args.command == "train" else None,
         )
 

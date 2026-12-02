@@ -118,6 +118,7 @@ export interface SummaryChip {
 }
 
 export const ALL_HOLDING_PERIODS: HoldingPeriod[] = ["1h", "4h", "1d", "1w"];
+export const KRONOS_HOLDING_PERIODS: HoldingPeriod[] = ["1h", "4h", "1d", "3d", "1w", "2w", "1m"];
 export const QLIB_MODEL_FREQS: readonly QlibModelFrequency[] = ["1min", "5min", "15min", "30min", "1h", "day"];
 
 export const TIMESFM_NODE_DEFS: WorkflowNodeDefinition[] = [
@@ -402,14 +403,28 @@ export function createInitialTimesFMParams(): TimesFMNodeParamsMap {
       head_model_type: "lgb",
       n_splits: 3,
       holdout_ratio: 0.2,
-      num_boost_round: 80,
+      num_boost_round: 40,
+      lgb_learning_rate: 0.05,
+      lgb_max_depth: 5,
+      lgb_num_leaves: 15,
+      lgb_min_data_in_leaf: 5,
+      lgb_reg_alpha: 0,
+      lgb_reg_lambda: 0,
+      lgb_feature_fraction: 1,
+      lgb_bagging_fraction: 1,
+      ridge_alpha: 100,
       confidence_level: 0.9,
       batch_size: 16,
       use_covariates: true,
-      finetune_epochs: 1,
+      finetune_epochs: 3,
       finetune_lr: 0.0001,
       finetune_batch_size: 4,
       unfreeze_last_layers: 0,
+      finetune_weight_decay: 0.01,
+      use_lora: false,
+      lora_rank: 16,
+      lora_alpha: 32,
+      lora_dropout: 0.05,
     },
     backtest: {
       initial_cash: 100000,
@@ -577,11 +592,16 @@ export function createInitialQlibParams(): QlibNodeParamsMap {
       step_bars: 20,
       use_robust_zscore: true,
       n_splits: 3,
-      num_boost_round: 80,
-      lgb_max_depth: 4,
-      lgb_num_leaves: 12,
+      num_boost_round: 40,
+      lgb_learning_rate: 0.02,
+      lgb_max_depth: 3,
+      lgb_num_leaves: 7,
+      lgb_min_data_in_leaf: 5,
       lgb_reg_alpha: 0,
-      lgb_reg_lambda: 1,
+      lgb_reg_lambda: 5,
+      lgb_feature_fraction: 0.7,
+      lgb_bagging_fraction: 1,
+      ridge_alpha: 100,
       confidence_level: 0.9,
       spread_pct: 0.002,
       output_model_dir: generateVersionedModelDir("qlib"),
@@ -599,7 +619,17 @@ export function createInitialQlibParams(): QlibNodeParamsMap {
       step_bars: 20,
       use_robust_zscore: true,
       n_splits: 3,
-      num_boost_round: 80,
+      num_boost_round: 40,
+      lgb_learning_rate: 0.02,
+      lgb_max_depth: 3,
+      lgb_num_leaves: 7,
+      lgb_min_data_in_leaf: 5,
+      lgb_reg_alpha: 0,
+      lgb_reg_lambda: 5,
+      lgb_feature_fraction: 0.7,
+      lgb_bagging_fraction: 1,
+      ridge_alpha: 100,
+      confidence_level: 0.9,
       buy_thresh: 0,
       sell_thresh: -0.005,
       use_lcb_gate: false,
@@ -635,13 +665,29 @@ export function createInitialLightGBMParams(): LightGBMNodeParamsMap {
     validate: {
       horizons: ["1h", "4h"],
       n_splits: 3,
-      num_boost_round: 80,
+      num_boost_round: 40,
+      learning_rate: 0.02,
+      max_depth: 3,
+      num_leaves: 7,
+      min_data_in_leaf: 5,
+      reg_alpha: 0.1,
+      reg_lambda: 1,
+      feature_fraction: 0.8,
+      bagging_fraction: 1,
       confidence_level: 0.9,
       spread_pct: 0.002,
     },
     train: {
       horizons: ["1h", "4h"],
-      num_boost_round: 80,
+      num_boost_round: 40,
+      learning_rate: 0.02,
+      max_depth: 3,
+      num_leaves: 7,
+      min_data_in_leaf: 5,
+      reg_alpha: 0.1,
+      reg_lambda: 1,
+      feature_fraction: 0.8,
+      bagging_fraction: 1,
       confidence_level: 0.9,
       output_model_dir: generateVersionedModelDir("lightgbm"),
     },
@@ -667,10 +713,24 @@ export function createInitialKronosParams(): KronosNodeParamsMap {
       train_mode: "calibration_only",
       n_splits: 3,
       holdout_ratio: 0.2,
+      confidence_level: 0.9,
+      sample_count: 8,
+      seed: 42,
+      finetune_epochs: 5,
+      finetune_lr: 0.0003,
+      finetune_batch_size: 4,
+      finetune_weight_decay: 0.01,
+      finetune_grad_clip: 3,
+      use_lora: false,
+      lora_rank: 16,
+      lora_alpha: 32,
+      lora_dropout: 0.05,
     },
     backtest: {
       edge_threshold: 0.001,
-      use_lcb_gate: true,
+      exit_threshold: -0.005,
+      use_lcb_gate: false,
+      apply_news_risk: false,
     },
     export: {},
   };
@@ -709,15 +769,19 @@ export function extractNodeSummaryChips(
     }
     if (nodeId === "backtest") {
       const report = output as KronosBacktestReport;
-      const firstMetric = Object.values(report.horizon_metrics ?? {})[0];
+      const metricsMap = report.horizon_metrics ?? {};
+      const primaryMetric =
+        (report.backtest_summary && metricsMap["1w"]) || Object.values(metricsMap)[0];
       const chips: SummaryChip[] = [];
-      if (firstMetric) {
-        chips.push({ label: `MAE ${(firstMetric.mae * 100).toFixed(2)}%`, tone: "gold" });
-        chips.push({ label: `方向 ${(firstMetric.directional_accuracy * 100).toFixed(1)}%`, tone: "emerald" });
+      if (primaryMetric) {
+        const dirValue = primaryMetric.gross_directional_accuracy ?? primaryMetric.directional_accuracy;
+        chips.push({ label: `MAE ${(primaryMetric.mae * 100).toFixed(2)}%`, tone: "gold" });
+        chips.push({ label: `方向 ${(dirValue * 100).toFixed(1)}%`, tone: "emerald" });
       }
       if (report.backtest_summary) {
-        const pct = (report.backtest_summary.shadow_report.total_return_pct * 100).toFixed(2);
-        chips.push({ label: `净收益 ${pct}%`, tone: "cyan" });
+        const ret = report.backtest_summary.shadow_report.total_return_pct;
+        const pct = (ret * 100).toFixed(2);
+        chips.push({ label: `净收益 ${pct}%`, tone: ret < 0 ? "rose" : "cyan" });
       }
       return chips;
     }

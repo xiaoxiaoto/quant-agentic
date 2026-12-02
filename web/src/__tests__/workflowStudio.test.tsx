@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api } from "../api/client";
 import type {
@@ -29,8 +29,17 @@ import type {
 } from "../api/types";
 import { ResearchView } from "../components/ResearchView";
 import { ModelWorkflowStudio } from "../components/workflow/ModelWorkflowStudio";
-import { applyQlibResearchPreset, createInitialQlibParams, extractNodeSummaryChips } from "../components/workflow/types";
-import { validateKronosNodeParams } from "../components/workflow/validation";
+import { NodeOutputPanel } from "../components/workflow/NodeOutputPanel";
+import { CommaListInputField, NumericInputField } from "../components/workflow/WorkflowFormFields";
+import {
+  applyQlibResearchPreset,
+  createInitialKronosParams,
+  createInitialLightGBMParams,
+  createInitialQlibParams,
+  createInitialTimesFMParams,
+  extractNodeSummaryChips,
+} from "../components/workflow/types";
+import { validateKronosNodeParams, validateWorkflowNodeParams } from "../components/workflow/validation";
 
 // jsdom 不计算布局尺寸，轻量代理 ReactFlow 容器并直接渲染真实的自定义 WorkflowNodeCard
 vi.mock("@xyflow/react", () => ({
@@ -406,7 +415,9 @@ describe("ModelWorkflowStudio", () => {
     expect(trainSpy).toHaveBeenCalledWith(expect.objectContaining({ dataset_dir: dataset }));
     expect(backtestSpy).toHaveBeenCalledWith({
       edge_threshold: 0.001,
-      use_lcb_gate: true,
+      exit_threshold: -0.005,
+      use_lcb_gate: false,
+      apply_news_risk: false,
       run_id: experiment.run_id,
       dataset_dir: dataset,
     });
@@ -446,6 +457,30 @@ describe("ModelWorkflowStudio", () => {
         export: {},
       })
     ).toBe("开仓净收益门槛必须为有效数值");
+    expect(
+      validateKronosNodeParams("prepare", {
+        prepare: { product_code: "SGE-Au99.99", freq: "day", context_length: 64, horizons: [] },
+        train: { train_mode: "calibration_only", n_splits: 3, holdout_ratio: 0.2 },
+        backtest: { edge_threshold: 0.001, use_lcb_gate: false },
+        export: {},
+      })
+    ).toBe("请至少选择一个持仓周期");
+    expect(
+      validateKronosNodeParams("train", {
+        prepare: { product_code: "SGE-Au99.99", freq: "day", context_length: 64 },
+        train: { train_mode: "backbone_finetune", n_splits: 3, holdout_ratio: 0.2, finetune_epochs: 0 },
+        backtest: { edge_threshold: 0.001, use_lcb_gate: false },
+        export: {},
+      })
+    ).toBe("微调轮数必须为 1 到 20 之间的整数");
+    expect(
+      validateKronosNodeParams("train", {
+        prepare: { product_code: "SGE-Au99.99", freq: "day", context_length: 64 },
+        train: { train_mode: "backbone_finetune", n_splits: 3, holdout_ratio: 0.2, finetune_lr: 0 },
+        backtest: { edge_threshold: 0.001, use_lcb_gate: false },
+        export: {},
+      })
+    ).toBe("微调学习率必须为大于 0 的有效数值");
     expect(
       validateKronosNodeParams("export", {
         prepare: { product_code: "SGE-Au99.99", freq: "day", context_length: 64 },
@@ -633,6 +668,52 @@ describe("ModelWorkflowStudio", () => {
       { label: "MAE 0.85%", tone: "gold" },
       { label: "方向 62.5%", tone: "emerald" },
     ]);
+    // 当存在主流程影子回测且包含 1w 指标时，优先对齐 1w、使用毛涨跌方向率并对负净收益标红
+    expect(
+      extractNodeSummaryChips("kronos", "backtest", {
+        ...backtestReport,
+        backtest_summary: {
+          ...backtestSummary,
+          shadow_report: { ...backtestSummary.shadow_report, total_return_pct: -0.0157 },
+        },
+        horizon_metrics: {
+          "1d": {
+            horizon: "1d",
+            sample_count: 32,
+            mae: 0.0102,
+            directional_accuracy: 0.717,
+            gross_directional_accuracy: 0.51,
+            positive_pred_rate: 0.0,
+            positive_actual_rate: 0.283,
+            brier_score: 0.21,
+            lcb_coverage: 0.88,
+            ic: 0.01,
+            rank_ic: 0.02,
+            mean_predicted_return: -0.005,
+            mean_actual_return: -0.0054,
+          },
+          "1w": {
+            horizon: "1w",
+            sample_count: 28,
+            mae: 0.0215,
+            directional_accuracy: 0.54,
+            gross_directional_accuracy: 0.585,
+            positive_pred_rate: 0.42,
+            positive_actual_rate: 0.46,
+            brier_score: 0.24,
+            lcb_coverage: 0.9,
+            ic: 0.08,
+            rank_ic: 0.09,
+            mean_predicted_return: -0.001,
+            mean_actual_return: -0.003,
+          },
+        },
+      })
+    ).toEqual([
+      { label: "MAE 2.15%", tone: "gold" },
+      { label: "方向 58.5%", tone: "emerald" },
+      { label: "净收益 -1.57%", tone: "rose" },
+    ]);
     expect(extractNodeSummaryChips("kronos", "export", exportReport)).toEqual([
       { label: "校验通过", tone: "emerald" },
     ]);
@@ -653,15 +734,30 @@ describe("ModelWorkflowStudio", () => {
     fireEvent.change(screen.getByLabelText("标的编码"), { target: { value: "WG-XAUUSD" } });
     fireEvent.change(screen.getByLabelText("K 线周期"), { target: { value: "m60" } });
     fireEvent.change(screen.getByLabelText("上下文窗口（K 线根数）"), { target: { value: "128" } });
+    fireEvent.click(screen.getByRole("button", { name: "1m" }));
 
     fireEvent.click(screen.getByText("模型训练"));
     fireEvent.change(screen.getByLabelText("实验名称"), { target: { value: "  gold_m60_exp  " } });
     fireEvent.change(screen.getByLabelText("训练模式"), { target: { value: "backbone_finetune" } });
     fireEvent.change(screen.getByLabelText("滚动验证折数"), { target: { value: "4" } });
     fireEvent.change(screen.getByLabelText("留出比例"), { target: { value: "0.25" } });
+    fireEvent.change(screen.getByLabelText("收益下界置信度"), { target: { value: "0.95" } });
+    fireEvent.change(screen.getByLabelText("推理采样条数"), { target: { value: "12" } });
+    fireEvent.change(screen.getByLabelText("随机种子"), { target: { value: "123" } });
+    fireEvent.change(screen.getByLabelText("微调轮数"), { target: { value: "3" } });
+    fireEvent.change(screen.getByLabelText("微调学习率"), { target: { value: "0.0002" } });
+    fireEvent.change(screen.getByLabelText("微调批大小"), { target: { value: "8" } });
+    fireEvent.change(screen.getByLabelText("微调权重衰减"), { target: { value: "0.02" } });
+    fireEvent.change(screen.getByLabelText("梯度裁剪阈值"), { target: { value: "5" } });
+    fireEvent.click(screen.getByLabelText("启用 LoRA 低秩微调"));
+    fireEvent.change(screen.getByLabelText("LoRA 秩 (r)"), { target: { value: "16" } });
+    fireEvent.change(screen.getByLabelText("LoRA 缩放系数 (alpha)"), { target: { value: "32" } });
+    fireEvent.change(screen.getByLabelText("LoRA Dropout"), { target: { value: "0.1" } });
 
     fireEvent.click(screen.getByText("样本外回测"));
     fireEvent.change(screen.getByLabelText("开仓净收益门槛"), { target: { value: "0.0025" } });
+    fireEvent.click(screen.getByLabelText("严格使用收益置信下界（LCB）门禁"));
+    fireEvent.click(screen.getByLabelText("启用实时新闻风控拦截"));
 
     fireEvent.click(screen.getByText("模型导出"));
     fireEvent.change(screen.getByLabelText("模型目录（留空自动生成）"), {
@@ -675,6 +771,7 @@ describe("ModelWorkflowStudio", () => {
       product_code: "WG-XAUUSD",
       freq: "m60",
       context_length: 128,
+      horizons: ["1d", "1w", "1m"],
     });
     expect(trainSpy).toHaveBeenCalledWith({
       dataset_dir: datasetDir,
@@ -682,10 +779,24 @@ describe("ModelWorkflowStudio", () => {
       train_mode: "backbone_finetune",
       n_splits: 4,
       holdout_ratio: 0.25,
+      confidence_level: 0.95,
+      sample_count: 12,
+      seed: 123,
+      finetune_epochs: 3,
+      finetune_lr: 0.0002,
+      finetune_batch_size: 8,
+      finetune_weight_decay: 0.02,
+      finetune_grad_clip: 5,
+      use_lora: true,
+      lora_rank: 16,
+      lora_alpha: 32,
+      lora_dropout: 0.1,
     });
     expect(backtestSpy).toHaveBeenCalledWith({
       edge_threshold: 0.0025,
+      exit_threshold: -0.005,
       use_lcb_gate: true,
+      apply_news_risk: true,
       run_id: experiment.run_id,
       dataset_dir: datasetDir,
     });
@@ -756,7 +867,7 @@ describe("ModelWorkflowStudio", () => {
     await waitFor(() => {
       expect(onNotify).toHaveBeenCalledWith("error", "请先准备数据集或载入历史实验");
     });
-    expect(screen.getByRole("alert").textContent).toContain("请先准备数据集或载入历史实验");
+    expect((await screen.findByRole("alert")).textContent).toContain("请先准备数据集或载入历史实验");
     expect(trainSpy).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByText("样本外回测"));
@@ -775,7 +886,7 @@ describe("ModelWorkflowStudio", () => {
     expect(backtestSpy).not.toHaveBeenCalled();
     expect(exportSpy).not.toHaveBeenCalled();
 
-    expect(screen.getByRole("alert").textContent).toContain("Kronos 训练任务冲突");
+    expect((await screen.findByRole("alert")).textContent).toContain("Kronos 训练任务冲突");
   });
 
   it("Kronos 载入历史实验后自动切换回测节点并带入 run_id 与 dataset_dir 执行下游", async () => {
@@ -874,7 +985,9 @@ describe("ModelWorkflowStudio", () => {
     await waitFor(() => expect(backtestSpy).toHaveBeenCalledTimes(1));
     expect(backtestSpy).toHaveBeenCalledWith({
       edge_threshold: 0.001,
-      use_lcb_gate: true,
+      exit_threshold: -0.005,
+      use_lcb_gate: false,
+      apply_news_risk: false,
       run_id: "kr_hist_001",
       dataset_dir: "/data/kronos_datasets/hist_001",
     });
@@ -1890,5 +2003,533 @@ describe("ModelWorkflowStudio", () => {
     await waitFor(() =>
       expect(samplesSpy).toHaveBeenCalledWith(expect.objectContaining({ reference_product_code: "WG-XAUUSD" }))
     );
+  });
+
+  it("LightGBM 新增超参校验与滚动验证/训练载荷透传", async () => {
+    const tfmParams = createInitialTimesFMParams();
+    const qlibParams = createInitialQlibParams();
+    const kronosParams = createInitialKronosParams();
+
+    // 校验 8 个新增超参在 validate 与 train 节点的非法输入拦截
+    const invalidCases: Array<[string, Record<string, number>, string]> = [
+      ["learning_rate", { learning_rate: 1.5 }, "学习率必须在 (0, 1] 范围内"],
+      ["max_depth", { max_depth: 17 }, "最大树深必须为 -1 到 16 之间的整数"],
+      ["num_leaves", { num_leaves: 64 }, "最大叶节点数必须为 2 到 63 之间的整数"],
+      ["min_data_in_leaf", { min_data_in_leaf: 0 }, "叶节点最小样本数必须为 1 到 200 之间的整数"],
+      ["reg_alpha", { reg_alpha: -0.1 }, "L1 正则系数必须为大于等于 0 的有限数值"],
+      ["reg_lambda", { reg_lambda: -1 }, "L2 正则系数必须为大于等于 0 的有限数值"],
+      ["feature_fraction", { feature_fraction: 0 }, "特征采样比例必须在 (0, 1] 范围内"],
+      ["bagging_fraction", { bagging_fraction: 1.2 }, "样本采样比例必须在 (0, 1] 范围内"],
+    ];
+    for (const nodeId of ["validate", "train"] as const) {
+      for (const [, patch, expectedMsg] of invalidCases) {
+        const lgbParams = createInitialLightGBMParams();
+        lgbParams[nodeId] = { ...lgbParams[nodeId], ...patch };
+        expect(
+          validateWorkflowNodeParams("lightgbm", nodeId, tfmParams, qlibParams, lgbParams, kronosParams)
+        ).toBe(expectedMsg);
+      }
+    }
+
+    vi.spyOn(api, "getTimesfmStatus").mockResolvedValue(MOCK_TIMESFM_STATUS);
+    vi.spyOn(api, "listTimesfmExperiments").mockResolvedValue({ total: 0, experiments: [] });
+    vi.spyOn(api, "getModelStatus").mockResolvedValue({
+      predictor: { model_version: "lightgbm_v1", is_calibrated: true },
+      timesfm: { enabled: false },
+      news_llm: { enabled: false, model: "gpt-4o-mini", framework: "pydantic-ai" },
+    } as ModelStatusResponse);
+
+    const validateSpy = vi.spyOn(api, "validateLightgbm").mockResolvedValue({
+      product_code: "CMBC-JCJ",
+      source_mode: "reference",
+      horizons: ["1h"],
+      samples_path: null,
+      sample_counts: { "1h": 120 },
+      walk_forward_folds: {},
+      oos_summary: {},
+    } as LightGBMValidateReport);
+    const trainSpy = vi.spyOn(api, "trainLightgbm").mockResolvedValue({
+      product_code: "CMBC-JCJ",
+      source_mode: "reference",
+      horizons: ["1h"],
+      samples_path: null,
+      model_output_dir: "models/lightgbm/v_test",
+      sample_counts: { "1h": 120 },
+      trained_model_info: {},
+    } as LightGBMTrainReport);
+
+    render(<ModelWorkflowStudio onNotify={vi.fn()} />);
+    fireEvent.click(screen.getByRole("tab", { name: /LightGBM PIT/ }));
+    await waitFor(() => expect(screen.getByText("当前预测器：lightgbm_v1")).toBeTruthy());
+
+    // 在滚动验证节点填写 8 个新增超参并验证表单错误拦截与正常提交
+    fireEvent.click(screen.getByText("滚动验证"));
+    fireEvent.change(screen.getByLabelText("学习率"), { target: { value: "0" } });
+    expect(screen.getByText("学习率必须在 (0, 1] 范围内")).toBeTruthy();
+    expect((screen.getByRole("button", { name: /执行此节点/ }) as HTMLButtonElement).disabled).toBe(true);
+
+    fireEvent.change(screen.getByLabelText("学习率"), { target: { value: "0.03" } });
+    fireEvent.change(screen.getByLabelText("最大树深（-1 不限）"), { target: { value: "6" } });
+    fireEvent.change(screen.getByLabelText("最大叶节点数"), { target: { value: "31" } });
+    fireEvent.change(screen.getByLabelText("叶节点最小样本数"), { target: { value: "25" } });
+    fireEvent.change(screen.getByLabelText("L1 正则系数"), { target: { value: "0.5" } });
+    fireEvent.change(screen.getByLabelText("L2 正则系数"), { target: { value: "2.5" } });
+    fireEvent.change(screen.getByLabelText("特征采样比例"), { target: { value: "0.8" } });
+    fireEvent.change(screen.getByLabelText("样本采样比例"), { target: { value: "0.7" } });
+    fireEvent.click(screen.getByRole("button", { name: /执行此节点/ }));
+
+    await waitFor(() => expect(validateSpy).toHaveBeenCalledTimes(1));
+    expect(validateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        learning_rate: 0.03,
+        max_depth: 6,
+        num_leaves: 31,
+        min_data_in_leaf: 25,
+        reg_alpha: 0.5,
+        reg_lambda: 2.5,
+        feature_fraction: 0.8,
+        bagging_fraction: 0.7,
+      })
+    );
+
+    // 在模型训练与导出节点填写 8 个新增超参并验证透传
+    fireEvent.click(screen.getByText("模型训练与导出"));
+    fireEvent.change(screen.getByLabelText("学习率"), { target: { value: "0.02" } });
+    fireEvent.change(screen.getByLabelText("最大树深（-1 不限）"), { target: { value: "5" } });
+    fireEvent.change(screen.getByLabelText("最大叶节点数"), { target: { value: "15" } });
+    fireEvent.change(screen.getByLabelText("叶节点最小样本数"), { target: { value: "30" } });
+    fireEvent.change(screen.getByLabelText("L1 正则系数"), { target: { value: "0.2" } });
+    fireEvent.change(screen.getByLabelText("L2 正则系数"), { target: { value: "1.5" } });
+    fireEvent.change(screen.getByLabelText("特征采样比例"), { target: { value: "0.9" } });
+    fireEvent.change(screen.getByLabelText("样本采样比例"), { target: { value: "0.85" } });
+    fireEvent.click(screen.getByRole("button", { name: /执行此节点/ }));
+
+    await waitFor(() => expect(trainSpy).toHaveBeenCalledTimes(1));
+    expect(trainSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        learning_rate: 0.02,
+        max_depth: 5,
+        num_leaves: 15,
+        min_data_in_leaf: 30,
+        reg_alpha: 0.2,
+        reg_lambda: 1.5,
+        feature_fraction: 0.9,
+        bagging_fraction: 0.85,
+      })
+    );
+  });
+
+  it("Qlib 训练与回测新增超参（LGB 与岭回归）校验与载荷透传", async () => {
+    const tfmParams = createInitialTimesFMParams();
+    const lgbParams = createInitialLightGBMParams();
+    const kronosParams = createInitialKronosParams();
+
+    const invalidLgbCases: Array<[Record<string, number>, string]> = [
+      [{ lgb_learning_rate: 0 }, "学习率必须在 (0, 1] 范围内"],
+      [{ lgb_max_depth: 9 }, "最大树深必须为 2 到 8 之间的整数"],
+      [{ lgb_num_leaves: 32 }, "最大叶节点数必须为 4 到 31 之间的整数"],
+      [{ lgb_min_data_in_leaf: 201 }, "叶节点最小样本数必须为 1 到 200 之间的整数"],
+      [{ lgb_reg_alpha: -0.5 }, "L1 正则系数必须为大于等于 0 的有限数值"],
+      [{ lgb_reg_lambda: -0.5 }, "L2 正则系数必须为大于等于 0 的有限数值"],
+      [{ lgb_feature_fraction: 1.5 }, "特征采样比例必须在 (0, 1] 范围内"],
+      [{ lgb_bagging_fraction: 0 }, "样本采样比例必须在 (0, 1] 范围内"],
+    ];
+    for (const nodeId of ["train", "backtest"] as const) {
+      for (const [patch, expectedMsg] of invalidLgbCases) {
+        const qlibParams = createInitialQlibParams();
+        qlibParams[nodeId] = { ...qlibParams[nodeId], model_type: "lgb", ...patch };
+        expect(
+          validateWorkflowNodeParams("qlib", nodeId, tfmParams, qlibParams, lgbParams, kronosParams)
+        ).toBe(expectedMsg);
+      }
+      const ridgeParams = createInitialQlibParams();
+      ridgeParams[nodeId] = { ...ridgeParams[nodeId], model_type: "linear", ridge_alpha: 0 };
+      expect(
+        validateWorkflowNodeParams("qlib", nodeId, tfmParams, ridgeParams, lgbParams, kronosParams)
+      ).toBe("岭回归 L2 正则系数必须大于 0");
+    }
+
+    vi.spyOn(api, "getTimesfmStatus").mockResolvedValue(MOCK_TIMESFM_STATUS);
+    vi.spyOn(api, "listTimesfmExperiments").mockResolvedValue({ total: 0, experiments: [] });
+    vi.spyOn(api, "getQlibStatus").mockResolvedValue(MOCK_QLIB_STATUS);
+    vi.spyOn(api, "listQlibExperiments").mockResolvedValue({ total: 0, experiments: [] });
+
+    const trainSpy = vi.spyOn(api, "trainQlib").mockResolvedValue({
+      experiment: {
+        experiment_name: "gold_qlib_exp",
+        run_id: "qlib_run_hp",
+        provider_uri: "/tmp/qlib",
+        factor_preset: "au9999_timing",
+        model_type: "lgb",
+        freq: "day",
+        horizons: ["1d"],
+        window_mode: "rolling",
+        model_output_dir: "/tmp/models/qlib_hp",
+        created_at: "2026-11-27T08:00:00Z",
+      },
+      sample_counts: { "1d": 200 },
+      walk_forward_folds: {},
+    } as unknown as QlibTrainReport);
+    const backtestSpy = vi.spyOn(api, "backtestQlib").mockResolvedValue({
+      instrument: "SGE-Au99.99",
+      freq: "day",
+      currency: "CNY",
+      quantity_unit: "克",
+      summary: {
+        total_return: 0.05,
+        benchmark_return: 0.02,
+        sharpe_ratio: 1.2,
+        max_drawdown: 0.03,
+        win_rate: 0.6,
+        round_trip_count: 4,
+        trade_count: 8,
+        total_fees: 12,
+      },
+      equity_curve: [],
+      trades: [],
+    } as unknown as QlibBacktestReport);
+
+    render(<ModelWorkflowStudio onNotify={vi.fn()} />);
+    fireEvent.click(screen.getByRole("tab", { name: /Qlib 量化研究/ }));
+    await waitFor(() => expect(screen.getByText("pyqlib：v0.9.6")).toBeTruthy());
+
+    // Qlib 模型训练节点：切至 LightGBM 模式，修改全部 LGB 新增超参并提交
+    fireEvent.click(screen.getByText("模型训练"));
+    fireEvent.change(screen.getByLabelText("模型类型"), { target: { value: "lgb" } });
+    fireEvent.change(screen.getByLabelText("学习率"), { target: { value: "0.04" } });
+    fireEvent.change(screen.getByLabelText("最大树深"), { target: { value: "5" } });
+    fireEvent.change(screen.getByLabelText("最大叶节点数"), { target: { value: "20" } });
+    fireEvent.change(screen.getByLabelText("叶节点最小样本数"), { target: { value: "18" } });
+    fireEvent.change(screen.getByLabelText("L1 正则系数"), { target: { value: "0.3" } });
+    fireEvent.change(screen.getByLabelText("L2 正则系数"), { target: { value: "1.8" } });
+    fireEvent.change(screen.getByLabelText("特征采样比例"), { target: { value: "0.75" } });
+    fireEvent.change(screen.getByLabelText("样本采样比例"), { target: { value: "0.85" } });
+    fireEvent.click(screen.getByRole("button", { name: /执行此节点/ }));
+
+    await waitFor(() => expect(trainSpy).toHaveBeenCalledTimes(1));
+    expect(trainSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        model_type: "lgb",
+        lgb_learning_rate: 0.04,
+        lgb_max_depth: 5,
+        lgb_num_leaves: 20,
+        lgb_min_data_in_leaf: 18,
+        lgb_reg_alpha: 0.3,
+        lgb_reg_lambda: 1.8,
+        lgb_feature_fraction: 0.75,
+        lgb_bagging_fraction: 0.85,
+      })
+    );
+
+    // Qlib 择时回测节点：验证 LGB 超参透传，随后切换至岭回归验证 ridge_alpha 透传
+    fireEvent.click(screen.getByText("择时回测"));
+    fireEvent.change(screen.getByLabelText("模型类型"), { target: { value: "lgb" } });
+    fireEvent.change(screen.getByLabelText("迭代轮数"), { target: { value: "150" } });
+    fireEvent.change(screen.getByLabelText("学习率"), { target: { value: "0.06" } });
+    fireEvent.change(screen.getByLabelText("最大树深"), { target: { value: "4" } });
+    fireEvent.change(screen.getByLabelText("最大叶节点数"), { target: { value: "12" } });
+    fireEvent.change(screen.getByLabelText("叶节点最小样本数"), { target: { value: "22" } });
+    fireEvent.change(screen.getByLabelText("L1 正则系数"), { target: { value: "0.4" } });
+    fireEvent.change(screen.getByLabelText("L2 正则系数"), { target: { value: "2.2" } });
+    fireEvent.change(screen.getByLabelText("特征采样比例"), { target: { value: "0.8" } });
+    fireEvent.change(screen.getByLabelText("样本采样比例"), { target: { value: "0.9" } });
+    fireEvent.click(screen.getByRole("button", { name: /执行此节点/ }));
+
+    await waitFor(() => expect(backtestSpy).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText(/策略累计 \/ 基准/)).toBeTruthy();
+    expect(backtestSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        model_type: "lgb",
+        num_boost_round: 150,
+        lgb_learning_rate: 0.06,
+        lgb_max_depth: 4,
+        lgb_num_leaves: 12,
+        lgb_min_data_in_leaf: 22,
+        lgb_reg_alpha: 0.4,
+        lgb_reg_lambda: 2.2,
+        lgb_feature_fraction: 0.8,
+        lgb_bagging_fraction: 0.9,
+      })
+    );
+
+    fireEvent.click(screen.getByRole("tab", { name: /参数配置/ }));
+    fireEvent.change(screen.getByLabelText("模型类型"), { target: { value: "linear" } });
+    fireEvent.change(screen.getByLabelText("岭回归 L2 正则系数"), { target: { value: "3.5" } });
+    fireEvent.click(screen.getByRole("button", { name: /执行此节点/ }));
+
+    await waitFor(() => expect(backtestSpy).toHaveBeenCalledTimes(2));
+    expect(backtestSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        model_type: "linear",
+        ridge_alpha: 3.5,
+      })
+    );
+  });
+
+  it("TimesFM 融合头超参、微调权重衰减与 LoRA（含目标层逗号输入）校验与载荷透传", async () => {
+    const qlibParams = createInitialQlibParams();
+    const lgbParams = createInitialLightGBMParams();
+    const kronosParams = createInitialKronosParams();
+
+    // 校验融合头超参、权重衰减与 LoRA 参数拦截
+    const invalidTimesfmCases: Array<[Record<string, unknown>, string]> = [
+      [{ head_model_type: "lgb", lgb_learning_rate: 0 }, "学习率必须在 (0, 1] 范围内"],
+      [{ head_model_type: "lgb", lgb_max_depth: 20 }, "最大树深必须为 -1 到 16 之间的整数"],
+      [{ head_model_type: "lgb", lgb_num_leaves: 1 }, "最大叶节点数必须为 2 到 63 之间的整数"],
+      [{ head_model_type: "lgb", lgb_min_data_in_leaf: 0 }, "叶节点最小样本数必须为 1 到 200 之间的整数"],
+      [{ head_model_type: "lgb", lgb_reg_alpha: -1 }, "L1 正则系数必须为大于等于 0 的有限数值"],
+      [{ head_model_type: "lgb", lgb_reg_lambda: -1 }, "L2 正则系数必须为大于等于 0 的有限数值"],
+      [{ head_model_type: "lgb", lgb_feature_fraction: 1.5 }, "特征采样比例必须在 (0, 1] 范围内"],
+      [{ head_model_type: "lgb", lgb_bagging_fraction: 0 }, "样本采样比例必须在 (0, 1] 范围内"],
+      [{ head_model_type: "ridge", ridge_alpha: 0 }, "岭回归 L2 正则系数必须大于 0"],
+      [{ train_mode: "backbone_finetune", finetune_weight_decay: 1.5 }, "微调权重衰减必须在 0 到 1 之间"],
+      [{ train_mode: "backbone_finetune", use_lora: true, lora_rank: 0 }, "LoRA 秩（r）必须为 1 到 128 之间的整数"],
+      [{ train_mode: "backbone_finetune", use_lora: true, lora_alpha: 600 }, "LoRA 缩放系数（alpha）必须在 (0, 512] 范围内"],
+      [{ train_mode: "backbone_finetune", use_lora: true, lora_dropout: 1 }, "LoRA Dropout 必须在 [0, 1) 范围内"],
+    ];
+    for (const [patch, expectedMsg] of invalidTimesfmCases) {
+      const tfmParams = createInitialTimesFMParams();
+      tfmParams.train = { ...tfmParams.train, ...patch };
+      expect(
+        validateWorkflowNodeParams("timesfm", "train", tfmParams, qlibParams, lgbParams, kronosParams)
+      ).toBe(expectedMsg);
+    }
+
+    vi.spyOn(api, "getTimesfmStatus").mockResolvedValue(MOCK_TIMESFM_STATUS);
+    vi.spyOn(api, "listTimesfmExperiments").mockResolvedValue({ total: 0, experiments: [] });
+    const trainSpy = vi.spyOn(api, "trainTimesfm").mockResolvedValue(MOCK_TRAIN_REPORT);
+
+    render(<ModelWorkflowStudio onNotify={vi.fn()} />);
+    await waitFor(() => expect(screen.getByText("TimesFM：已启用")).toBeTruthy());
+
+    fireEvent.click(screen.getByText("模型训练"));
+    fireEvent.change(screen.getByLabelText("训练模式"), { target: { value: "backbone_finetune" } });
+    fireEvent.change(screen.getByLabelText("微调权重衰减"), { target: { value: "0.025" } });
+    fireEvent.click(screen.getByLabelText("启用 LoRA 低秩微调"));
+    fireEvent.change(screen.getByLabelText("LoRA 秩 (r)"), { target: { value: "16" } });
+    fireEvent.change(screen.getByLabelText("LoRA 缩放系数 (alpha)"), { target: { value: "32" } });
+    fireEvent.change(screen.getByLabelText("LoRA Dropout"), { target: { value: "0.1" } });
+
+    // lora_target_modules 逗号分隔输入：保留草稿不吞逗号空格，提交时自动去除空格与空项
+    const loraModulesInput = screen.getByLabelText("LoRA 目标层（可选，逗号分隔）") as HTMLInputElement;
+    fireEvent.change(loraModulesInput, { target: { value: " query_proj , key_proj ,, out_proj " } });
+    expect(loraModulesInput.value).toBe(" query_proj , key_proj ,, out_proj ");
+
+    // 融合头 LGB 8 个超参
+    fireEvent.change(screen.getByLabelText("学习率"), { target: { value: "0.03" } });
+    fireEvent.change(screen.getByLabelText("最大树深（-1 不限）"), { target: { value: "6" } });
+    fireEvent.change(screen.getByLabelText("最大叶节点数"), { target: { value: "24" } });
+    fireEvent.change(screen.getByLabelText("叶节点最小样本数"), { target: { value: "12" } });
+    fireEvent.change(screen.getByLabelText("L1 正则系数"), { target: { value: "0.1" } });
+    fireEvent.change(screen.getByLabelText("L2 正则系数"), { target: { value: "0.8" } });
+    fireEvent.change(screen.getByLabelText("特征采样比例"), { target: { value: "0.8" } });
+    fireEvent.change(screen.getByLabelText("样本采样比例"), { target: { value: "0.9" } });
+
+    fireEvent.click(screen.getByRole("button", { name: /执行此节点/ }));
+    await waitFor(() => expect(trainSpy).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText(/run_tfm_001/)).toBeTruthy();
+    expect(trainSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        train_mode: "backbone_finetune",
+        head_model_type: "lgb",
+        finetune_weight_decay: 0.025,
+        use_lora: true,
+        lora_rank: 16,
+        lora_alpha: 32,
+        lora_dropout: 0.1,
+        lora_target_modules: ["query_proj", "key_proj", "out_proj"],
+        lgb_learning_rate: 0.03,
+        lgb_max_depth: 6,
+        lgb_num_leaves: 24,
+        lgb_min_data_in_leaf: 12,
+        lgb_reg_alpha: 0.1,
+        lgb_reg_lambda: 0.8,
+        lgb_feature_fraction: 0.8,
+        lgb_bagging_fraction: 0.9,
+      })
+    );
+
+    // 清空 lora_target_modules 并切换融合头为岭回归，验证 undefined 与 ridge_alpha 透传
+    fireEvent.click(screen.getByRole("tab", { name: /参数配置/ }));
+    fireEvent.change(screen.getByLabelText("LoRA 目标层（可选，逗号分隔）"), { target: { value: " , " } });
+    fireEvent.change(screen.getByLabelText("融合头模型"), { target: { value: "ridge" } });
+    fireEvent.change(screen.getByLabelText("岭回归 L2 正则系数"), { target: { value: "4.2" } });
+
+    fireEvent.click(screen.getByRole("button", { name: /执行此节点/ }));
+    await waitFor(() => expect(trainSpy).toHaveBeenCalledTimes(2));
+    expect(trainSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        head_model_type: "ridge",
+        ridge_alpha: 4.2,
+        lora_target_modules: undefined,
+      })
+    );
+  });
+
+  it("NumericInputField 支持清空重输并在外部值变更时同步", () => {
+    const onValueChange = vi.fn();
+
+    function ControlledNumericHarness() {
+      const [val, setVal] = useState<number | undefined>(16);
+      return (
+        <div>
+          <NumericInputField
+            label="测试数值字段"
+            value={val}
+            onChange={(next) => {
+              onValueChange(next);
+              setVal(next);
+            }}
+          />
+          <button type="button" onClick={() => setVal(64)}>
+            外部重置
+          </button>
+        </div>
+      );
+    }
+
+    render(<ControlledNumericHarness />);
+    const input = screen.getByLabelText("测试数值字段") as HTMLInputElement;
+    expect(input.value).toBe("16");
+
+    // 清空后应保持空字符串并回调 undefined，不被回写成旧值或 0
+    fireEvent.change(input, { target: { value: "" } });
+    expect(input.value).toBe("");
+    expect(onValueChange).toHaveBeenLastCalledWith(undefined);
+
+    // 重新输入有效数字后同步解析回调
+    fireEvent.change(input, { target: { value: "32" } });
+    expect(input.value).toBe("32");
+    expect(onValueChange).toHaveBeenLastCalledWith(32);
+
+    // 外部受控值变化时同步更新草稿
+    fireEvent.click(screen.getByRole("button", { name: "外部重置" }));
+    expect(input.value).toBe("64");
+  });
+
+  it("CommaListInputField 支持手动逐字输入逗号分隔列表并在外部值变更时同步", () => {
+    const onValueChange = vi.fn();
+
+    function ControlledCommaListHarness() {
+      const [val, setVal] = useState<string[] | undefined>(undefined);
+      return (
+        <div>
+          <CommaListInputField
+            label="测试逗号列表"
+            value={val}
+            onChange={(next) => {
+              onValueChange(next);
+              setVal(next);
+            }}
+          />
+          <button type="button" onClick={() => setVal(["v_proj", "out_proj"])}>
+            外部赋值
+          </button>
+          <button type="button" onClick={() => setVal(undefined)}>
+            外部清空
+          </button>
+        </div>
+      );
+    }
+
+    render(<ControlledCommaListHarness />);
+    const input = screen.getByLabelText("测试逗号列表") as HTMLInputElement;
+    expect(input.value).toBe("");
+
+    // 输入末尾逗号与空格时保留草稿，不被实时过滤吞掉
+    fireEvent.change(input, { target: { value: "q_proj," } });
+    expect(input.value).toBe("q_proj,");
+    expect(onValueChange).toHaveBeenLastCalledWith(["q_proj"]);
+
+    fireEvent.change(input, { target: { value: "q_proj, k_proj" } });
+    expect(input.value).toBe("q_proj, k_proj");
+    expect(onValueChange).toHaveBeenLastCalledWith(["q_proj", "k_proj"]);
+
+    // 仅剩空白和逗号时回调 undefined，同时保持草稿可继续编辑
+    fireEvent.change(input, { target: { value: " , " } });
+    expect(input.value).toBe(" , ");
+    expect(onValueChange).toHaveBeenLastCalledWith(undefined);
+
+    // 外部受控值变化时同步更新草稿
+    fireEvent.click(screen.getByRole("button", { name: "外部赋值" }));
+    expect(input.value).toBe("v_proj,out_proj");
+
+    fireEvent.click(screen.getByRole("button", { name: "外部清空" }));
+    expect(input.value).toBe("");
+  });
+
+  it("NodeOutputPanel 正确渲染 Kronos 回测新增指标列及 null 兜底", () => {
+    const report: KronosBacktestReport = {
+      run_id: "kr_run_metrics",
+      model_info: {},
+      holdout_start_at: "2026-09-01T00:00:00Z",
+      holdout_end_at: "2026-11-01T00:00:00Z",
+      mapped_horizons: {},
+      horizon_metrics: {
+        "1d": {
+          horizon: "1d",
+          sample_count: 60,
+          mae: 0.0085,
+          directional_accuracy: 0.55,
+          gross_directional_accuracy: 0.625,
+          positive_pred_rate: 0.4,
+          positive_actual_rate: 0.52,
+          brier_score: 0.21,
+          lcb_coverage: 0.8,
+          ic: 0.1234,
+          rank_ic: 0.2345,
+          mean_predicted_return: 0.002,
+          mean_actual_return: 0.003,
+        },
+        "1w": {
+          horizon: "1w",
+          sample_count: 30,
+          mae: 0.014,
+          directional_accuracy: 0.48,
+          gross_directional_accuracy: null,
+          positive_pred_rate: null,
+          positive_actual_rate: null,
+          brier_score: 0.24,
+          lcb_coverage: 0.75,
+          ic: null,
+          rank_ic: null,
+          mean_predicted_return: -0.001,
+          mean_actual_return: 0.001,
+        },
+      },
+      backtest_summary: null,
+    };
+
+    render(
+      <NodeOutputPanel
+        pipeline="kronos"
+        nodeId="backtest"
+        runtime={{
+          status: "success",
+          enabled: true,
+          output: report,
+          error: null,
+          durationMs: 120,
+          updatedAt: "2026-11-27T08:00:00Z",
+        }}
+      />
+    );
+
+    expect(screen.getByText("涨跌方向")).toBeTruthy();
+    expect(screen.getByText("净盈利命中")).toBeTruthy();
+    expect(screen.getByText("正预测/正实际")).toBeTruthy();
+
+    // 1d 非空指标正常格式化展示
+    expect(screen.getByText("62.5%")).toBeTruthy();
+    expect(screen.getByText("55.0%")).toBeTruthy();
+    expect(screen.getByText("40.0% / 52.0%")).toBeTruthy();
+    expect(screen.getByText("0.123 / 0.234")).toBeTruthy();
+
+    // 1w null 字段正确兜底为 "-" 与 "- / -"
+    expect(screen.getByText("48.0%")).toBeTruthy();
+    const row1w = screen.getByText("1w").closest("tr");
+    expect(row1w).not.toBeNull();
+    const cells = Array.from(row1w!.querySelectorAll("td")).map((td) => td.textContent?.trim());
+    expect(cells).toEqual(["1w", "1.400%", "-", "48.0%", "- / -", "- / -"]);
   });
 });

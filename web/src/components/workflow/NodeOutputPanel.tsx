@@ -301,7 +301,22 @@ export function NodeOutputPanel({ pipeline, nodeId, runtime }: NodeOutputPanelPr
                       <HeaderWithTip label="MAE" tip="样本外平均绝对误差，越小越准确。" />
                     </th>
                     <th className="whitespace-nowrap px-2.5 py-1.5">
-                      <HeaderWithTip label="方向率" tip="样本外涨跌方向判断正确的比例。" />
+                      <HeaderWithTip
+                        label="涨跌方向"
+                        tip="原始预测价格涨跌与实际收盘价涨跌一致的比例（剔除交易成本偏移）。"
+                      />
+                    </th>
+                    <th className="whitespace-nowrap px-2.5 py-1.5">
+                      <HeaderWithTip
+                        label="净盈利命中"
+                        tip="校准后预测扣费净收益正负与实际扣费净收益正负一致的比例；若预测恒为负会退化为多数类基准率。"
+                      />
+                    </th>
+                    <th className="whitespace-nowrap px-2.5 py-1.5">
+                      <HeaderWithTip
+                        label="正预测/正实际"
+                        tip="预测扣费净收益为正的占比 / 实际扣费净收益为正的占比，用于识别恒负预测退化。"
+                      />
                     </th>
                     <th className="whitespace-nowrap px-2.5 py-1.5">
                       <HeaderWithTip label="IC / RankIC" tip="预测值与真实收益的皮尔逊/斯皮尔曼相关系数。" align="right" />
@@ -313,7 +328,16 @@ export function NodeOutputPanel({ pipeline, nodeId, runtime }: NodeOutputPanelPr
                     <tr key={h}>
                       <td className="px-2.5 py-1.5 text-slate-200">{h}</td>
                       <td className="px-2.5 py-1.5 text-amber-300">{(m.mae * 100).toFixed(3)}%</td>
-                      <td className="px-2.5 py-1.5 text-emerald-300">{(m.directional_accuracy * 100).toFixed(1)}%</td>
+                      <td className="px-2.5 py-1.5 text-emerald-300">
+                        {m.gross_directional_accuracy != null
+                          ? `${(m.gross_directional_accuracy * 100).toFixed(1)}%`
+                          : "-"}
+                      </td>
+                      <td className="px-2.5 py-1.5 text-slate-300">{(m.directional_accuracy * 100).toFixed(1)}%</td>
+                      <td className="px-2.5 py-1.5 text-slate-400">
+                        {m.positive_pred_rate != null ? `${(m.positive_pred_rate * 100).toFixed(1)}%` : "-"} /{" "}
+                        {m.positive_actual_rate != null ? `${(m.positive_actual_rate * 100).toFixed(1)}%` : "-"}
+                      </td>
                       <td className="px-2.5 py-1.5 text-cyan-300">
                         {m.ic !== null ? m.ic.toFixed(3) : "-"} / {m.rank_ic !== null ? m.rank_ic.toFixed(3) : "-"}
                       </td>

@@ -46,20 +46,35 @@ class KronosAssetsClient:
         )
 
     @classmethod
+    def resolve_revision(cls, repo: str, revision: str | None) -> str:
+        """校验或自动解析 Hugging Face 仓库的 40 位完整提交 SHA。"""
+        normalized = revision.strip() if isinstance(revision, str) else None
+        if normalized:
+            if not re.fullmatch(r"[0-9a-f]{40}", normalized):
+                raise ValueError("模型与 tokenizer revision 均需使用完整提交 SHA")
+            return normalized
+        from huggingface_hub import HfApi
+
+        sha = HfApi().model_info(repo).sha
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+            raise ValueError(f"无法自动解析 Hugging Face 仓库 {repo} 的完整提交 SHA")
+        return sha
+
+    @classmethod
     def bootstrap(
         cls,
         source: Path,
-        model_revision: str,
-        tokenizer_revision: str,
+        model_revision: str | None = None,
+        tokenizer_revision: str | None = None,
         *,
         model_name: str,
         http: httpx.Client | None = None,
     ) -> tuple[Path, Path]:
-        """下载固定提交版本的上游源码和 Hugging Face 预训练权重。"""
+        """下载固定提交版本的上游源码和 Hugging Face 预训练权重；revision 留空时自动解析最新提交 SHA。"""
         from huggingface_hub import snapshot_download
 
-        if any(not re.fullmatch(r"[0-9a-f]{40}", value) for value in (model_revision, tokenizer_revision)):
-            raise ValueError("模型与 tokenizer revision 均需使用完整提交 SHA")
+        resolved_model_revision = cls.resolve_revision(model_name, model_revision)
+        resolved_tokenizer_revision = cls.resolve_revision(cls.TOKENIZER, tokenizer_revision)
         missing = [
             (name, digest)
             for name, digest in cls._FILES.items()
@@ -80,6 +95,6 @@ class KronosAssetsClient:
                     path.write_bytes(data)
         model, tokenizer = (
             Path(snapshot_download(repo, revision=rev, allow_patterns=["config.json", "model.safetensors"]))
-            for repo, rev in ((model_name, model_revision), (cls.TOKENIZER, tokenizer_revision))
+            for repo, rev in ((model_name, resolved_model_revision), (cls.TOKENIZER, resolved_tokenizer_revision))
         )
         return model, tokenizer

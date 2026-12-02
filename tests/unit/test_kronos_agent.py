@@ -22,7 +22,7 @@ from src.contracts.domains.feature import FeatureSet, ModelPrediction
 from src.contracts.domains.kronos import KronosPredictedBar
 from src.contracts.domains.market_bar import KLineBar
 from src.contracts.enums.trading import HoldingPeriod
-from src.contracts.exceptions import KronosDatasetError
+from src.contracts.exceptions import KronosDatasetError, KronosTrainingError
 from src.services.kronos.backtest_engine import _MappedModel
 
 MODEL_NAME = "test-org/Kronos-test"
@@ -44,6 +44,61 @@ def test_kronos_assets_client_bootstrap_rejects_short_revision(tmp_path: Path) -
         KronosAssetsClient.bootstrap(
             tmp_path / ".upstream", "short-sha", KronosAssetsClient.TOKENIZER_REVISION, model_name=MODEL_NAME
         )
+
+
+def test_kronos_assets_client_bootstrap_auto_resolves_revisions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    file_bytes = {"LICENSE": b"ok"}
+    monkeypatch.setattr(KronosAssetsClient, "_FILES", {"LICENSE": hashlib.sha256(b"ok").hexdigest()})
+
+    resolved_model_sha = "b" * 40
+    resolved_tok_sha = "c" * 40
+    queried: list[str] = []
+
+    class _FakeInfo:
+        def __init__(self, sha: str) -> None:
+            self.sha = sha
+
+    class _FakeHfApi:
+        def model_info(self, repo: str) -> _FakeInfo:
+            queried.append(repo)
+            return _FakeInfo(resolved_model_sha if repo == MODEL_NAME else resolved_tok_sha)
+
+    fake_hf = ModuleType("huggingface_hub")
+    fake_hf.HfApi = _FakeHfApi  # type: ignore[attr-defined]
+    fake_hf.snapshot_download = lambda repo, revision, allow_patterns: str(tmp_path / repo.replace("/", "_") / revision)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
+
+    transport = httpx.MockTransport(lambda _req: httpx.Response(200, content=file_bytes["LICENSE"]))
+    with httpx.Client(transport=transport) as http:
+        model_path, tokenizer_path = KronosAssetsClient.bootstrap(
+            tmp_path / ".upstream",
+            None,
+            "   ",
+            model_name=MODEL_NAME,
+            http=http,
+        )
+
+    assert queried == [MODEL_NAME, KronosAssetsClient.TOKENIZER]
+    assert model_path == tmp_path / "test-org_Kronos-test" / resolved_model_sha
+    assert tokenizer_path == tmp_path / "NeoQuasar_Kronos-Tokenizer-base" / resolved_tok_sha
+
+
+def test_kronos_assets_client_resolve_revision_rejects_invalid_remote_sha(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakeHfApi:
+        def model_info(self, _repo: str) -> object:
+            return type("_Info", (), {"sha": None})()
+
+    fake_hf = ModuleType("huggingface_hub")
+    fake_hf.HfApi = _FakeHfApi  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
+
+    with pytest.raises(ValueError, match="无法自动解析 Hugging Face 仓库"):
+        KronosAssetsClient.resolve_revision(MODEL_NAME, None)
 
 
 def test_kronos_assets_client_bootstrap_uses_httpx_and_verifies_sha256(
@@ -482,7 +537,7 @@ def _make_fake_finetune_env(
 
     fake_torch = SimpleNamespace(
         float32=np.float32,
-        optim=SimpleNamespace(AdamW=lambda _params, lr: _FakeOptimizer()),
+        optim=SimpleNamespace(AdamW=lambda _params, lr, weight_decay=0.01: _FakeOptimizer()),
         random=SimpleNamespace(fork_rng=lambda devices: nullcontext()),
         manual_seed=lambda _seed: None,
         as_tensor=lambda arr, device=None, dtype=None: np.asarray(arr, dtype=dtype or np.float32),
@@ -531,13 +586,39 @@ def test_kronos_finetune_validates_pred_steps_and_sample_length(tmp_path: Path) 
         agent.finetune(train, val, output=tmp_path / "ckpt", pred_steps=4, epochs=1)
 
 
+def test_kronos_finetune_validates_hyperparams_and_lora_config(tmp_path: Path) -> None:
+    """验证微调超参与 LoRA 参数校验失败时统一抛出 KronosTrainingError。"""
+    agent = KronosAgent(is_enabled=True, device="cpu")
+    agent._load = lambda: (_ for _ in ()).throw(AssertionError("校验失败前不应调用 _load"))  # type: ignore[method-assign]
+    train = _make_finetune_samples(2, 4)
+    val = _make_finetune_samples(2, 4)
+
+    with pytest.raises(KronosTrainingError, match="批大小或权重衰减参数无效"):
+        agent.finetune(train, val, output=tmp_path / "ckpt", pred_steps=1, epochs=1, batch_size=0)
+
+    with pytest.raises(KronosTrainingError, match="批大小或权重衰减参数无效"):
+        agent.finetune(train, val, output=tmp_path / "ckpt", pred_steps=1, epochs=1, weight_decay=-0.1)
+
+    with pytest.raises(KronosTrainingError, match="梯度裁剪阈值必须为有限正数"):
+        agent.finetune(train, val, output=tmp_path / "ckpt", pred_steps=1, epochs=1, grad_clip=0.0)
+
+    with pytest.raises(KronosTrainingError, match="LoRA 秩（rank）必须为正整数"):
+        agent.finetune(train, val, output=tmp_path / "ckpt", pred_steps=1, epochs=1, use_lora=True, lora_rank=0)
+
+    with pytest.raises(KronosTrainingError, match="LoRA 缩放系数（alpha）必须为有限正数"):
+        agent.finetune(train, val, output=tmp_path / "ckpt", pred_steps=1, epochs=1, use_lora=True, lora_alpha=0.0)
+
+    with pytest.raises(KronosTrainingError, match="LoRA Dropout 必须在"):
+        agent.finetune(train, val, output=tmp_path / "ckpt", pred_steps=1, epochs=1, use_lora=True, lora_dropout=1.0)
+
+
 def test_kronos_finetune_shuffles_across_epochs_and_restores_eval_on_error(tmp_path: Path) -> None:
     """验证多轮微调不会重置随机种子，且异常中断时仍会恢复模型为 eval() 模式。"""
     train = _make_finetune_samples(8, 5)
     val = _make_finetune_samples(2, 5)
 
     agent, seen_epochs, mode_events = _make_fake_finetune_env(fail_on_train_step=False)
-    sample_count, best_loss = agent.finetune(
+    summary = agent.finetune(
         train,
         val,
         output=tmp_path / "ckpt",
@@ -545,8 +626,8 @@ def test_kronos_finetune_shuffles_across_epochs_and_restores_eval_on_error(tmp_p
         epochs=3,
         seed=42,
     )
-    assert sample_count == 8
-    assert best_loss == 0.25
+    assert summary.sample_count == 8
+    assert summary.best_val_loss == 0.25
     assert len(seen_epochs) == 3
     assert seen_epochs[0] != seen_epochs[1] or seen_epochs[1] != seen_epochs[2]
     assert mode_events[-1] == "eval"

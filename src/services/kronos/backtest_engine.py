@@ -190,6 +190,7 @@ class KronosBacktestEngine:
         horizon: HoldingPeriod,
         window: tuple[float, float],
         *,
+        steps: int,
         precomputed: dict[int, float],
     ) -> KronosHorizonBacktestMetrics | None:
         key = horizon.value
@@ -201,22 +202,31 @@ class KronosBacktestEngine:
         idx, label = idx[keep], label[keep]
         if len(idx) == 0:
             return None
+        raw_preds: list[float] = []
         preds: list[float] = []
         probs: list[float] = []
         lcbs: list[float] = []
         for raw_i in idx:
-            pred = model.calibrate_return(precomputed[int(raw_i)], horizon)
+            raw_ret = precomputed[int(raw_i)]
+            raw_preds.append(raw_ret)
+            pred = model.calibrate_return(raw_ret, horizon)
             preds.append(pred.expected_net_return)
             probs.append(pred.win_probability)
             lcbs.append(pred.net_return_lcb)
+        raw_arr = np.asarray(raw_preds, dtype=np.float64)
         pred_arr = np.asarray(preds, dtype=np.float64)
         actual = label.astype(np.float64)
+        closes = arrays["close"]
+        actual_gross = (closes[idx + steps] - closes[idx]) / closes[idx]
         ic, rank_ic = self._correlations(pred_arr, actual)
         return KronosHorizonBacktestMetrics(
             horizon=horizon,
             sample_count=len(actual),
             mae=round(float(np.mean(np.abs(pred_arr - actual))), 6),
             directional_accuracy=round(float(np.mean((pred_arr > 0) == (actual > 0))), 4),
+            gross_directional_accuracy=round(float(np.mean((raw_arr > 0) == (actual_gross > 0))), 4),
+            positive_pred_rate=round(float(np.mean(pred_arr > 0)), 4),
+            positive_actual_rate=round(float(np.mean(actual > 0)), 4),
             brier_score=round(float(np.mean((np.asarray(probs) - (actual > 0)) ** 2)), 6),
             lcb_coverage=round(float(np.mean(actual >= np.asarray(lcbs))), 4),
             ic=ic,
@@ -265,6 +275,7 @@ class KronosBacktestEngine:
         )
         decision_engine = self._decision.for_backtest(
             edge_threshold=request.edge_threshold,
+            exit_threshold=request.exit_threshold,
             use_lcb_gate=request.use_lcb_gate,
             apply_news_risk=request.apply_news_risk,
         )
@@ -396,11 +407,13 @@ class KronosBacktestEngine:
 
         metrics: dict[str, KronosHorizonBacktestMetrics] = {}
         for horizon in model.horizons:
+            steps = manifest.horizon_steps.get(horizon.value) or self._builder.horizon_steps(horizon, manifest.freq)
             item = self._evaluate_horizon(
                 model,
                 arrays,
                 horizon,
                 (start_epoch, end_epoch),
+                steps=steps,
                 precomputed=precomputed_by_horizon.get(horizon, {}),
             )
             if item is not None:

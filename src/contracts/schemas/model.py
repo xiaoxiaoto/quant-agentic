@@ -97,7 +97,15 @@ class TrainingPipelineRequest(BaseModel):
         description="持仓周期列表",
     )
     n_splits: int = Field(default=3, ge=1, le=10, description="滚动验证折数")
-    num_boost_round: int = Field(default=80, ge=10, le=500, description="迭代轮数")
+    num_boost_round: int = Field(default=40, ge=10, le=500, description="迭代轮数")
+    learning_rate: float = Field(default=0.02, gt=0.0, le=1.0, allow_inf_nan=False, description="学习率")
+    max_depth: int = Field(default=3, ge=-1, le=16, description="最大树深（-1 表示不限制）")
+    num_leaves: int = Field(default=7, ge=2, le=63, description="最大叶节点数")
+    min_data_in_leaf: int = Field(default=5, ge=1, le=200, description="叶节点最小样本数")
+    reg_alpha: float = Field(default=0.1, ge=0.0, allow_inf_nan=False, description="L1 正则系数")
+    reg_lambda: float = Field(default=1.0, ge=0.0, allow_inf_nan=False, description="L2 正则系数")
+    feature_fraction: float = Field(default=0.8, gt=0.0, le=1.0, allow_inf_nan=False, description="特征采样比例")
+    bagging_fraction: float = Field(default=1.0, gt=0.0, le=1.0, allow_inf_nan=False, description="样本采样比例")
     confidence_level: float = Field(default=0.9, gt=0.5, lt=1.0, allow_inf_nan=False, description="收益下界置信度")
     export_samples_path: str | None = Field(default=None, min_length=1, description="样本导出路径（可选，.jsonl）")
     output_model_dir: str | None = Field(
@@ -187,7 +195,15 @@ class LightGBMValidateRequest(BaseModel):
         description="持仓周期列表",
     )
     n_splits: int = Field(default=3, ge=1, le=10, description="滚动验证折数")
-    num_boost_round: int = Field(default=80, ge=10, le=500, description="迭代轮数")
+    num_boost_round: int = Field(default=40, ge=10, le=500, description="迭代轮数")
+    learning_rate: float = Field(default=0.02, gt=0.0, le=1.0, allow_inf_nan=False, description="学习率")
+    max_depth: int = Field(default=3, ge=-1, le=16, description="最大树深（-1 表示不限制）")
+    num_leaves: int = Field(default=7, ge=2, le=63, description="最大叶节点数")
+    min_data_in_leaf: int = Field(default=5, ge=1, le=200, description="叶节点最小样本数")
+    reg_alpha: float = Field(default=0.1, ge=0.0, allow_inf_nan=False, description="L1 正则系数")
+    reg_lambda: float = Field(default=1.0, ge=0.0, allow_inf_nan=False, description="L2 正则系数")
+    feature_fraction: float = Field(default=0.8, gt=0.0, le=1.0, allow_inf_nan=False, description="特征采样比例")
+    bagging_fraction: float = Field(default=1.0, gt=0.0, le=1.0, allow_inf_nan=False, description="样本采样比例")
     confidence_level: float = Field(default=0.9, gt=0.5, lt=1.0, allow_inf_nan=False, description="收益下界置信度")
     exclude_synthetic: bool = Field(default=True, description="是否排除模拟合成报价")
 
@@ -232,7 +248,15 @@ class LightGBMTrainRequest(BaseModel):
         min_length=1,
         description="持仓周期列表",
     )
-    num_boost_round: int = Field(default=80, ge=10, le=500, description="迭代轮数")
+    num_boost_round: int = Field(default=40, ge=10, le=500, description="迭代轮数")
+    learning_rate: float = Field(default=0.02, gt=0.0, le=1.0, allow_inf_nan=False, description="学习率")
+    max_depth: int = Field(default=3, ge=-1, le=16, description="最大树深（-1 表示不限制）")
+    num_leaves: int = Field(default=7, ge=2, le=63, description="最大叶节点数")
+    min_data_in_leaf: int = Field(default=5, ge=1, le=200, description="叶节点最小样本数")
+    reg_alpha: float = Field(default=0.1, ge=0.0, allow_inf_nan=False, description="L1 正则系数")
+    reg_lambda: float = Field(default=1.0, ge=0.0, allow_inf_nan=False, description="L2 正则系数")
+    feature_fraction: float = Field(default=0.8, gt=0.0, le=1.0, allow_inf_nan=False, description="特征采样比例")
+    bagging_fraction: float = Field(default=1.0, gt=0.0, le=1.0, allow_inf_nan=False, description="样本采样比例")
     confidence_level: float = Field(default=0.9, gt=0.5, lt=1.0, allow_inf_nan=False, description="收益下界置信度")
     output_model_dir: str | None = Field(
         default=None,

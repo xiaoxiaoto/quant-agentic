@@ -370,12 +370,91 @@ export function QlibParamForm({ nodeId, params, linkedHints, onUpdate }: QlibPar
           />
         )}
         <NumericInputField
-          label="迭代轮数"
-          min={10}
-          max={500}
-          value={p.num_boost_round}
-          onChange={(num_boost_round) => onUpdate("train", { num_boost_round })}
+          label="收益下界置信度"
+          step="0.05"
+          min={0.55}
+          max={0.99}
+          value={p.confidence_level}
+          onChange={(confidence_level) => onUpdate("train", { confidence_level })}
         />
+        {(p.model_type ?? "lgb") === "lgb" ? (
+          <>
+            <NumericInputField
+              label="迭代轮数"
+              min={10}
+              max={500}
+              value={p.num_boost_round}
+              onChange={(num_boost_round) => onUpdate("train", { num_boost_round })}
+            />
+            <NumericInputField
+              label="学习率"
+              step="0.01"
+              min={0.001}
+              max={1}
+              value={p.lgb_learning_rate}
+              onChange={(lgb_learning_rate) => onUpdate("train", { lgb_learning_rate })}
+            />
+            <NumericInputField
+              label="最大树深"
+              min={2}
+              max={8}
+              value={p.lgb_max_depth}
+              onChange={(lgb_max_depth) => onUpdate("train", { lgb_max_depth })}
+            />
+            <NumericInputField
+              label="最大叶节点数"
+              min={4}
+              max={31}
+              value={p.lgb_num_leaves}
+              onChange={(lgb_num_leaves) => onUpdate("train", { lgb_num_leaves })}
+            />
+            <NumericInputField
+              label="叶节点最小样本数"
+              min={1}
+              max={200}
+              value={p.lgb_min_data_in_leaf}
+              onChange={(lgb_min_data_in_leaf) => onUpdate("train", { lgb_min_data_in_leaf })}
+            />
+            <NumericInputField
+              label="L1 正则系数"
+              step="0.1"
+              min={0}
+              value={p.lgb_reg_alpha}
+              onChange={(lgb_reg_alpha) => onUpdate("train", { lgb_reg_alpha })}
+            />
+            <NumericInputField
+              label="L2 正则系数"
+              step="0.1"
+              min={0}
+              value={p.lgb_reg_lambda}
+              onChange={(lgb_reg_lambda) => onUpdate("train", { lgb_reg_lambda })}
+            />
+            <NumericInputField
+              label="特征采样比例"
+              step="0.1"
+              min={0.1}
+              max={1}
+              value={p.lgb_feature_fraction}
+              onChange={(lgb_feature_fraction) => onUpdate("train", { lgb_feature_fraction })}
+            />
+            <NumericInputField
+              label="样本采样比例"
+              step="0.1"
+              min={0.1}
+              max={1}
+              value={p.lgb_bagging_fraction}
+              onChange={(lgb_bagging_fraction) => onUpdate("train", { lgb_bagging_fraction })}
+            />
+          </>
+        ) : (
+          <NumericInputField
+            label="岭回归 L2 正则系数"
+            step="0.1"
+            min={0.0001}
+            value={p.ridge_alpha}
+            onChange={(ridge_alpha) => onUpdate("train", { ridge_alpha })}
+          />
+        )}
         <div className="col-span-2">
           <span className="text-slate-400">持仓周期</span>
           <HorizonMultiSelect
@@ -531,13 +610,90 @@ export function QlibParamForm({ nodeId, params, linkedHints, onUpdate }: QlibPar
             />
           </>
         )}
-        {p.model_type === "lgb" && (
+        <NumericInputField
+          label="收益下界置信度"
+          step="0.05"
+          min={0.55}
+          max={0.99}
+          value={p.confidence_level}
+          onChange={(confidence_level) => onUpdate("backtest", { confidence_level })}
+        />
+        {(p.model_type ?? "lgb") === "lgb" ? (
+          <>
+            <NumericInputField
+              label="迭代轮数"
+              min={10}
+              max={500}
+              value={p.num_boost_round}
+              onChange={(num_boost_round) => onUpdate("backtest", { num_boost_round })}
+            />
+            <NumericInputField
+              label="学习率"
+              step="0.01"
+              min={0.001}
+              max={1}
+              value={p.lgb_learning_rate}
+              onChange={(lgb_learning_rate) => onUpdate("backtest", { lgb_learning_rate })}
+            />
+            <NumericInputField
+              label="最大树深"
+              min={2}
+              max={8}
+              value={p.lgb_max_depth}
+              onChange={(lgb_max_depth) => onUpdate("backtest", { lgb_max_depth })}
+            />
+            <NumericInputField
+              label="最大叶节点数"
+              min={4}
+              max={31}
+              value={p.lgb_num_leaves}
+              onChange={(lgb_num_leaves) => onUpdate("backtest", { lgb_num_leaves })}
+            />
+            <NumericInputField
+              label="叶节点最小样本数"
+              min={1}
+              max={200}
+              value={p.lgb_min_data_in_leaf}
+              onChange={(lgb_min_data_in_leaf) => onUpdate("backtest", { lgb_min_data_in_leaf })}
+            />
+            <NumericInputField
+              label="L1 正则系数"
+              step="0.1"
+              min={0}
+              value={p.lgb_reg_alpha}
+              onChange={(lgb_reg_alpha) => onUpdate("backtest", { lgb_reg_alpha })}
+            />
+            <NumericInputField
+              label="L2 正则系数"
+              step="0.1"
+              min={0}
+              value={p.lgb_reg_lambda}
+              onChange={(lgb_reg_lambda) => onUpdate("backtest", { lgb_reg_lambda })}
+            />
+            <NumericInputField
+              label="特征采样比例"
+              step="0.1"
+              min={0.1}
+              max={1}
+              value={p.lgb_feature_fraction}
+              onChange={(lgb_feature_fraction) => onUpdate("backtest", { lgb_feature_fraction })}
+            />
+            <NumericInputField
+              label="样本采样比例"
+              step="0.1"
+              min={0.1}
+              max={1}
+              value={p.lgb_bagging_fraction}
+              onChange={(lgb_bagging_fraction) => onUpdate("backtest", { lgb_bagging_fraction })}
+            />
+          </>
+        ) : (
           <NumericInputField
-            label="迭代轮数"
-            min={10}
-            max={500}
-            value={p.num_boost_round}
-            onChange={(num_boost_round) => onUpdate("backtest", { num_boost_round })}
+            label="岭回归 L2 正则系数"
+            step="0.1"
+            min={0.0001}
+            value={p.ridge_alpha}
+            onChange={(ridge_alpha) => onUpdate("backtest", { ridge_alpha })}
           />
         )}
         <NumericInputField

@@ -141,6 +141,65 @@ export function LightGBMParamForm({ nodeId, params, linkedHints, onUpdate }: Lig
           onChange={(num_boost_round) => onUpdate("validate", { num_boost_round })}
         />
         <NumericInputField
+          label="学习率"
+          step="0.01"
+          min={0.001}
+          max={1}
+          value={p.learning_rate}
+          onChange={(learning_rate) => onUpdate("validate", { learning_rate })}
+        />
+        <NumericInputField
+          label="最大树深（-1 不限）"
+          min={-1}
+          max={16}
+          value={p.max_depth}
+          onChange={(max_depth) => onUpdate("validate", { max_depth })}
+        />
+        <NumericInputField
+          label="最大叶节点数"
+          min={2}
+          max={63}
+          value={p.num_leaves}
+          onChange={(num_leaves) => onUpdate("validate", { num_leaves })}
+        />
+        <NumericInputField
+          label="叶节点最小样本数"
+          min={1}
+          max={200}
+          value={p.min_data_in_leaf}
+          onChange={(min_data_in_leaf) => onUpdate("validate", { min_data_in_leaf })}
+        />
+        <NumericInputField
+          label="L1 正则系数"
+          step="0.1"
+          min={0}
+          value={p.reg_alpha}
+          onChange={(reg_alpha) => onUpdate("validate", { reg_alpha })}
+        />
+        <NumericInputField
+          label="L2 正则系数"
+          step="0.1"
+          min={0}
+          value={p.reg_lambda}
+          onChange={(reg_lambda) => onUpdate("validate", { reg_lambda })}
+        />
+        <NumericInputField
+          label="特征采样比例"
+          step="0.1"
+          min={0.1}
+          max={1}
+          value={p.feature_fraction}
+          onChange={(feature_fraction) => onUpdate("validate", { feature_fraction })}
+        />
+        <NumericInputField
+          label="样本采样比例"
+          step="0.1"
+          min={0.1}
+          max={1}
+          value={p.bagging_fraction}
+          onChange={(bagging_fraction) => onUpdate("validate", { bagging_fraction })}
+        />
+        <NumericInputField
           label="收益下界置信度"
           step="0.05"
           min={0.55}
@@ -192,6 +251,65 @@ export function LightGBMParamForm({ nodeId, params, linkedHints, onUpdate }: Lig
           max={500}
           value={p.num_boost_round}
           onChange={(num_boost_round) => onUpdate("train", { num_boost_round })}
+        />
+        <NumericInputField
+          label="学习率"
+          step="0.01"
+          min={0.001}
+          max={1}
+          value={p.learning_rate}
+          onChange={(learning_rate) => onUpdate("train", { learning_rate })}
+        />
+        <NumericInputField
+          label="最大树深（-1 不限）"
+          min={-1}
+          max={16}
+          value={p.max_depth}
+          onChange={(max_depth) => onUpdate("train", { max_depth })}
+        />
+        <NumericInputField
+          label="最大叶节点数"
+          min={2}
+          max={63}
+          value={p.num_leaves}
+          onChange={(num_leaves) => onUpdate("train", { num_leaves })}
+        />
+        <NumericInputField
+          label="叶节点最小样本数"
+          min={1}
+          max={200}
+          value={p.min_data_in_leaf}
+          onChange={(min_data_in_leaf) => onUpdate("train", { min_data_in_leaf })}
+        />
+        <NumericInputField
+          label="L1 正则系数"
+          step="0.1"
+          min={0}
+          value={p.reg_alpha}
+          onChange={(reg_alpha) => onUpdate("train", { reg_alpha })}
+        />
+        <NumericInputField
+          label="L2 正则系数"
+          step="0.1"
+          min={0}
+          value={p.reg_lambda}
+          onChange={(reg_lambda) => onUpdate("train", { reg_lambda })}
+        />
+        <NumericInputField
+          label="特征采样比例"
+          step="0.1"
+          min={0.1}
+          max={1}
+          value={p.feature_fraction}
+          onChange={(feature_fraction) => onUpdate("train", { feature_fraction })}
+        />
+        <NumericInputField
+          label="样本采样比例"
+          step="0.1"
+          min={0.1}
+          max={1}
+          value={p.bagging_fraction}
+          onChange={(bagging_fraction) => onUpdate("train", { bagging_fraction })}
         />
         <NumericInputField
           label="收益下界置信度"

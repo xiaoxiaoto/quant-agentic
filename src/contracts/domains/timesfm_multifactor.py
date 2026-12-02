@@ -64,6 +64,10 @@ class TimesFMFinetuneSummary(BaseModel):
     """主干模型微调摘要。"""
 
     enabled: bool = Field(default=False, description="是否执行了微调")
+    use_lora: bool = Field(default=False, description="是否启用 LoRA 低秩微调")
+    lora_rank: int | None = Field(default=None, ge=1, description="LoRA 秩（r）")
+    lora_alpha: float | None = Field(default=None, gt=0.0, description="LoRA 缩放系数")
+    lora_adapted_layers: int = Field(default=0, ge=0, description="注入 LoRA 的线性层数量")
     epochs: int = Field(default=0, ge=0, description="微调轮数")
     learning_rate: float = Field(default=0.0, ge=0.0, description="学习率")
     unfreeze_last_layers: int = Field(default=0, ge=0, description="额外解冻的末尾 Transformer 层数")

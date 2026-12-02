@@ -119,12 +119,23 @@ class KronosPipelineService:
             latest_dataset=self._latest_dataset(),
         )
 
-    def bootstrap(self, model_revision: str, tokenizer_revision: str, *, model_name: str) -> KronosActiveAssets:
-        """下载并登记固定版本预训练权重与分词器。"""
+    def bootstrap(
+        self,
+        model_revision: str | None = None,
+        tokenizer_revision: str | None = None,
+        *,
+        model_name: str,
+    ) -> KronosActiveAssets:
+        """下载并登记预训练权重与分词器；未指定 revision 时自动解析最新完整提交 SHA。"""
+        resolved_model_revision = KronosAssetsClient.resolve_revision(model_name, model_revision)
+        resolved_tokenizer_revision = KronosAssetsClient.resolve_revision(
+            KronosAssetsClient.TOKENIZER,
+            tokenizer_revision,
+        )
         model, tokenizer = KronosAssetsClient.bootstrap(
             self._repo.upstream_source_dir,
-            model_revision,
-            tokenizer_revision,
+            resolved_model_revision,
+            resolved_tokenizer_revision,
             model_name=model_name,
         )
         record = KronosActiveAssets(
@@ -132,8 +143,8 @@ class KronosPipelineService:
             model=str(model),
             model_name=model_name,
             tokenizer=str(tokenizer),
-            model_revision=model_revision,
-            tokenizer_revision=tokenizer_revision,
+            model_revision=resolved_model_revision,
+            tokenizer_revision=resolved_tokenizer_revision,
         )
         self._repo.save_active_assets(record)
         return record

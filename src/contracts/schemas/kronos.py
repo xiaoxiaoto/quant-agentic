@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Annotated
+
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from src.contracts.domains.benchmark import BacktestSummary
@@ -89,8 +91,24 @@ class KronosTrainRequest(KronosRequest):
     max_samples: int | None = Field(default=None, ge=30, description="每持仓周期最大训练样本数（均匀抽样）")
     seed: int = Field(default=42, ge=0, le=2**32 - 1, description="随机种子")
     sample_count: int = Field(default=8, ge=1, le=32, description="推理采样条数")
-    finetune_epochs: int = Field(default=1, ge=1, le=20, description="主干微调轮数")
-    finetune_lr: float = Field(default=1e-4, gt=0.0, allow_inf_nan=False, description="微调学习率")
+    finetune_epochs: int = Field(default=5, ge=1, le=20, description="主干微调轮数")
+    finetune_horizon: HoldingPeriod | None = Field(
+        default=None,
+        description="主干微调目标持有期（留空优先对齐 1w，否则取首个持有期）",
+    )
+    finetune_lr: float = Field(default=3e-4, gt=0.0, allow_inf_nan=False, description="微调学习率")
+    finetune_batch_size: int = Field(default=4, ge=1, le=32, description="微调批大小")
+    finetune_weight_decay: float = Field(default=0.01, ge=0.0, le=1.0, allow_inf_nan=False, description="微调权重衰减")
+    finetune_grad_clip: float = Field(
+        default=3.0, gt=0.0, le=100.0, allow_inf_nan=False, description="微调梯度裁剪阈值"
+    )
+    use_lora: bool = Field(default=False, description="是否启用 LoRA 低秩微调")
+    lora_rank: int = Field(default=16, ge=1, le=128, description="LoRA 秩（r）")
+    lora_alpha: float = Field(default=32.0, gt=0.0, le=512.0, allow_inf_nan=False, description="LoRA 缩放系数（alpha）")
+    lora_dropout: float = Field(default=0.05, ge=0.0, lt=1.0, allow_inf_nan=False, description="LoRA Dropout 比例")
+    lora_target_modules: list[Annotated[str, Field(min_length=1)]] | None = Field(
+        default=None, min_length=1, description="可选 LoRA 目标线性层名称，留空默认匹配注意力投影层"
+    )
     output_model_dir: str | None = Field(default=None, min_length=1, description="模型导出目录（可选）")
 
 
@@ -113,7 +131,13 @@ class KronosBacktestRequest(KronosRequest):
     trade_grams_per_order: float = Field(default=2.0, gt=0.0, allow_inf_nan=False, description="单笔交易量（克）")
     dca_step_interval: int = Field(default=5, ge=1, description="定投基准间隔")
     edge_threshold: float = Field(default=0.001, allow_inf_nan=False, description="开仓净收益门槛")
-    use_lcb_gate: bool = Field(default=True, description="开仓是否要求收益置信下界（LCB）超过门槛")
+    exit_threshold: float = Field(
+        default=-0.005,
+        le=0.0,
+        allow_inf_nan=False,
+        description="平仓净收益恶化阈值（低于此值触发全仓卖出）",
+    )
+    use_lcb_gate: bool = Field(default=False, description="开仓是否要求收益置信下界（LCB）超过门槛")
     apply_news_risk: bool = Field(default=False, description="历史回测是否启用实时新闻风控拦截")
     start_time: AwareDatetime | None = Field(default=None, description="可选回测起始（不得早于校准结束）")
     end_time: AwareDatetime | None = Field(default=None, description="可选回测结束")
@@ -123,6 +147,13 @@ class KronosBacktestRequest(KronosRequest):
         """校验回测起始时间不得晚于结束时间。"""
         if self.start_time is not None and self.end_time is not None and self.start_time > self.end_time:
             raise ValueError("回测起始时间不得晚于结束时间")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_thresholds(self) -> KronosBacktestRequest:
+        """校验开仓阈值不低于平仓阈值。"""
+        if self.edge_threshold < self.exit_threshold:
+            raise ValueError("开仓阈值 edge_threshold 不得小于平仓阈值 exit_threshold")
         return self
 
 

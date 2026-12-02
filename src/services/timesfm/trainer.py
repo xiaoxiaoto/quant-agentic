@@ -69,7 +69,19 @@ class TimesFMTrainer:
 
     @staticmethod
     def _train_lgb_pair(
-        train_x: np.ndarray, train_y: np.ndarray, feature_names: list[str], rounds: int
+        train_x: np.ndarray,
+        train_y: np.ndarray,
+        feature_names: list[str],
+        rounds: int,
+        *,
+        learning_rate: float = 0.05,
+        max_depth: int = -1,
+        num_leaves: int = 7,
+        min_data_in_leaf: int = 5,
+        reg_alpha: float = 0.0,
+        reg_lambda: float = 0.0,
+        feature_fraction: float = 1.0,
+        bagging_fraction: float = 1.0,
     ) -> tuple[lgb.Booster, lgb.Booster]:
         params = {
             "verbosity": -1,
@@ -77,9 +89,15 @@ class TimesFMTrainer:
             "seed": 42,
             "deterministic": True,
             "force_col_wise": True,
-            "num_leaves": 7,
-            "min_data_in_leaf": 5,
-            "learning_rate": 0.05,
+            "max_depth": max_depth,
+            "num_leaves": num_leaves,
+            "min_data_in_leaf": min_data_in_leaf,
+            "learning_rate": learning_rate,
+            "lambda_l1": reg_alpha,
+            "lambda_l2": reg_lambda,
+            "feature_fraction": feature_fraction,
+            "bagging_fraction": bagging_fraction,
+            "bagging_freq": 1 if bagging_fraction < 1.0 else 0,
         }
         regressor = lgb.train(
             {**params, "objective": "regression"},
@@ -149,6 +167,15 @@ class TimesFMTrainer:
         feature_names: list[str],
         rounds: int,
         confidence: float,
+        lgb_learning_rate: float = 0.05,
+        lgb_max_depth: int = -1,
+        lgb_num_leaves: int = 7,
+        lgb_min_data_in_leaf: int = 5,
+        lgb_reg_alpha: float = 0.0,
+        lgb_reg_lambda: float = 0.0,
+        lgb_feature_fraction: float = 1.0,
+        lgb_bagging_fraction: float = 1.0,
+        ridge_alpha: float = 1.0,
     ) -> dict[str, Any]:
         """在时间有序样本上按 75%/25% 清洗切分训练融合头并独立校准。"""
         count = len(pool["y"])
@@ -164,7 +191,20 @@ class TimesFMTrainer:
         if len(set((train_y > 0).tolist())) < 2 or len(set((cal_y > 0).tolist())) < 2:
             raise ValueError("训练集与校准集必须各自包含盈利与亏损样本")
         if head == "lgb":
-            regressor, classifier = self._train_lgb_pair(train_x, train_y, feature_names, rounds)
+            regressor, classifier = self._train_lgb_pair(
+                train_x,
+                train_y,
+                feature_names,
+                rounds,
+                learning_rate=lgb_learning_rate,
+                max_depth=lgb_max_depth,
+                num_leaves=lgb_num_leaves,
+                min_data_in_leaf=lgb_min_data_in_leaf,
+                reg_alpha=lgb_reg_alpha,
+                reg_lambda=lgb_reg_lambda,
+                feature_fraction=lgb_feature_fraction,
+                bagging_fraction=lgb_bagging_fraction,
+            )
             lgb_threads = 1 if sys.platform == "darwin" else 2
             cal_pred = np.asarray(regressor.predict(cal_x, num_threads=lgb_threads), dtype=np.float64)
             cal_scores = np.asarray(
@@ -175,7 +215,7 @@ class TimesFMTrainer:
                 "classifier": classifier.model_to_string(),
             }
         else:
-            extra = self._fit_ridge(train_x, train_y)
+            extra = self._fit_ridge(train_x, train_y, alpha=ridge_alpha)
             cal_pred, cal_scores = self._predict_entry(extra, head, cal_x)
         return TimesFMMultiFactorAgent.fit_calibration_entry(
             cal_predicted=cal_pred,
@@ -200,6 +240,15 @@ class TimesFMTrainer:
         rounds: int,
         confidence: float,
         min_test_epoch: float | None = None,
+        lgb_learning_rate: float = 0.05,
+        lgb_max_depth: int = -1,
+        lgb_num_leaves: int = 7,
+        lgb_min_data_in_leaf: int = 5,
+        lgb_reg_alpha: float = 0.0,
+        lgb_reg_lambda: float = 0.0,
+        lgb_feature_fraction: float = 1.0,
+        lgb_bagging_fraction: float = 1.0,
+        ridge_alpha: float = 1.0,
     ) -> tuple[list[WalkForwardFoldReport], dict[str, float]]:
         total = len(pool["y"])
         folds: list[WalkForwardFoldReport] = []
@@ -226,7 +275,20 @@ class TimesFMTrainer:
             train_pool = {key: value[:test_start][keep] for key, value in pool.items()}
             try:
                 entry = self._fit_window(
-                    train_pool, head=head, feature_names=feature_names, rounds=rounds, confidence=confidence
+                    train_pool,
+                    head=head,
+                    feature_names=feature_names,
+                    rounds=rounds,
+                    confidence=confidence,
+                    lgb_learning_rate=lgb_learning_rate,
+                    lgb_max_depth=lgb_max_depth,
+                    lgb_num_leaves=lgb_num_leaves,
+                    lgb_min_data_in_leaf=lgb_min_data_in_leaf,
+                    lgb_reg_alpha=lgb_reg_alpha,
+                    lgb_reg_lambda=lgb_reg_lambda,
+                    lgb_feature_fraction=lgb_feature_fraction,
+                    lgb_bagging_fraction=lgb_bagging_fraction,
+                    ridge_alpha=ridge_alpha,
                 )
             except ValueError:
                 continue
@@ -320,6 +382,12 @@ class TimesFMTrainer:
             learning_rate=request.finetune_lr,
             batch_size=request.finetune_batch_size,
             unfreeze_last_layers=request.unfreeze_last_layers,
+            weight_decay=request.finetune_weight_decay,
+            use_lora=request.use_lora,
+            lora_rank=request.lora_rank,
+            lora_alpha=request.lora_alpha,
+            lora_dropout=request.lora_dropout,
+            lora_target_modules=request.lora_target_modules,
         )
 
     def _build_pool(
@@ -451,6 +519,15 @@ class TimesFMTrainer:
                 rounds=request.num_boost_round,
                 confidence=request.confidence_level,
                 min_test_epoch=min_test_epoch,
+                lgb_learning_rate=request.lgb_learning_rate,
+                lgb_max_depth=request.lgb_max_depth,
+                lgb_num_leaves=request.lgb_num_leaves,
+                lgb_min_data_in_leaf=request.lgb_min_data_in_leaf,
+                lgb_reg_alpha=request.lgb_reg_alpha,
+                lgb_reg_lambda=request.lgb_reg_lambda,
+                lgb_feature_fraction=request.lgb_feature_fraction,
+                lgb_bagging_fraction=request.lgb_bagging_fraction,
+                ridge_alpha=request.ridge_alpha,
             )
             folds_by_horizon[horizon.value] = folds
             if summary:
@@ -462,6 +539,15 @@ class TimesFMTrainer:
                     feature_names=feature_names,
                     rounds=request.num_boost_round,
                     confidence=request.confidence_level,
+                    lgb_learning_rate=request.lgb_learning_rate,
+                    lgb_max_depth=request.lgb_max_depth,
+                    lgb_num_leaves=request.lgb_num_leaves,
+                    lgb_min_data_in_leaf=request.lgb_min_data_in_leaf,
+                    lgb_reg_alpha=request.lgb_reg_alpha,
+                    lgb_reg_lambda=request.lgb_reg_lambda,
+                    lgb_feature_fraction=request.lgb_feature_fraction,
+                    lgb_bagging_fraction=request.lgb_bagging_fraction,
+                    ridge_alpha=request.ridge_alpha,
                 )
             except ValueError as exc:
                 raise TimesFMTrainingError(f"{horizon.value} 期限融合头训练失败：{exc}") from exc

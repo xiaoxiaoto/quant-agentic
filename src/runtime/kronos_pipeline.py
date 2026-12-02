@@ -74,8 +74,17 @@ class KronosPipelineCommand:
         parser.add_argument("--max-samples", type=int, default=None)
         parser.add_argument("--seed", type=int, default=42)
         parser.add_argument("--sample-count", type=int, default=8)
-        parser.add_argument("--epochs", type=int, default=1)
-        parser.add_argument("--lr", type=float, default=1e-4)
+        parser.add_argument("--epochs", type=int, default=5)
+        parser.add_argument("--finetune-horizon", default=None, help="主干微调目标持有期（缺省优先对齐 1w）")
+        parser.add_argument("--lr", type=float, default=3e-4)
+        parser.add_argument("--finetune-batch-size", type=int, default=4)
+        parser.add_argument("--finetune-weight-decay", type=float, default=0.01)
+        parser.add_argument("--finetune-grad-clip", type=float, default=3.0)
+        parser.add_argument("--use-lora", action="store_true")
+        parser.add_argument("--lora-rank", type=int, default=16)
+        parser.add_argument("--lora-alpha", type=float, default=32.0)
+        parser.add_argument("--lora-dropout", type=float, default=0.05)
+        parser.add_argument("--lora-target-modules", nargs="+", default=None)
 
     @classmethod
     def _add_backtest_args(cls, parser: argparse.ArgumentParser) -> None:
@@ -83,7 +92,13 @@ class KronosPipelineCommand:
         parser.add_argument("--trade-grams", type=float, default=2.0)
         parser.add_argument("--dca-interval", type=int, default=5)
         parser.add_argument("--edge-threshold", type=float, default=0.001, help="开仓净收益门槛")
-        parser.add_argument("--no-lcb-gate", action="store_true", help="关闭开仓收益置信下界（LCB）门禁")
+        parser.add_argument("--exit-threshold", type=float, default=-0.005, help="平仓净收益恶化阈值")
+        parser.add_argument(
+            "--use-lcb-gate",
+            action=argparse.BooleanOptionalAction,
+            default=False,
+            help="开仓是否启用收益置信下界（LCB）门禁（默认关闭）",
+        )
         parser.add_argument("--apply-news-risk", action="store_true", help="历史回测启用实时新闻风控拦截")
         parser.add_argument("--bt-start-time", default=None)
         parser.add_argument("--bt-end-time", default=None)
@@ -117,7 +132,16 @@ class KronosPipelineCommand:
             seed=args.seed,
             sample_count=args.sample_count,
             finetune_epochs=args.epochs,
+            finetune_horizon=HoldingPeriod(args.finetune_horizon) if args.finetune_horizon else None,
             finetune_lr=args.lr,
+            finetune_batch_size=args.finetune_batch_size,
+            finetune_weight_decay=args.finetune_weight_decay,
+            finetune_grad_clip=args.finetune_grad_clip,
+            use_lora=args.use_lora,
+            lora_rank=args.lora_rank,
+            lora_alpha=args.lora_alpha,
+            lora_dropout=args.lora_dropout,
+            lora_target_modules=args.lora_target_modules,
             output_model_dir=getattr(args, "output_model", None) if args.command == "train" else None,
         )
 
@@ -131,7 +155,8 @@ class KronosPipelineCommand:
             trade_grams_per_order=args.trade_grams,
             dca_step_interval=args.dca_interval,
             edge_threshold=args.edge_threshold,
-            use_lcb_gate=not args.no_lcb_gate,
+            exit_threshold=args.exit_threshold,
+            use_lcb_gate=args.use_lcb_gate,
             apply_news_risk=args.apply_news_risk,
             start_time=cls._parse_time(args.bt_start_time),
             end_time=cls._parse_time(args.bt_end_time),

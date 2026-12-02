@@ -424,10 +424,15 @@ class QlibPipelineService:
                 train_window_bars=train_window,
                 step_bars=request.step_bars,
                 use_robust_zscore=request.use_robust_zscore,
+                lgb_learning_rate=request.lgb_learning_rate,
                 lgb_max_depth=request.lgb_max_depth,
                 lgb_num_leaves=request.lgb_num_leaves,
+                lgb_min_data_in_leaf=request.lgb_min_data_in_leaf,
                 lgb_reg_alpha=request.lgb_reg_alpha,
                 lgb_reg_lambda=request.lgb_reg_lambda,
+                lgb_feature_fraction=request.lgb_feature_fraction,
+                lgb_bagging_fraction=request.lgb_bagging_fraction,
+                ridge_alpha=request.ridge_alpha,
             )
             folds_by_horizon[horizon.value] = folds
             if summary:
@@ -441,10 +446,15 @@ class QlibPipelineService:
                     "num_boost_round": request.num_boost_round,
                     "confidence_level": request.confidence_level,
                     "use_robust_zscore": request.use_robust_zscore,
+                    "lgb_learning_rate": request.lgb_learning_rate,
                     "lgb_max_depth": request.lgb_max_depth,
                     "lgb_num_leaves": request.lgb_num_leaves,
+                    "lgb_min_data_in_leaf": request.lgb_min_data_in_leaf,
                     "lgb_reg_alpha": request.lgb_reg_alpha,
                     "lgb_reg_lambda": request.lgb_reg_lambda,
+                    "lgb_feature_fraction": request.lgb_feature_fraction,
+                    "lgb_bagging_fraction": request.lgb_bagging_fraction,
+                    "ridge_alpha": request.ridge_alpha,
                 }
                 try:
                     try:
@@ -550,12 +560,17 @@ class QlibPipelineService:
         use_robust_zscore: bool,
         n_splits: int,
         num_boost_round: int,
-        lgb_max_depth: int,
-        lgb_num_leaves: int,
-        lgb_reg_alpha: float,
-        lgb_reg_lambda: float,
-        confidence_level: float,
-        spread_pct: float,
+        lgb_learning_rate: float = 0.05,
+        lgb_max_depth: int = 4,
+        lgb_num_leaves: int = 12,
+        lgb_min_data_in_leaf: int = 5,
+        lgb_reg_alpha: float = 0.0,
+        lgb_reg_lambda: float = 1.0,
+        lgb_feature_fraction: float = 0.8,
+        lgb_bagging_fraction: float = 0.8,
+        ridge_alpha: float = 1.0,
+        confidence_level: float = 0.9,
+        spread_pct: float = 0.002,
         start_time: str | None = None,
         end_time: str | None = None,
     ) -> tuple[
@@ -626,10 +641,15 @@ class QlibPipelineService:
             train_window_bars=train_window_bars or self._default_minute_train_window(freq, horizon),
             step_bars=step_bars,
             use_robust_zscore=use_robust_zscore,
+            lgb_learning_rate=lgb_learning_rate,
             lgb_max_depth=lgb_max_depth,
             lgb_num_leaves=lgb_num_leaves,
+            lgb_min_data_in_leaf=lgb_min_data_in_leaf,
             lgb_reg_alpha=lgb_reg_alpha,
             lgb_reg_lambda=lgb_reg_lambda,
+            lgb_feature_fraction=lgb_feature_fraction,
+            lgb_bagging_fraction=lgb_bagging_fraction,
+            ridge_alpha=ridge_alpha,
         )
         return provider_uri, folds, oos_preds, closes_by_dt, ohlc_by_dt
 

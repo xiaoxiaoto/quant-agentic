@@ -9,7 +9,7 @@ import json
 import math
 import sys
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import RLock
@@ -18,9 +18,15 @@ from typing import Any, ClassVar
 
 import numpy as np
 
+from src.agents._lora import LoRAAdapter
 from src.clients.kronos_assets import KronosAssetsClient
 from src.contracts.domains.feature import FeatureSet, ModelPrediction
-from src.contracts.domains.kronos import KronosActiveAssets, KronosFreq, KronosPredictedBar
+from src.contracts.domains.kronos import (
+    KronosActiveAssets,
+    KronosFinetuneSummary,
+    KronosFreq,
+    KronosPredictedBar,
+)
 from src.contracts.domains.market_bar import KLineBar
 from src.contracts.enums.trading import HoldingPeriod
 from src.contracts.exceptions import KronosDatasetError, KronosTrainingError
@@ -35,6 +41,7 @@ class KronosAgent:
     _VERSION: ClassVar[str] = "kronos_v2"
     _LOCK: ClassVar[RLock] = RLock()
     _MAX_CACHE_SIZE: ClassVar[int] = 256
+    _DEFAULT_LORA_TARGETS: ClassVar[tuple[str, ...]] = ("q_proj", "k_proj", "v_proj", "out_proj")
     _FREQ_DELTA: ClassVar[dict[KronosFreq, timedelta]] = {
         "m5": timedelta(minutes=5),
         "m15": timedelta(minutes=15),
@@ -596,13 +603,32 @@ class KronosAgent:
         pred_steps: int,
         epochs: int,
         lr: float = 1e-4,
+        batch_size: int = 4,
+        weight_decay: float = 0.01,
+        grad_clip: float = 3.0,
         seed: int = 42,
-    ) -> tuple[int, float | None]:
-        """冻结分词器微调主干权重，按验证集损失保留最佳检查点。"""
+        use_lora: bool = False,
+        lora_rank: int = 16,
+        lora_alpha: float = 32.0,
+        lora_dropout: float = 0.05,
+        lora_target_modules: Sequence[str] | None = None,
+    ) -> KronosFinetuneSummary:
+        """冻结分词器微调主干权重（可选 LoRA 低秩适配），按验证集损失保留最佳检查点。"""
         if not train or not validation:
             raise KronosDatasetError("Kronos 微调训练集或验证集为空")
         if pred_steps <= 0:
             raise KronosDatasetError(f"Kronos 微调预测步数必须大于 0，当前为 {pred_steps}")
+        if batch_size <= 0 or not math.isfinite(weight_decay) or weight_decay < 0.0:
+            raise KronosTrainingError("Kronos 微调批大小或权重衰减参数无效")
+        if not math.isfinite(grad_clip) or grad_clip <= 0.0:
+            raise KronosTrainingError("Kronos 微调梯度裁剪阈值必须为有限正数")
+        if use_lora:
+            if lora_rank <= 0:
+                raise KronosTrainingError("LoRA 秩（rank）必须为正整数")
+            if not math.isfinite(lora_alpha) or lora_alpha <= 0.0:
+                raise KronosTrainingError("LoRA 缩放系数（alpha）必须为有限正数")
+            if not math.isfinite(lora_dropout) or not 0.0 <= lora_dropout < 1.0:
+                raise KronosTrainingError("LoRA Dropout 必须在 [0, 1) 范围内")
         for split_name, split_samples in (("训练集", train), ("验证集", validation)):
             for values, timestamps in split_samples:
                 if len(values) <= pred_steps or len(timestamps) <= pred_steps:
@@ -613,19 +639,50 @@ class KronosAgent:
         torch = self._torch
         model = self._predictor.model
         tokenizer = self._predictor.tokenizer
-        optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
+        adapter: LoRAAdapter | None = None
         best_loss = float("inf")
         rng = np.random.default_rng(seed)
         try:
             with torch.random.fork_rng(devices=[]):
                 torch.manual_seed(seed)
+                if use_lora:
+                    for param in model.parameters():
+                        if hasattr(param, "requires_grad_"):
+                            param.requires_grad_(False)
+                    try:
+                        adapter = LoRAAdapter.apply(
+                            [model],
+                            torch_mod=torch,
+                            target_names=lora_target_modules or self._DEFAULT_LORA_TARGETS,
+                            rank=lora_rank,
+                            alpha=lora_alpha,
+                            dropout=lora_dropout,
+                        )
+                    except ValueError as exc:
+                        raise KronosTrainingError(f"Kronos LoRA 配置无效：{exc}") from exc
+                    if adapter.adapted_count == 0:
+                        raise KronosTrainingError("未匹配到可注入 LoRA 的目标线性层，请检查 lora_target_modules 配置")
+
+                all_params_list = list(model.parameters())
+                total_param_count = sum(int(p.numel()) for p in all_params_list if hasattr(p, "numel"))
+                trainable_list = adapter.lora_parameters() if adapter is not None else all_params_list
+                trainable_param_count = sum(
+                    int(p.numel()) for p in trainable_list if hasattr(p, "numel") and getattr(p, "requires_grad", True)
+                )
+                adapted_layers = adapter.adapted_count if adapter is not None else 0
+
+                optimizer = torch.optim.AdamW(
+                    trainable_list,
+                    lr=lr,
+                    weight_decay=weight_decay,
+                )
                 for _ in range(epochs):
                     for training, samples in ((True, train), (False, validation)):
                         model.train(training)
                         losses: list[float] = []
                         order = rng.permutation(len(samples)) if training else range(len(samples))
-                        for offset in range(0, len(samples), 4):
-                            batch = [samples[int(index)] for index in order[offset : offset + 4]]
+                        for offset in range(0, len(samples), batch_size):
+                            batch = [samples[int(index)] for index in order[offset : offset + batch_size]]
                             values = np.asarray([row[0] for row in batch], dtype=np.float32)
                             history = values[:, :-pred_steps, :]
                             centered = np.clip(
@@ -661,13 +718,39 @@ class KronosAgent:
                                 if training:
                                     optimizer.zero_grad()
                                     loss.backward()
-                                    torch.nn.utils.clip_grad_norm_(model.parameters(), 3.0)
+                                    torch.nn.utils.clip_grad_norm_(
+                                        trainable_list,
+                                        grad_clip,
+                                    )
                                     optimizer.step()
                                 losses.append(float(loss.detach().cpu()))
                         if not training and losses and float(np.mean(losses)) < best_loss:
                             best_loss = float(np.mean(losses))
                             output.mkdir(parents=True, exist_ok=True)
-                            model.save_pretrained(str(output))
+                            if adapter is not None:
+                                with adapter.merged_for_save():
+                                    model.save_pretrained(str(output))
+                            else:
+                                model.save_pretrained(str(output))
         finally:
+            if adapter is not None:
+                adapter.restore(merge=False)
+            if use_lora:
+                for param in model.parameters():
+                    if hasattr(param, "requires_grad_"):
+                        param.requires_grad_(True)
             model.eval()
-        return len(train), (round(best_loss, 6) if math.isfinite(best_loss) else None)
+        return KronosFinetuneSummary(
+            enabled=True,
+            use_lora=use_lora,
+            lora_rank=lora_rank if use_lora else None,
+            lora_alpha=lora_alpha if use_lora else None,
+            lora_adapted_layers=adapted_layers,
+            trainable_params=trainable_param_count,
+            total_params=total_param_count,
+            epochs=epochs,
+            learning_rate=lr,
+            sample_count=len(train),
+            best_val_loss=round(best_loss, 6) if math.isfinite(best_loss) else None,
+            checkpoint_saved=output.is_dir() and (output / "model.safetensors").is_file(),
+        )

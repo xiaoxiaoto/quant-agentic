@@ -21,6 +21,7 @@ from typing import Any, ClassVar
 
 import numpy as np
 
+from src.agents._lora import LoRAAdapter
 from src.contracts.domains.quote import QuoteRaw
 from src.contracts.domains.timesfm_multifactor import TimesFMFinetuneSummary, TimesFMForecastDistribution
 from src.contracts.enums.trading import DataQualityState, HoldingPeriod
@@ -40,6 +41,17 @@ class TimesFMAgent:
         HoldingPeriod.M1: 720,
     }
     _DIST_CACHE_SIZE: ClassVar[int] = 64
+    _DEFAULT_LORA_TARGETS: ClassVar[tuple[str, ...]] = (
+        "query_proj",
+        "key_proj",
+        "value_proj",
+        "out_proj",
+        "qkv_proj",
+        "query",
+        "key",
+        "value",
+        "out",
+    )
 
     def __init__(
         self,
@@ -371,18 +383,33 @@ class TimesFMAgent:
         checkpoint_dir: Path,
         past_only_covariates: Sequence[np.ndarray] | None = None,
         past_future_covariates: Sequence[np.ndarray] | None = None,
-        epochs: int = 1,
+        epochs: int = 3,
         learning_rate: float = 1e-4,
         batch_size: int = 4,
         unfreeze_last_layers: int = 0,
+        weight_decay: float = 0.01,
+        use_lora: bool = False,
+        lora_rank: int = 16,
+        lora_alpha: float = 32.0,
+        lora_dropout: float = 0.05,
+        lora_target_modules: Sequence[str] | None = None,
     ) -> TimesFMFinetuneSummary:
-        """在推理互斥锁保护下以分位数损失微调输出头（可选末尾若干层）并保存权重。"""
+        """在推理互斥锁保护下以分位数损失微调输出头（可选末尾若干层或 LoRA 低秩适配）并保存权重。"""
         if not contexts or len(contexts) != len(targets):
             raise TimesFMTrainingError("微调样本窗口与目标序列数量无效")
         if steps <= 0 or epochs <= 0 or batch_size <= 0 or unfreeze_last_layers < 0:
             raise TimesFMTrainingError("微调步长、轮数、批大小或解冻层数参数无效")
         if not math.isfinite(learning_rate) or learning_rate <= 0.0:
             raise TimesFMTrainingError("微调学习率必须为有限正数")
+        if not math.isfinite(weight_decay) or weight_decay < 0.0:
+            raise TimesFMTrainingError("微调权重衰减必须为非负有限数")
+        if use_lora:
+            if lora_rank <= 0:
+                raise TimesFMTrainingError("LoRA 秩（rank）必须为正整数")
+            if not math.isfinite(lora_alpha) or lora_alpha <= 0.0:
+                raise TimesFMTrainingError("LoRA 缩放系数（alpha）必须为有限正数")
+            if not math.isfinite(lora_dropout) or not 0.0 <= lora_dropout < 1.0:
+                raise TimesFMTrainingError("LoRA Dropout 必须在 [0, 1) 范围内")
         if past_only_covariates is not None and len(past_only_covariates) != len(contexts):
             raise TimesFMTrainingError("仅历史协变量数量与样本窗口不一致")
         if past_future_covariates is not None and len(past_future_covariates) != len(contexts):
@@ -412,25 +439,46 @@ class TimesFMAgent:
             decode_fn = getattr(getattr(model, "decode", None), "__wrapped__", None)
             if model is None or decode_fn is None:
                 raise TimesFMTrainingError("当前 TimesFM 评估器不支持主干微调")
-            for param in model.parameters():
-                param.requires_grad_(False)
-            model.output_head.requires_grad_(True)
-            if unfreeze_last_layers > 0:
-                for layer in list(model.transformer_stack.layers)[-unfreeze_last_layers:]:
-                    layer.requires_grad_(True)
-            trainable = [p for p in model.parameters() if p.requires_grad]
-            total_params = sum(int(p.numel()) for p in model.parameters())
-            optimizer = torch.optim.AdamW(trainable, lr=learning_rate)
-            device = next(model.parameters()).device
-            quantiles = torch.tensor(list(model.quantiles), dtype=torch.float32, device=device).view(1, 1, -1)
-            rng = np.random.default_rng(42)
             previous_revin = model.use_iterative_cpm_revin
-            model.use_iterative_cpm_revin = False
-            model.train()
-            initial_loss: float | None = None
-            epoch_loss = 0.0
-            sample_count = len(contexts)
+            adapter: LoRAAdapter | None = None
             try:
+                for param in model.parameters():
+                    param.requires_grad_(False)
+                model.output_head.requires_grad_(True)
+                if use_lora:
+                    stack = getattr(model, "transformer_stack", None)
+                    layers = list(getattr(stack, "layers", [])) if stack is not None else []
+                    roots = (layers[-unfreeze_last_layers:] if unfreeze_last_layers > 0 else layers) or [model]
+                    lora_targets = lora_target_modules or self._DEFAULT_LORA_TARGETS
+                    try:
+                        adapter = LoRAAdapter.apply(
+                            roots,
+                            torch_mod=torch,
+                            target_names=lora_targets,
+                            rank=lora_rank,
+                            alpha=lora_alpha,
+                            dropout=lora_dropout,
+                        )
+                    except ValueError as exc:
+                        raise TimesFMTrainingError(f"TimesFM LoRA 配置无效：{exc}") from exc
+                    if adapter.adapted_count == 0:
+                        raise TimesFMTrainingError("未匹配到可注入 LoRA 的目标线性层，请检查 lora_target_modules 配置")
+                elif unfreeze_last_layers > 0:
+                    for layer in list(model.transformer_stack.layers)[-unfreeze_last_layers:]:
+                        layer.requires_grad_(True)
+                trainable = [p for p in model.parameters() if p.requires_grad]
+                total_params = sum(int(p.numel()) for p in model.parameters())
+                trainable_count = sum(int(p.numel()) for p in trainable)
+                adapted_layers = adapter.adapted_count if adapter is not None else 0
+                optimizer = torch.optim.AdamW(trainable, lr=learning_rate, weight_decay=weight_decay)
+                device = next(model.parameters()).device
+                quantiles = torch.tensor(list(model.quantiles), dtype=torch.float32, device=device).view(1, 1, -1)
+                rng = np.random.default_rng(42)
+                model.use_iterative_cpm_revin = False
+                model.train()
+                initial_loss: float | None = None
+                epoch_loss = 0.0
+                sample_count = len(contexts)
                 for _ in range(epochs):
                     order = rng.permutation(sample_count)
                     losses: list[float] = []
@@ -474,7 +522,11 @@ class TimesFMAgent:
                             initial_loss = value
                         losses.append(value)
                     epoch_loss = statistics.mean(losses)
+                if adapter is not None:
+                    adapter.restore(merge=True)
             finally:
+                if adapter is not None:
+                    adapter.restore(merge=False)
                 for param in model.parameters():
                     param.requires_grad_(False)
                 model.use_iterative_cpm_revin = previous_revin
@@ -485,10 +537,14 @@ class TimesFMAgent:
                 self._dist_cache.clear()
         return TimesFMFinetuneSummary(
             enabled=True,
+            use_lora=use_lora,
+            lora_rank=lora_rank if use_lora else None,
+            lora_alpha=lora_alpha if use_lora else None,
+            lora_adapted_layers=adapted_layers,
             epochs=epochs,
             learning_rate=learning_rate,
             unfreeze_last_layers=unfreeze_last_layers,
-            trainable_params=sum(int(p.numel()) for p in trainable),
+            trainable_params=trainable_count,
             total_params=total_params,
             sample_count=sample_count,
             initial_loss=initial_loss,

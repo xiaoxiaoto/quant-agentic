@@ -41,6 +41,14 @@ function isPositiveFinite(value: number | undefined): boolean {
   return value !== undefined && Number.isFinite(value) && value > 0;
 }
 
+function isNonNegativeFinite(value: number | undefined): boolean {
+  return value !== undefined && Number.isFinite(value) && value >= 0;
+}
+
+function isFractionInHalfOpen(value: number | undefined): boolean {
+  return value !== undefined && Number.isFinite(value) && value > 0 && value <= 1;
+}
+
 function hasInvalidJsonlPath(path: string | undefined): boolean {
   return Boolean(path && !path.trim().toLowerCase().endsWith(".jsonl"));
 }
@@ -76,8 +84,42 @@ function validateTimesFMNode(nodeId: string, timesfmParams: TimesFMNodeParamsMap
     if (!isFiniteInClosedRange(p.holdout_ratio, 0, 0.45)) {
       return "样本外留出比例必须在 0 到 0.45 之间";
     }
-    if (!isIntInRange(p.num_boost_round, 10, 500)) {
-      return "迭代轮数必须为 10 到 500 之间的整数";
+    if (p.confidence_level !== undefined && !isFiniteInOpenRange(p.confidence_level, 0.5, 1)) {
+      return "收益下界置信度必须在 (0.5, 1) 范围内";
+    }
+    if (p.max_samples !== undefined && !isIntInRange(p.max_samples, 100)) {
+      return "最大训练样本数必须为大于等于 100 的整数";
+    }
+    if ((p.head_model_type ?? "lgb") === "lgb") {
+      if (!isIntInRange(p.num_boost_round, 10, 500)) {
+        return "迭代轮数必须为 10 到 500 之间的整数";
+      }
+      if (p.lgb_learning_rate !== undefined && !isFractionInHalfOpen(p.lgb_learning_rate)) {
+        return "学习率必须在 (0, 1] 范围内";
+      }
+      if (p.lgb_max_depth !== undefined && !isIntInRange(p.lgb_max_depth, -1, 16)) {
+        return "最大树深必须为 -1 到 16 之间的整数";
+      }
+      if (p.lgb_num_leaves !== undefined && !isIntInRange(p.lgb_num_leaves, 2, 63)) {
+        return "最大叶节点数必须为 2 到 63 之间的整数";
+      }
+      if (p.lgb_min_data_in_leaf !== undefined && !isIntInRange(p.lgb_min_data_in_leaf, 1, 200)) {
+        return "叶节点最小样本数必须为 1 到 200 之间的整数";
+      }
+      if (p.lgb_reg_alpha !== undefined && !isNonNegativeFinite(p.lgb_reg_alpha)) {
+        return "L1 正则系数必须为大于等于 0 的有限数值";
+      }
+      if (p.lgb_reg_lambda !== undefined && !isNonNegativeFinite(p.lgb_reg_lambda)) {
+        return "L2 正则系数必须为大于等于 0 的有限数值";
+      }
+      if (p.lgb_feature_fraction !== undefined && !isFractionInHalfOpen(p.lgb_feature_fraction)) {
+        return "特征采样比例必须在 (0, 1] 范围内";
+      }
+      if (p.lgb_bagging_fraction !== undefined && !isFractionInHalfOpen(p.lgb_bagging_fraction)) {
+        return "样本采样比例必须在 (0, 1] 范围内";
+      }
+    } else if (p.ridge_alpha !== undefined && !isPositiveFinite(p.ridge_alpha)) {
+      return "岭回归 L2 正则系数必须大于 0";
     }
     if (!isIntInRange(p.batch_size, 1, 64)) {
       return "推理批大小必须为 1 到 64 之间的整数";
@@ -94,6 +136,20 @@ function validateTimesFMNode(nodeId: string, timesfmParams: TimesFMNodeParamsMap
       }
       if (!isIntInRange(p.unfreeze_last_layers, 0, 8)) {
         return "解冻末尾层数必须为 0 到 8 之间的整数";
+      }
+      if (p.finetune_weight_decay !== undefined && !isFiniteInClosedRange(p.finetune_weight_decay, 0, 1)) {
+        return "微调权重衰减必须在 0 到 1 之间";
+      }
+      if (p.use_lora) {
+        if (p.lora_rank !== undefined && !isIntInRange(p.lora_rank, 1, 128)) {
+          return "LoRA 秩（r）必须为 1 到 128 之间的整数";
+        }
+        if (p.lora_alpha !== undefined && (!Number.isFinite(p.lora_alpha) || p.lora_alpha <= 0 || p.lora_alpha > 512)) {
+          return "LoRA 缩放系数（alpha）必须在 (0, 512] 范围内";
+        }
+        if (p.lora_dropout !== undefined && (!Number.isFinite(p.lora_dropout) || p.lora_dropout < 0 || p.lora_dropout >= 1)) {
+          return "LoRA Dropout 必须在 [0, 1) 范围内";
+        }
       }
     }
     return null;
@@ -166,8 +222,39 @@ function validateQlibNode(nodeId: string, qlibParams: QlibNodeParamsMap): string
     } else if (!isIntInRange(p.n_splits, 1, 20)) {
       return "滚动验证折数必须为 1 到 20 之间的整数";
     }
-    if (!isIntInRange(p.num_boost_round, 10, 500)) {
-      return "迭代轮数必须为 10 到 500 之间的整数";
+    if ((p.model_type ?? "lgb") === "lgb") {
+      if (!isIntInRange(p.num_boost_round, 10, 500)) {
+        return "迭代轮数必须为 10 到 500 之间的整数";
+      }
+      if (p.lgb_learning_rate !== undefined && !isFractionInHalfOpen(p.lgb_learning_rate)) {
+        return "学习率必须在 (0, 1] 范围内";
+      }
+      if (p.lgb_max_depth !== undefined && !isIntInRange(p.lgb_max_depth, 2, 8)) {
+        return "最大树深必须为 2 到 8 之间的整数";
+      }
+      if (p.lgb_num_leaves !== undefined && !isIntInRange(p.lgb_num_leaves, 4, 31)) {
+        return "最大叶节点数必须为 4 到 31 之间的整数";
+      }
+      if (p.lgb_min_data_in_leaf !== undefined && !isIntInRange(p.lgb_min_data_in_leaf, 1, 200)) {
+        return "叶节点最小样本数必须为 1 到 200 之间的整数";
+      }
+      if (p.lgb_reg_alpha !== undefined && !isNonNegativeFinite(p.lgb_reg_alpha)) {
+        return "L1 正则系数必须为大于等于 0 的有限数值";
+      }
+      if (p.lgb_reg_lambda !== undefined && !isNonNegativeFinite(p.lgb_reg_lambda)) {
+        return "L2 正则系数必须为大于等于 0 的有限数值";
+      }
+      if (p.lgb_feature_fraction !== undefined && !isFractionInHalfOpen(p.lgb_feature_fraction)) {
+        return "特征采样比例必须在 (0, 1] 范围内";
+      }
+      if (p.lgb_bagging_fraction !== undefined && !isFractionInHalfOpen(p.lgb_bagging_fraction)) {
+        return "样本采样比例必须在 (0, 1] 范围内";
+      }
+    } else if (p.ridge_alpha !== undefined && !isPositiveFinite(p.ridge_alpha)) {
+      return "岭回归 L2 正则系数必须大于 0";
+    }
+    if (p.confidence_level !== undefined && !isFiniteInOpenRange(p.confidence_level, 0.5, 1)) {
+      return "收益下界置信度必须在 (0.5, 1) 范围内";
     }
     if (!p.horizons || p.horizons.length === 0) {
       return "请至少选择一个持仓周期";
@@ -188,8 +275,39 @@ function validateQlibNode(nodeId: string, qlibParams: QlibNodeParamsMap): string
         return "滚动推进步长必须为 10 到 500 之间的整数";
       }
     }
-    if (p.model_type === "lgb" && p.num_boost_round !== undefined && !isIntInRange(p.num_boost_round, 10, 500)) {
-      return "迭代轮数必须为 10 到 500 之间的整数";
+    if ((p.model_type ?? "lgb") === "lgb") {
+      if (p.num_boost_round !== undefined && !isIntInRange(p.num_boost_round, 10, 500)) {
+        return "迭代轮数必须为 10 到 500 之间的整数";
+      }
+      if (p.lgb_learning_rate !== undefined && !isFractionInHalfOpen(p.lgb_learning_rate)) {
+        return "学习率必须在 (0, 1] 范围内";
+      }
+      if (p.lgb_max_depth !== undefined && !isIntInRange(p.lgb_max_depth, 2, 8)) {
+        return "最大树深必须为 2 到 8 之间的整数";
+      }
+      if (p.lgb_num_leaves !== undefined && !isIntInRange(p.lgb_num_leaves, 4, 31)) {
+        return "最大叶节点数必须为 4 到 31 之间的整数";
+      }
+      if (p.lgb_min_data_in_leaf !== undefined && !isIntInRange(p.lgb_min_data_in_leaf, 1, 200)) {
+        return "叶节点最小样本数必须为 1 到 200 之间的整数";
+      }
+      if (p.lgb_reg_alpha !== undefined && !isNonNegativeFinite(p.lgb_reg_alpha)) {
+        return "L1 正则系数必须为大于等于 0 的有限数值";
+      }
+      if (p.lgb_reg_lambda !== undefined && !isNonNegativeFinite(p.lgb_reg_lambda)) {
+        return "L2 正则系数必须为大于等于 0 的有限数值";
+      }
+      if (p.lgb_feature_fraction !== undefined && !isFractionInHalfOpen(p.lgb_feature_fraction)) {
+        return "特征采样比例必须在 (0, 1] 范围内";
+      }
+      if (p.lgb_bagging_fraction !== undefined && !isFractionInHalfOpen(p.lgb_bagging_fraction)) {
+        return "样本采样比例必须在 (0, 1] 范围内";
+      }
+    } else if (p.ridge_alpha !== undefined && !isPositiveFinite(p.ridge_alpha)) {
+      return "岭回归 L2 正则系数必须大于 0";
+    }
+    if (p.confidence_level !== undefined && !isFiniteInOpenRange(p.confidence_level, 0.5, 1)) {
+      return "收益下界置信度必须在 (0.5, 1) 范围内";
     }
     if (p.spread_pct !== undefined && !isFiniteInOpenRange(p.spread_pct, 0, 0.05)) {
       return "回测买卖点差比例必须在 (0, 0.05) 范围内";
@@ -255,6 +373,30 @@ function validateLightGBMNode(nodeId: string, lightgbmParams: LightGBMNodeParams
     if (!isIntInRange(p.num_boost_round, 10, 500)) {
       return "迭代轮数必须为 10 到 500 之间的整数";
     }
+    if (p.learning_rate !== undefined && !isFractionInHalfOpen(p.learning_rate)) {
+      return "学习率必须在 (0, 1] 范围内";
+    }
+    if (p.max_depth !== undefined && !isIntInRange(p.max_depth, -1, 16)) {
+      return "最大树深必须为 -1 到 16 之间的整数";
+    }
+    if (p.num_leaves !== undefined && !isIntInRange(p.num_leaves, 2, 63)) {
+      return "最大叶节点数必须为 2 到 63 之间的整数";
+    }
+    if (p.min_data_in_leaf !== undefined && !isIntInRange(p.min_data_in_leaf, 1, 200)) {
+      return "叶节点最小样本数必须为 1 到 200 之间的整数";
+    }
+    if (p.reg_alpha !== undefined && !isNonNegativeFinite(p.reg_alpha)) {
+      return "L1 正则系数必须为大于等于 0 的有限数值";
+    }
+    if (p.reg_lambda !== undefined && !isNonNegativeFinite(p.reg_lambda)) {
+      return "L2 正则系数必须为大于等于 0 的有限数值";
+    }
+    if (p.feature_fraction !== undefined && !isFractionInHalfOpen(p.feature_fraction)) {
+      return "特征采样比例必须在 (0, 1] 范围内";
+    }
+    if (p.bagging_fraction !== undefined && !isFractionInHalfOpen(p.bagging_fraction)) {
+      return "样本采样比例必须在 (0, 1] 范围内";
+    }
     if (!isFiniteInOpenRange(p.confidence_level, 0.5, 1)) {
       return "收益下界置信度必须在 (0.5, 1) 范围内";
     }
@@ -273,6 +415,30 @@ function validateLightGBMNode(nodeId: string, lightgbmParams: LightGBMNodeParams
     }
     if (!isIntInRange(p.num_boost_round, 10, 500)) {
       return "迭代轮数必须为 10 到 500 之间的整数";
+    }
+    if (p.learning_rate !== undefined && !isFractionInHalfOpen(p.learning_rate)) {
+      return "学习率必须在 (0, 1] 范围内";
+    }
+    if (p.max_depth !== undefined && !isIntInRange(p.max_depth, -1, 16)) {
+      return "最大树深必须为 -1 到 16 之间的整数";
+    }
+    if (p.num_leaves !== undefined && !isIntInRange(p.num_leaves, 2, 63)) {
+      return "最大叶节点数必须为 2 到 63 之间的整数";
+    }
+    if (p.min_data_in_leaf !== undefined && !isIntInRange(p.min_data_in_leaf, 1, 200)) {
+      return "叶节点最小样本数必须为 1 到 200 之间的整数";
+    }
+    if (p.reg_alpha !== undefined && !isNonNegativeFinite(p.reg_alpha)) {
+      return "L1 正则系数必须为大于等于 0 的有限数值";
+    }
+    if (p.reg_lambda !== undefined && !isNonNegativeFinite(p.reg_lambda)) {
+      return "L2 正则系数必须为大于等于 0 的有限数值";
+    }
+    if (p.feature_fraction !== undefined && !isFractionInHalfOpen(p.feature_fraction)) {
+      return "特征采样比例必须在 (0, 1] 范围内";
+    }
+    if (p.bagging_fraction !== undefined && !isFractionInHalfOpen(p.bagging_fraction)) {
+      return "样本采样比例必须在 (0, 1] 范围内";
     }
     if (!isFiniteInOpenRange(p.confidence_level, 0.5, 1)) {
       return "收益下界置信度必须在 (0.5, 1) 范围内";
@@ -316,6 +482,9 @@ export function validateKronosNodeParams(
     if (!isIntInRange(p.context_length, 16, 512)) {
       return "上下文窗口必须为 16 到 512 之间的整数";
     }
+    if (p.horizons !== undefined && p.horizons.length === 0) {
+      return "请至少选择一个持仓周期";
+    }
     return null;
   }
   if (nodeId === "train") {
@@ -337,12 +506,55 @@ export function validateKronosNodeParams(
     ) {
       return "样本外留出比例必须在 [0, 0.5) 范围内";
     }
+    if (p.confidence_level !== undefined && !isFiniteInOpenRange(p.confidence_level, 0.5, 1)) {
+      return "收益下界置信度必须在 (0.5, 1) 范围内";
+    }
+    if (p.sample_count !== undefined && !isIntInRange(p.sample_count, 1, 32)) {
+      return "推理采样条数必须为 1 到 32 之间的整数";
+    }
+    if (p.seed !== undefined && !isIntInRange(p.seed, 0, 4294967295)) {
+      return "随机种子必须为非负整数";
+    }
+    if (p.max_samples !== undefined && !isIntInRange(p.max_samples, 30)) {
+      return "最大训练样本数必须为大于等于 30 的整数";
+    }
+    if (p.train_mode === "backbone_finetune") {
+      if (p.finetune_epochs !== undefined && !isIntInRange(p.finetune_epochs, 1, 20)) {
+        return "微调轮数必须为 1 到 20 之间的整数";
+      }
+      if (p.finetune_lr !== undefined && (!Number.isFinite(p.finetune_lr) || p.finetune_lr <= 0)) {
+        return "微调学习率必须为大于 0 的有效数值";
+      }
+      if (p.finetune_batch_size !== undefined && !isIntInRange(p.finetune_batch_size, 1, 32)) {
+        return "微调批大小必须为 1 到 32 之间的整数";
+      }
+      if (p.finetune_weight_decay !== undefined && !isFiniteInClosedRange(p.finetune_weight_decay, 0, 1)) {
+        return "微调权重衰减必须在 0 到 1 之间";
+      }
+      if (p.finetune_grad_clip !== undefined && (!Number.isFinite(p.finetune_grad_clip) || p.finetune_grad_clip <= 0 || p.finetune_grad_clip > 100)) {
+        return "微调梯度裁剪阈值必须在 (0, 100] 范围内";
+      }
+      if (p.use_lora) {
+        if (p.lora_rank !== undefined && !isIntInRange(p.lora_rank, 1, 128)) {
+          return "LoRA 秩（r）必须为 1 到 128 之间的整数";
+        }
+        if (p.lora_alpha !== undefined && (!Number.isFinite(p.lora_alpha) || p.lora_alpha <= 0 || p.lora_alpha > 512)) {
+          return "LoRA 缩放系数（alpha）必须在 (0, 512] 范围内";
+        }
+        if (p.lora_dropout !== undefined && (!Number.isFinite(p.lora_dropout) || p.lora_dropout < 0 || p.lora_dropout >= 1)) {
+          return "LoRA Dropout 必须在 [0, 1) 范围内";
+        }
+      }
+    }
     return null;
   }
   if (nodeId === "backtest") {
     const p = kronosParams.backtest;
     if (p.edge_threshold === undefined || !Number.isFinite(p.edge_threshold)) {
       return "开仓净收益门槛必须为有效数值";
+    }
+    if (p.exit_threshold !== undefined && (!Number.isFinite(p.exit_threshold) || p.exit_threshold > 0)) {
+      return "平仓退出阈值必须为小于等于 0 的有效数值";
     }
     return null;
   }

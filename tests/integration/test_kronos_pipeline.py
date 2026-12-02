@@ -14,7 +14,7 @@ import pytest
 from src.agents.kronos import KronosAgent
 from src.configs.settings import Settings
 from src.contracts.domains.feature import FeatureSet
-from src.contracts.domains.kronos import KronosActiveAssets, KronosPredictedBar
+from src.contracts.domains.kronos import KronosActiveAssets, KronosFinetuneSummary, KronosPredictedBar
 from src.contracts.domains.market_bar import SGE_AU9999_PRODUCT, XAUUSD_PRODUCT, KLineBar
 from src.contracts.enums.trading import HoldingPeriod
 from src.contracts.exceptions import KronosTrainingError
@@ -138,6 +138,8 @@ def test_kronos_au9999_full_pipeline_and_main_flow_predictor(
     runtime = RuntimeDependencies(settings)
     _seed_fake_assets(runtime, tmp_path)
 
+    backtest_req = KronosBacktestRequest(edge_threshold=0.0005)
+    assert backtest_req.use_lcb_gate is False
     report = runtime.kronos_pipeline.run_full_pipeline(
         KronosFullPipelineRequest(
             prepare=KronosPrepareRequest(
@@ -151,7 +153,7 @@ def test_kronos_au9999_full_pipeline_and_main_flow_predictor(
                 n_splits=2,
                 holdout_ratio=0.25,
             ),
-            backtest=KronosBacktestRequest(edge_threshold=0.0005),
+            backtest=backtest_req,
             output_model_dir="models/kronos/v_au9999",
         )
     )
@@ -471,15 +473,33 @@ def test_kronos_backbone_finetune_purges_val_and_isolates_walk_forward(
         pred_steps: int,
         epochs: int = 1,
         lr: float = 1e-4,
+        batch_size: int = 4,
+        weight_decay: float = 0.01,
+        grad_clip: float = 3.0,
         seed: int = 42,
-    ) -> tuple[int, float]:
+        use_lora: bool = False,
+        lora_rank: int = 8,
+        lora_alpha: float = 16.0,
+        lora_dropout: float = 0.05,
+        lora_target_modules: list[str] | None = None,
+    ) -> KronosFinetuneSummary:
         captured_ft["train_samples"] = train_samples
         captured_ft["val_samples"] = val_samples
         captured_ft["pred_steps"] = pred_steps
         output.mkdir(parents=True, exist_ok=True)
         (output / "config.json").write_text("{}", encoding="utf-8")
         (output / "model.safetensors").write_bytes(b"ft-weights")
-        return len(train_samples), 0.123
+        return KronosFinetuneSummary(
+            enabled=True,
+            use_lora=use_lora,
+            lora_rank=lora_rank if use_lora else None,
+            lora_alpha=lora_alpha if use_lora else None,
+            epochs=epochs,
+            learning_rate=lr,
+            sample_count=len(train_samples),
+            best_val_loss=0.123,
+            checkpoint_saved=True,
+        )
 
     monkeypatch.setattr(KronosAgent, "forecast_klines", _recording_forecast_klines)
     monkeypatch.setattr(KronosAgent, "finetune", _fake_finetune)
@@ -697,3 +717,225 @@ def test_kronos_walk_forward_brier_uses_calibrated_win_probability(
         assert fold.brier_score != pytest.approx(1.0 - fold.directional_accuracy, abs=1e-4)
         # 所有样本使用固定胜率 0.65 时，单样本平方误差只可能是 (0.65-1)^2=0.1225 或 (0.65-0)^2=0.4225
         assert 0.1225 - 1e-6 <= fold.brier_score <= 0.4225 + 1e-6
+
+
+def test_kronos_backtest_metrics_distinguish_gross_direction_and_support_exit_threshold(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(KronosAgent, "forecast_klines", _mock_forecast_klines)
+    settings = Settings(
+        data_dir=str(tmp_path),
+        news_enabled=False,
+        live_quotes_enabled=False,
+        market_bars_enabled=False,
+        jd_holdings_sync_enabled=False,
+        jd_proactive_auth_enabled=False,
+        timesfm_enabled=False,
+        kronos_enabled=True,
+    )
+    bar_repo = MarketBarRepository(settings.database_path)
+    _seed_klines(
+        bar_repo,
+        product_code=SGE_AU9999_PRODUCT,
+        interval="day",
+        source="sge_daily",
+        count=100,
+        base_price=580.0,
+        step_delta=timedelta(days=1),
+    )
+    runtime = RuntimeDependencies(settings)
+    _seed_fake_assets(runtime, tmp_path)
+
+    prep = runtime.kronos_pipeline.prepare_dataset(
+        KronosPrepareRequest(
+            product_code=SGE_AU9999_PRODUCT,
+            freq="day",
+            context_length=16,
+            horizons=[HoldingPeriod.D1, HoldingPeriod.W1],
+        )
+    )
+    trained = runtime.kronos_pipeline.train_and_record(
+        KronosTrainRequest(
+            dataset_dir=prep.manifest.dataset_dir,
+            experiment_name="au9999_metrics_check",
+            n_splits=2,
+            holdout_ratio=0.25,
+        )
+    )
+    report = runtime.kronos_pipeline.run_backtest(
+        KronosBacktestRequest(
+            run_id=trained.experiment.run_id,
+            edge_threshold=0.0005,
+            exit_threshold=-0.02,
+        )
+    )
+    d1_metrics = report.horizon_metrics[HoldingPeriod.D1.value]
+    w1_metrics = report.horizon_metrics[HoldingPeriod.W1.value]
+    for metric in (d1_metrics, w1_metrics):
+        assert metric.gross_directional_accuracy is not None
+        assert 0.0 <= metric.gross_directional_accuracy <= 1.0
+        assert metric.positive_pred_rate is not None
+        assert 0.0 <= metric.positive_pred_rate <= 1.0
+        assert metric.positive_actual_rate is not None
+        assert 0.0 <= metric.positive_actual_rate <= 1.0
+
+
+def test_kronos_backbone_finetune_aligns_to_w1_by_default(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_steps: list[int] = []
+
+    def _fake_finetune(
+        _self: KronosAgent,
+        train: list[tuple[list[list[float]], list[datetime]]],
+        _validation: list[tuple[list[list[float]], list[datetime]]],
+        *,
+        output: Path,
+        pred_steps: int,
+        **_kwargs: object,
+    ) -> KronosFinetuneSummary:
+        captured_steps.append(pred_steps)
+        output.mkdir(parents=True, exist_ok=True)
+        (output / "config.json").write_text("{}", encoding="utf-8")
+        (output / "model.safetensors").write_bytes(b"ft")
+        return KronosFinetuneSummary(
+            enabled=True,
+            epochs=1,
+            learning_rate=1e-4,
+            sample_count=len(train),
+            best_val_loss=0.12,
+            checkpoint_saved=True,
+        )
+
+    monkeypatch.setattr(KronosAgent, "forecast_klines", _mock_forecast_klines)
+    monkeypatch.setattr(KronosAgent, "finetune", _fake_finetune)
+
+    settings = Settings(
+        data_dir=str(tmp_path),
+        news_enabled=False,
+        live_quotes_enabled=False,
+        market_bars_enabled=False,
+        jd_holdings_sync_enabled=False,
+        jd_proactive_auth_enabled=False,
+        timesfm_enabled=False,
+        kronos_enabled=True,
+    )
+    bar_repo = MarketBarRepository(settings.database_path)
+    _seed_klines(
+        bar_repo,
+        product_code=SGE_AU9999_PRODUCT,
+        interval="day",
+        source="sge_daily",
+        count=120,
+        base_price=580.0,
+        step_delta=timedelta(days=1),
+    )
+    runtime = RuntimeDependencies(settings)
+    _seed_fake_assets(runtime, tmp_path)
+
+    prep = runtime.kronos_pipeline.prepare_dataset(
+        KronosPrepareRequest(
+            product_code=SGE_AU9999_PRODUCT,
+            freq="day",
+            context_length=16,
+            horizons=[HoldingPeriod.D1, HoldingPeriod.W1],
+        )
+    )
+    trained = runtime.kronos_pipeline.train_and_record(
+        KronosTrainRequest(
+            dataset_dir=prep.manifest.dataset_dir,
+            experiment_name="au9999_ft_align_w1",
+            train_mode="backbone_finetune",
+            n_splits=2,
+            holdout_ratio=0.2,
+        )
+    )
+    assert captured_steps == [5]
+    assert trained.experiment.finetune_summary.finetune_horizon == HoldingPeriod.W1
+
+
+def test_kronos_cli_backtest_gate_and_train_lora_args() -> None:
+    """校验 backtest、train 与 run-all 子命令默认门禁值与微调/LoRA 参数透传一致。"""
+    parser = KronosPipelineCommand.build_parser()
+
+    default_bt = KronosPipelineCommand._backtest_request(parser.parse_args(["backtest"]))
+    assert default_bt.edge_threshold == pytest.approx(0.001)
+    assert default_bt.exit_threshold == pytest.approx(-0.005)
+    assert default_bt.use_lcb_gate is False
+    assert default_bt.apply_news_risk is False
+
+    custom_bt = KronosPipelineCommand._backtest_request(
+        parser.parse_args(
+            [
+                "backtest",
+                "--edge-threshold",
+                "0.0025",
+                "--exit-threshold",
+                "-0.01",
+                "--use-lcb-gate",
+                "--apply-news-risk",
+            ]
+        )
+    )
+    assert custom_bt.edge_threshold == pytest.approx(0.0025)
+    assert custom_bt.exit_threshold == pytest.approx(-0.01)
+    assert custom_bt.use_lcb_gate is True
+    assert custom_bt.apply_news_risk is True
+
+    disabled_bt = KronosPipelineCommand._backtest_request(
+        parser.parse_args(["run-all", "--no-use-lcb-gate", "--edge-threshold", "0.002"])
+    )
+    assert disabled_bt.edge_threshold == pytest.approx(0.002)
+    assert disabled_bt.use_lcb_gate is False
+
+    default_train = KronosPipelineCommand._train_request(parser.parse_args(["train"]))
+    assert default_train.finetune_epochs == 5
+    assert default_train.finetune_lr == pytest.approx(3e-4)
+    assert default_train.finetune_batch_size == 4
+    assert default_train.finetune_weight_decay == pytest.approx(0.01)
+    assert default_train.finetune_grad_clip == pytest.approx(3.0)
+    assert default_train.use_lora is False
+    assert default_train.lora_rank == 16
+    assert default_train.lora_alpha == pytest.approx(32.0)
+    assert default_train.lora_dropout == pytest.approx(0.05)
+    assert default_train.lora_target_modules is None
+
+    custom_train = KronosPipelineCommand._train_request(
+        parser.parse_args(
+            [
+                "train",
+                "--train-mode",
+                "backbone_finetune",
+                "--finetune-horizon",
+                "1w",
+                "--finetune-batch-size",
+                "8",
+                "--finetune-weight-decay",
+                "0.02",
+                "--finetune-grad-clip",
+                "1.5",
+                "--use-lora",
+                "--lora-rank",
+                "16",
+                "--lora-alpha",
+                "32.0",
+                "--lora-dropout",
+                "0.1",
+                "--lora-target-modules",
+                "q_proj",
+                "v_proj",
+            ]
+        )
+    )
+    assert custom_train.train_mode == "backbone_finetune"
+    assert custom_train.finetune_horizon == HoldingPeriod.W1
+    assert custom_train.finetune_batch_size == 8
+    assert custom_train.finetune_weight_decay == pytest.approx(0.02)
+    assert custom_train.finetune_grad_clip == pytest.approx(1.5)
+    assert custom_train.use_lora is True
+    assert custom_train.lora_rank == 16
+    assert custom_train.lora_alpha == pytest.approx(32.0)
+    assert custom_train.lora_dropout == pytest.approx(0.1)
+    assert custom_train.lora_target_modules == ["q_proj", "v_proj"]

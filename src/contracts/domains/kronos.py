@@ -51,6 +51,13 @@ class KronosFinetuneSummary(BaseModel):
     """Kronos 主干微调摘要。"""
 
     enabled: bool = Field(default=False, description="是否执行了微调")
+    finetune_horizon: HoldingPeriod | None = Field(default=None, description="主干微调使用的目标持有期")
+    use_lora: bool = Field(default=False, description="是否启用 LoRA 低秩微调")
+    lora_rank: int | None = Field(default=None, ge=1, description="LoRA 秩（r）")
+    lora_alpha: float | None = Field(default=None, gt=0.0, description="LoRA 缩放系数")
+    lora_adapted_layers: int = Field(default=0, ge=0, description="注入 LoRA 的线性层数量")
+    trainable_params: int = Field(default=0, ge=0, description="可训练参数量")
+    total_params: int = Field(default=0, ge=0, description="总参数量")
     epochs: int = Field(default=0, ge=0, description="微调轮数")
     learning_rate: float = Field(default=0.0, ge=0.0, description="学习率")
     sample_count: int = Field(default=0, ge=0, description="微调窗口数")
@@ -64,7 +71,25 @@ class KronosHorizonBacktestMetrics(BaseModel):
     horizon: HoldingPeriod = Field(description="持有期")
     sample_count: int = Field(ge=0, description="样本外样本数")
     mae: float = Field(ge=0.0, description="净收益平均绝对误差")
-    directional_accuracy: float = Field(ge=0.0, le=1.0, description="盈利方向准确率")
+    directional_accuracy: float = Field(ge=0.0, le=1.0, description="扣费净收益正负方向准确率")
+    gross_directional_accuracy: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="毛价格涨跌方向准确率（原始预测收益率与实际收盘价涨跌一致的比例）",
+    )
+    positive_pred_rate: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="预测扣费净收益为正的样本占比",
+    )
+    positive_actual_rate: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="实际扣费净收益为正的样本占比",
+    )
     brier_score: float = Field(ge=0.0, le=1.0, description="校准概率 Brier 分数")
     lcb_coverage: float = Field(ge=0.0, le=1.0, description="实际净收益不低于置信下界的覆盖率")
     ic: float | None = Field(default=None, description="皮尔逊信息系数")

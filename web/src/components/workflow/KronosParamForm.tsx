@@ -6,8 +6,8 @@ import type {
   KronosTrainMode,
   KronosTrainRequest,
 } from "../../api/types";
-import { LinkedBadge, NumericInputField } from "./WorkflowFormFields";
-import type { KronosNodeParamsMap } from "./types";
+import { CommaListInputField, HorizonMultiSelect, LinkedBadge, NumericInputField } from "./WorkflowFormFields";
+import { KRONOS_HOLDING_PERIODS, type KronosNodeParamsMap } from "./types";
 
 interface KronosParamFormProps {
   nodeId: string;
@@ -58,6 +58,14 @@ export function KronosParamForm({ nodeId, params, linkedHints, onUpdate }: Krono
           value={p.context_length}
           onChange={(context_length) => onUpdate("prepare", { context_length })}
         />
+        <div>
+          <span className="text-slate-400">持仓周期</span>
+          <HorizonMultiSelect
+            selected={p.horizons ?? ["1d", "1w"]}
+            options={KRONOS_HOLDING_PERIODS}
+            onChange={(horizons) => onUpdate("prepare", { horizons })}
+          />
+        </div>
       </div>
     );
   }
@@ -101,6 +109,137 @@ export function KronosParamForm({ nodeId, params, linkedHints, onUpdate }: Krono
           value={p.holdout_ratio}
           onChange={(holdout_ratio) => onUpdate("train", { holdout_ratio })}
         />
+        <NumericInputField
+          label="收益下界置信度"
+          step={0.05}
+          min={0.55}
+          max={0.99}
+          value={p.confidence_level}
+          onChange={(confidence_level) => onUpdate("train", { confidence_level })}
+        />
+        <NumericInputField
+          label="推理采样条数"
+          min={1}
+          max={32}
+          value={p.sample_count}
+          onChange={(sample_count) => onUpdate("train", { sample_count })}
+        />
+        <NumericInputField
+          label="随机种子"
+          min={0}
+          value={p.seed}
+          onChange={(seed) => onUpdate("train", { seed })}
+        />
+        <NumericInputField
+          label="最大训练样本数（可选）"
+          min={30}
+          placeholder="留空不限"
+          value={p.max_samples}
+          onChange={(max_samples) => onUpdate("train", { max_samples })}
+        />
+        {p.train_mode === "backbone_finetune" && (
+          <>
+            <label className="col-span-2 block">
+              <span className="text-slate-400">微调目标周期</span>
+              <select
+                value={p.finetune_horizon ?? ""}
+                onChange={(e) =>
+                  onUpdate("train", {
+                    finetune_horizon: (e.target.value || undefined) as KronosTrainRequest["finetune_horizon"],
+                  })
+                }
+                className="field mt-1 w-full px-2.5 py-1.5"
+              >
+                <option value="">自动对齐主周期（优先 1w）</option>
+                {KRONOS_HOLDING_PERIODS.map((h) => (
+                  <option key={h} value={h}>
+                    {h}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <NumericInputField
+              label="微调轮数"
+              min={1}
+              max={20}
+              value={p.finetune_epochs}
+              onChange={(finetune_epochs) => onUpdate("train", { finetune_epochs })}
+            />
+            <NumericInputField
+              label="微调学习率"
+              min={0.000001}
+              step={0.00005}
+              value={p.finetune_lr}
+              onChange={(finetune_lr) => onUpdate("train", { finetune_lr })}
+            />
+            <NumericInputField
+              label="微调批大小"
+              min={1}
+              max={32}
+              value={p.finetune_batch_size}
+              onChange={(finetune_batch_size) => onUpdate("train", { finetune_batch_size })}
+            />
+            <NumericInputField
+              label="微调权重衰减"
+              min={0}
+              max={1}
+              step={0.005}
+              value={p.finetune_weight_decay}
+              onChange={(finetune_weight_decay) => onUpdate("train", { finetune_weight_decay })}
+            />
+            <NumericInputField
+              label="梯度裁剪阈值"
+              min={0.1}
+              max={100}
+              step={0.5}
+              value={p.finetune_grad_clip}
+              onChange={(finetune_grad_clip) => onUpdate("train", { finetune_grad_clip })}
+            />
+            <label className="col-span-2 inline-flex items-center gap-2 text-slate-300">
+              <input
+                type="checkbox"
+                checked={p.use_lora ?? false}
+                onChange={(e) => onUpdate("train", { use_lora: e.target.checked })}
+                className="accent-amber-400"
+              />
+              启用 LoRA 低秩微调
+            </label>
+            {p.use_lora && (
+              <>
+                <NumericInputField
+                  label="LoRA 秩 (r)"
+                  min={1}
+                  max={128}
+                  value={p.lora_rank}
+                  onChange={(lora_rank) => onUpdate("train", { lora_rank })}
+                />
+                <NumericInputField
+                  label="LoRA 缩放系数 (alpha)"
+                  step={1}
+                  min={1}
+                  max={512}
+                  value={p.lora_alpha}
+                  onChange={(lora_alpha) => onUpdate("train", { lora_alpha })}
+                />
+                <NumericInputField
+                  label="LoRA Dropout"
+                  step={0.05}
+                  min={0}
+                  max={0.95}
+                  value={p.lora_dropout}
+                  onChange={(lora_dropout) => onUpdate("train", { lora_dropout })}
+                />
+                <CommaListInputField
+                  label="LoRA 目标层（可选，逗号分隔）"
+                  value={p.lora_target_modules}
+                  placeholder="留空默认 q_proj,k_proj,v_proj,out_proj"
+                  onChange={(lora_target_modules) => onUpdate("train", { lora_target_modules })}
+                  className="col-span-2 block"
+                />
+              </>
+            )}
+          </>
+        )}
         <div className="col-span-2">
           <LinkedBadge label="继承数据集" value={p.dataset_dir ?? linkedHints.dataset_dir} />
         </div>
@@ -118,6 +257,31 @@ export function KronosParamForm({ nodeId, params, linkedHints, onUpdate }: Krono
           value={p.edge_threshold}
           onChange={(edge_threshold) => onUpdate("backtest", { edge_threshold })}
         />
+        <NumericInputField
+          label="平仓退出阈值"
+          step={0.001}
+          max={0}
+          value={p.exit_threshold}
+          onChange={(exit_threshold) => onUpdate("backtest", { exit_threshold })}
+        />
+        <label className="flex items-center gap-2 text-xs text-slate-300">
+          <input
+            type="checkbox"
+            checked={p.use_lcb_gate ?? false}
+            onChange={(e) => onUpdate("backtest", { use_lcb_gate: e.target.checked })}
+            className="accent-amber-400"
+          />
+          严格使用收益置信下界（LCB）门禁
+        </label>
+        <label className="flex items-center gap-2 text-xs text-slate-300">
+          <input
+            type="checkbox"
+            checked={p.apply_news_risk ?? false}
+            onChange={(e) => onUpdate("backtest", { apply_news_risk: e.target.checked })}
+            className="accent-amber-400"
+          />
+          启用实时新闻风控拦截
+        </label>
         <LinkedBadge label="继承实验" value={p.run_id ?? linkedHints.run_id} />
       </div>
     );
