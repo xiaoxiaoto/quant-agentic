@@ -14,19 +14,19 @@ import numpy as np
 from scipy.stats import spearmanr
 
 from src.agents.qlib import QlibAgent
+from src.commons.logging import LogManager
 from src.contracts.domains.product import FeeRule
 from src.contracts.domains.qlib import (
     QlibExperimentRecord,
     QlibFactorMetric,
     QlibFactorPreset,
-    QlibLabelMode,
     QlibModelFrequency,
-    QlibWindowMode,
 )
 from src.contracts.enums.trading import HoldingPeriod
 from src.contracts.exceptions import QlibDatasetError
 from src.contracts.schemas.model import WalkForwardFoldReport
 from src.contracts.schemas.qlib import (
+    QlibBacktestRequest,
     QlibExportReport,
     QlibExportRequest,
     QlibFactorEvaluateReport,
@@ -41,7 +41,10 @@ from src.services.qlib.factor_library import QlibFactorLibrary
 from src.services.qlib.runtime_bridge import QlibRuntimeBridge
 from src.services.qlib.trainer import QlibTrainer
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class QlibPipelineService:
     """编排 Qlib 数据导出、因子评估、Purged Walk-Forward 训练、校准导出与实验登记。"""
 
@@ -388,6 +391,13 @@ class QlibPipelineService:
         calibration_errors: dict[str, str] = {}
 
         deduped_horizons = list(dict.fromkeys(request.horizons))
+        logger.info(
+            "开始执行 Qlib 训练与滚动验证 provider_uri=%s instruments=%s horizons=%s preset=%s",
+            provider_uri,
+            instruments,
+            [h.value for h in deduped_horizons],
+            request.factor_preset,
+        )
         for horizon in deduped_horizons:
             label_expr = QlibFactorLibrary.build_net_return_label_expression(
                 horizon=horizon,
@@ -418,21 +428,11 @@ class QlibPipelineService:
                 feature_names=feature_names,
                 model_type=request.model_type,
                 n_splits=request.n_splits,
-                num_boost_round=request.num_boost_round,
-                confidence_level=request.confidence_level,
                 window_mode=request.window_mode,
                 train_window_bars=train_window,
                 step_bars=request.step_bars,
                 use_robust_zscore=request.use_robust_zscore,
-                lgb_learning_rate=request.lgb_learning_rate,
-                lgb_max_depth=request.lgb_max_depth,
-                lgb_num_leaves=request.lgb_num_leaves,
-                lgb_min_data_in_leaf=request.lgb_min_data_in_leaf,
-                lgb_reg_alpha=request.lgb_reg_alpha,
-                lgb_reg_lambda=request.lgb_reg_lambda,
-                lgb_feature_fraction=request.lgb_feature_fraction,
-                lgb_bagging_fraction=request.lgb_bagging_fraction,
-                ridge_alpha=request.ridge_alpha,
+                hyperparams=request,
             )
             folds_by_horizon[horizon.value] = folds
             if summary:
@@ -440,32 +440,26 @@ class QlibPipelineService:
 
             if output_model_dir_override is not None or request.output_model_dir is not None:
                 fit_rows = rows[-train_window:] if request.window_mode == "rolling" and train_window else rows
-                fit_kwargs: dict[str, Any] = {
-                    "feature_names": feature_names,
-                    "model_type": request.model_type,
-                    "num_boost_round": request.num_boost_round,
-                    "confidence_level": request.confidence_level,
-                    "use_robust_zscore": request.use_robust_zscore,
-                    "lgb_learning_rate": request.lgb_learning_rate,
-                    "lgb_max_depth": request.lgb_max_depth,
-                    "lgb_num_leaves": request.lgb_num_leaves,
-                    "lgb_min_data_in_leaf": request.lgb_min_data_in_leaf,
-                    "lgb_reg_alpha": request.lgb_reg_alpha,
-                    "lgb_reg_lambda": request.lgb_reg_lambda,
-                    "lgb_feature_fraction": request.lgb_feature_fraction,
-                    "lgb_bagging_fraction": request.lgb_bagging_fraction,
-                    "ridge_alpha": request.ridge_alpha,
-                }
                 try:
                     try:
                         calibrated_entries[horizon.value] = self.trainer.fit_and_calibrate_window(
-                            fit_rows, **fit_kwargs
+                            fit_rows,
+                            feature_names=feature_names,
+                            model_type=request.model_type,
+                            use_robust_zscore=request.use_robust_zscore,
+                            hyperparams=request,
                         )
                     except ValueError:
                         # 滚动窗口过短或近期样本单边时，回退到全部样本重新拟合与校准
                         if len(fit_rows) >= len(rows):
                             raise
-                        calibrated_entries[horizon.value] = self.trainer.fit_and_calibrate_window(rows, **fit_kwargs)
+                        calibrated_entries[horizon.value] = self.trainer.fit_and_calibrate_window(
+                            rows,
+                            feature_names=feature_names,
+                            model_type=request.model_type,
+                            use_robust_zscore=request.use_robust_zscore,
+                            hyperparams=request,
+                        )
                 except ValueError as exc:
                     # 单一持有期样本单边（如净收益标签全部亏损）时跳过该持有期，避免拖垮整体训练
                     calibration_errors[horizon.value] = str(exc)
@@ -543,36 +537,9 @@ class QlibPipelineService:
 
     def run_rolling_predictions(
         self,
+        request: QlibBacktestRequest,
         *,
-        source_type: Literal["local_sqlite", "external_qlib"],
-        provider_uri_override: Path | None,
-        provider_uri_raw: str | None,
-        instrument: str,
-        freq: QlibModelFrequency,
-        horizon: HoldingPeriod,
-        factor_preset: QlibFactorPreset,
-        label_mode: QlibLabelMode,
-        custom_expressions: dict[str, str],
-        model_type: Literal["lgb", "linear"],
-        window_mode: QlibWindowMode,
-        train_window_bars: int | None,
-        step_bars: int | None,
-        use_robust_zscore: bool,
-        n_splits: int,
-        num_boost_round: int,
-        lgb_learning_rate: float = 0.05,
-        lgb_max_depth: int = 4,
-        lgb_num_leaves: int = 12,
-        lgb_min_data_in_leaf: int = 5,
-        lgb_reg_alpha: float = 0.0,
-        lgb_reg_lambda: float = 1.0,
-        lgb_feature_fraction: float = 0.8,
-        lgb_bagging_fraction: float = 0.8,
-        ridge_alpha: float = 1.0,
-        confidence_level: float = 0.9,
-        spread_pct: float = 0.002,
-        start_time: str | None = None,
-        end_time: str | None = None,
+        provider_uri_override: Path | None = None,
     ) -> tuple[
         Path,
         list[WalkForwardFoldReport],
@@ -581,25 +548,29 @@ class QlibPipelineService:
         dict[datetime, tuple[float, float, float, float]],
     ]:
         """运行单标的滚动样本外预测并返回逐期预测序列、收盘价及 OHLC K 线映射（供单标的择时回测消费）。"""
-        provider_uri = provider_uri_override or self._resolve_provider_uri(source_type, provider_uri_raw)
-        specs = QlibFactorLibrary.get_factors(factor_preset, freq=freq, custom_expressions=custom_expressions)
+        provider_uri = provider_uri_override or self._resolve_provider_uri(request.source_type, request.provider_uri)
+        specs = QlibFactorLibrary.get_factors(
+            request.factor_preset,
+            freq=request.freq,
+            custom_expressions=request.custom_expressions,
+        )
         feature_names = [spec.name for spec in specs]
         label_expr = QlibFactorLibrary.build_net_return_label_expression(
-            horizon=horizon,
-            freq=freq,
+            horizon=request.horizon,
+            freq=request.freq,
             fee_rule=self._fee_rule,
-            source_type=source_type,
-            spread_pct=spread_pct,
-            label_mode=label_mode,
+            source_type=request.source_type,
+            spread_pct=request.spread_pct,
+            label_mode=request.label_mode,
         )
         frame, label_end_by_entry = self._fetch_labeled_features(
             provider_uri=provider_uri,
-            instruments=[instrument],
+            instruments=[request.instrument],
             expressions=[spec.expression for spec in specs] + [label_expr, "$open", "$high", "$low", "$close"],
-            freq=freq,
-            start_time=start_time,
-            end_time=end_time,
-            horizon=horizon,
+            freq=request.freq,
+            start_time=request.start_time,
+            end_time=request.end_time,
+            horizon=request.horizon,
         )
         values = np.asarray(frame.to_numpy(dtype=np.float64), dtype=np.float64)
         n_cols = values.shape[1] if values.ndim == 2 else 0
@@ -633,23 +604,14 @@ class QlibPipelineService:
         folds, _summary, oos_preds = self.trainer.walk_forward_horizon(
             rows,
             feature_names=feature_names,
-            model_type=model_type,
-            n_splits=n_splits,
-            num_boost_round=num_boost_round,
-            confidence_level=confidence_level,
-            window_mode=window_mode,
-            train_window_bars=train_window_bars or self._default_minute_train_window(freq, horizon),
-            step_bars=step_bars,
-            use_robust_zscore=use_robust_zscore,
-            lgb_learning_rate=lgb_learning_rate,
-            lgb_max_depth=lgb_max_depth,
-            lgb_num_leaves=lgb_num_leaves,
-            lgb_min_data_in_leaf=lgb_min_data_in_leaf,
-            lgb_reg_alpha=lgb_reg_alpha,
-            lgb_reg_lambda=lgb_reg_lambda,
-            lgb_feature_fraction=lgb_feature_fraction,
-            lgb_bagging_fraction=lgb_bagging_fraction,
-            ridge_alpha=ridge_alpha,
+            model_type=request.model_type,
+            n_splits=request.n_splits,
+            window_mode=request.window_mode,
+            train_window_bars=request.train_window_bars
+            or self._default_minute_train_window(request.freq, request.horizon),
+            step_bars=request.step_bars,
+            use_robust_zscore=request.use_robust_zscore,
+            hyperparams=request,
         )
         return provider_uri, folds, oos_preds, closes_by_dt, ohlc_by_dt
 

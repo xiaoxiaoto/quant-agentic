@@ -12,6 +12,7 @@ from typing import ClassVar
 from uuid import uuid4
 
 from src.agents.timesfm_multifactor import TimesFMMultiFactorAgent
+from src.commons.logging import LogManager
 from src.contracts.domains.timesfm_multifactor import TimesFMDatasetManifest, TimesFMExperimentRecord
 from src.contracts.exceptions import TimesFMDatasetError
 from src.contracts.schemas.timesfm_multifactor import (
@@ -32,7 +33,10 @@ from src.services.timesfm.backtest_engine import TimesFMBacktestEngine
 from src.services.timesfm.dataset_builder import TimesFMDatasetBuilder
 from src.services.timesfm.trainer import TimesFMTrainer
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class TimesFMPipelineService:
     """统一编排 TimesFM 多因子研究全链路。相对路径锚定到数据目录。"""
 
@@ -178,6 +182,7 @@ class TimesFMPipelineService:
             if latest is None:
                 raise TimesFMDatasetError("未指定数据集目录且没有可用数据集，请先执行数据准备")
             dataset_dir = Path(latest.dataset_dir)
+        logger.info("开始执行 TimesFM 训练与实验登记 dataset_dir=%s", dataset_dir)
         report = self._trainer.train_and_record(request, dataset_dir=dataset_dir)
         if request.output_model_dir is not None:
             exported = self.export_model(
@@ -197,6 +202,7 @@ class TimesFMPipelineService:
         if model_dir is None:
             record = self._record_for(request.run_id)
             model_dir = Path(record.exported_model_dir or record.staging_dir)
+        logger.info("开始执行 TimesFM 样本外回测 run_id=%s model_dir=%s", request.run_id, model_dir)
         model = TimesFMMultiFactorAgent(model_dir)
         run_id = model.manifest.get("run_id")
         if request.run_id is not None and run_id is not None and request.run_id != run_id:

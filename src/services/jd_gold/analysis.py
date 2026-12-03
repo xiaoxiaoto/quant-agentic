@@ -5,6 +5,7 @@ from enum import Enum
 from pydantic import JsonValue, PositiveInt
 
 from src.clients.jd_gold import JDGoldClient
+from src.commons.logging import LogManager
 from src.contracts.enums.jd_gold import (
     Bank,
     FundRankSortBy,
@@ -15,7 +16,10 @@ from src.contracts.enums.jd_gold import (
     Symbol,
 )
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class JDGoldAnalysisService:
     """封装黄金分析智能网关指标、异动监测与基金/达人排行。"""
 

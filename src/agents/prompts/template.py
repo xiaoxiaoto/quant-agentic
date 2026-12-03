@@ -8,7 +8,12 @@ from zoneinfo import ZoneInfo
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
+from src.commons.logging import LogManager
 
+logger = LogManager.get_logger(__name__)
+
+
+@LogManager.trace_class
 class PromptTemplateManager:
     """提示词模板加载与参数渲染管理器。"""
 

@@ -9,13 +9,17 @@ import uuid
 from datetime import UTC, datetime
 from decimal import ROUND_DOWN, Decimal
 
+from src.commons.logging import LogManager
 from src.contracts.domains.benchmark import BaselineComparisonReport, BaselineMetrics
 from src.contracts.domains.product import FeeRule, TradeRule
 from src.contracts.domains.quote import QuoteRaw
 from src.contracts.enums.trading import DataQualityState
 from src.services.market.session_calendar import SessionCalendar
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class BaselineEngine:
     """被动基线投资策略评测引擎。"""
 

@@ -12,8 +12,11 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
+from src.commons.logging import LogManager
 from src.contracts.domains.product import ProductConfig
 from src.services.decision.cost_calculator import CostCalculator
+
+logger = LogManager.get_logger(__name__)
 
 # ── 持有周期与交易小时数映射 ──────────────────────────────────────────
 
@@ -87,6 +90,7 @@ class FeasibilityReport:
 # ── 可行性分析器 ──────────────────────────────────────────────────────
 
 
+@LogManager.trace_class
 class FeasibilityAnalyzer:
     """经济可行性分析器。
 

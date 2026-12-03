@@ -18,11 +18,15 @@ import numpy as np
 from scipy.special import expit
 
 from src.agents.qlib import QlibAgent
+from src.commons.logging import LogManager
 from src.contracts.domains.feature import FeatureSet, ModelPrediction
 from src.contracts.domains.timesfm_multifactor import TimesFMDistributionProvider
 from src.contracts.enums.trading import HoldingPeriod
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class TimesFMMultiFactorAgent:
     """加载 TimesFM 多因子融合产物并执行严格 PIT 净收益推理的 Agent。"""
 
@@ -375,7 +379,7 @@ class TimesFMMultiFactorAgent:
         """实现净收益模型协议：由 FeatureSet 与已缓存的 TimesFM 分布特征融合预测。"""
         factors: dict[str, float | None] = {}
         for name in FeatureSet.model_fields:
-            if name in {"quote_id", "as_of"}:
+            if name in {"quote_id", "as_of", "fusion_factors"}:
                 continue
             value = getattr(features, name)
             factors[name] = None if value is None else float(value)

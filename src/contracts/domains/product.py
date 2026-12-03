@@ -5,8 +5,11 @@
 """
 
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field
+
+from src.contracts.enums.trading import HoldingPeriod
 
 
 class FeeRule(BaseModel):
@@ -179,4 +182,32 @@ class ProductConfig(BaseModel):
     verified_with_bank: bool = Field(
         default=False,
         description="实盘前是否已与银行官方规则核实确认",
+    )
+    venue: str = Field(
+        default="BANK_OTC",
+        description="交易或行情场所标识",
+    )
+    currency: Literal["CNY", "USD"] = Field(
+        default="CNY",
+        description="标的计价币种",
+    )
+    unit: Literal["g", "oz"] = Field(
+        default="g",
+        description="标的交易计量单位",
+    )
+    allow_short: bool = Field(
+        default=False,
+        description="是否允许做空（积存金默认仅做多）",
+    )
+    execution_enabled: bool = Field(
+        default=False,
+        description="是否允许执行实盘交易（未知费率或未授权渠道仅允许研究与模拟）",
+    )
+    active_decision_freqs: tuple[str, ...] = Field(
+        default=("15m", "60m"),
+        description="允许触发主动决策的时间频率集合",
+    )
+    primary_horizons: tuple[HoldingPeriod, ...] = Field(
+        default=(HoldingPeriod.H4, HoldingPeriod.D1, HoldingPeriod.D3, HoldingPeriod.W1),
+        description="该标的主预测持有期集合",
     )

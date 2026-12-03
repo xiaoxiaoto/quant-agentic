@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
 from main import app
+from src.apps.https.dependencies import from_request
 from src.configs.settings import Settings
 from src.contracts.domains.account import AccountSnapshot, OrderEvent
 from src.contracts.domains.feature import ModelPrediction
@@ -65,7 +66,7 @@ def test_export_samples_path_blocks_sqlite_and_existing_file_overwrite(tmp_path:
 
 def test_api_auth_token_and_csrf_origin_protection(tmp_path: Path) -> None:
     runtime = _make_runtime(tmp_path, api_auth_token=SecretStr("secret-token-123"))
-    app.dependency_overrides[RuntimeDependencies.from_request] = lambda: runtime
+    app.dependency_overrides[from_request] = lambda: runtime
     try:
         client = TestClient(app)
         assert client.get("/api/v1/live/status").status_code == 401

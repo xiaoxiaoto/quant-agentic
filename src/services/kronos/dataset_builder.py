@@ -11,6 +11,7 @@ from typing import ClassVar
 
 import numpy as np
 
+from src.commons.logging import LogManager
 from src.contracts.domains.kronos import KronosDatasetManifest, KronosFreq
 from src.contracts.domains.market_bar import (
     SGE_AU9999_PRODUCT,
@@ -27,7 +28,10 @@ from src.repositories.market_bar import MarketBarRepository
 from src.services.decision.cost_calculator import CostCalculator
 from src.services.market.session_calendar import SessionCalendar
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class KronosDatasetBuilder:
     """从本地 SQLite 多周期 K 线仓储按 PIT 构造 Kronos 训练、回测与推理窗口。"""
 

@@ -15,11 +15,15 @@ from sqlalchemy import desc, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
+from src.commons.logging import LogManager
 from src.contracts.domains.quote import QuoteRaw
 from src.contracts.enums.trading import DataQualityState
 from src.repositories.database import QuantBase, QuoteRecord, SQLiteDatabase
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class QuoteRepository:
     """时间点（Point-in-Time）双边行情数据仓储。
 

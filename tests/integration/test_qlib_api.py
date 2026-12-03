@@ -7,13 +7,13 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from src.apps.https.v1 import api_v1_router
 from src.configs.settings import Settings
 from src.contracts.domains.qlib import QlibExperimentRecord
 from src.contracts.domains.quote import QuoteRaw
 from src.contracts.enums.trading import DataQualityState, HoldingPeriod
 from src.contracts.exceptions import QlibUnavailableError
 from src.repositories.qlib_experiment import QlibExperimentRepository
-from src.routers.v1 import api_v1_router
 from src.runtime.dependencies import RuntimeDependencies
 
 

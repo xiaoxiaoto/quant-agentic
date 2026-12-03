@@ -16,6 +16,7 @@ from uuid import uuid4
 
 import numpy as np
 
+from src.commons.logging import LogManager
 from src.contracts.domains.market_bar import XAUUSD_MERGED_SOURCE, XAUUSD_PRODUCT, KLineBar
 from src.contracts.domains.product import FeeRule
 from src.contracts.domains.quote import QuoteRaw
@@ -33,9 +34,12 @@ from src.services.market.bar_collector import MarketBarCollector
 from src.services.market.live_quotes import LiveQuoteCollector
 from src.services.market.session_calendar import SessionCalendar
 
+logger = LogManager.get_logger(__name__)
+
 _BarRow = tuple[datetime, float, float, float, float, float, float, float]
 
 
+@LogManager.trace_class
 class TimesFMDatasetBuilder:
     """从本地 SQLite 行情构造 TimesFM 多因子数据集（序列、协变量、截面因子与标签）。"""
 

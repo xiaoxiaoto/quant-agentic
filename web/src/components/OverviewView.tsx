@@ -65,6 +65,14 @@ const RISK_REASONS: Record<string, string> = {
   INSUFFICIENT_CASH: "可用资金不足",
   INSUFFICIENT_GOLD_INVENTORY: "可用持仓不足",
   MAX_GOLD_EXPOSURE_EXCEEDED: "敞口上限保护",
+  PORTFOLIO_GOLD_EXPOSURE_LIMIT_BREACHED: "组合总黄金敞口超限",
+  DEGRADED_TIMESFM: "TimesFM 底座降级",
+  DEGRADED_KRONOS: "Kronos 底座降级",
+  DEGRADED_HMM: "HMM 体制模型降级",
+  POSITION_STATE_BLOCKS_ENTRY_ENTRY_PENDING: "开仓在途防重复下单",
+  POSITION_STATE_BLOCKS_ENTRY_LONG: "已有持仓禁止重复开仓",
+  POSITION_STATE_BLOCKS_ENTRY_COOLDOWN: "平仓冷却期限制",
+  POSITION_STATE_BLOCKS_ENTRY_HALTED: "持仓状态机熔断",
 };
 
 function LatestEvaluation({ evaluation }: { evaluation: Evaluation | null }) {

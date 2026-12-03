@@ -11,6 +11,7 @@ import statistics
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from src.commons.logging import LogManager
 from src.contracts.domains.benchmark import BacktestKLineBar, BacktestSummary
 from src.contracts.domains.feature import LightGBMTrainingSource
 from src.contracts.domains.product import FeeRule
@@ -28,7 +29,10 @@ from src.services.prediction.predictor import ModelPredictor
 from src.services.prediction.training_pipeline import TrainingPipelineService
 from src.services.risk.risk_engine import RiskEngine
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class BacktestService:
     """历史回测与被动基准对比统一编排服务。"""
 
@@ -288,6 +292,14 @@ class BacktestService:
         if calibrated_until is not None and start_time is not None and self._to_utc(start_time) <= calibrated_until:
             raise ValueError("回测起始时间不得早于或等于模型校准结束时间，否则属于样本内回测")
 
+        logger.info(
+            "开始执行历史 PIT 回测 product=%s start=%s end=%s initial_cash=%.2f trade_grams=%.4f",
+            product_code,
+            start_time.isoformat() if start_time else None,
+            end_time.isoformat() if end_time else None,
+            initial_cash,
+            trade_grams_per_order,
+        )
         warmup_start: datetime | None = None
         load_start_time: datetime | None = start_time
         if start_time is None and calibrated_until is not None:

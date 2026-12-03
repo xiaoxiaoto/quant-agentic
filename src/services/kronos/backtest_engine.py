@@ -9,9 +9,9 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from scipy.stats import spearmanr
 
 from src.agents.kronos import KronosAgent
+from src.commons.logging import LogManager
 from src.contracts.domains.benchmark import BacktestKLineBar, BacktestSummary
 from src.contracts.domains.feature import FeatureSet, ModelPrediction
 from src.contracts.domains.kronos import KronosDatasetManifest, KronosHorizonBacktestMetrics
@@ -30,10 +30,14 @@ from src.services.kronos.dataset_builder import KronosDatasetBuilder
 from src.services.kronos.trainer import KronosTrainer
 from src.services.market.session_calendar import SessionCalendar
 from src.services.prediction.feature_engine import FeatureEngine
+from src.services.prediction.metrics import CorrelationMetrics
 from src.services.prediction.predictor import ModelPredictor
 from src.services.risk.risk_engine import RiskEngine
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class _MappedModel:
     """将主流程影子仿真请求的持有期映射到已训练持有期，直接查预计算表并在非决策步返回中性观望预测。"""
 
@@ -75,6 +79,7 @@ class _MappedModel:
         return self._inner.get_model_info()
 
 
+@LogManager.trace_class
 class KronosBacktestEngine:
     """在严格晚于校准结束的样本外区间评估 Kronos 预测质量并复用主流程执行交易仿真。"""
 
@@ -169,11 +174,7 @@ class KronosBacktestEngine:
 
     @staticmethod
     def _correlations(pred: np.ndarray, actual: np.ndarray) -> tuple[float | None, float | None]:
-        if len(pred) < 3 or float(np.std(pred)) < 1e-15 or float(np.std(actual)) < 1e-15:
-            return None, None
-        ic = float(np.corrcoef(pred, actual)[0, 1])
-        rank = float(getattr(spearmanr(pred, actual), "statistic", float("nan")))
-        return (ic if math.isfinite(ic) else None, rank if math.isfinite(rank) else None)
+        return CorrelationMetrics.ic_and_rank_ic(pred, actual)
 
     def _resolve_eval_agent(self, model: KronosAgent) -> KronosAgent:
         checkpoint = model.checkpoint_dir

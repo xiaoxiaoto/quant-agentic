@@ -31,13 +31,15 @@ uv run pytest tests/architecture/
 | --- | --- |
 | `main.py` | Composition root — the only file allowed to import every layer |
 | `src/contracts/` | Domain types, Pydantic v2 schemas, enums, domain exceptions |
-| `src/configs/` | Settings, env, constants, logging config |
+| `src/configs/` | Settings, env, constants |
+| `src/commons/` | Cross-layer foundational utilities (logging, redaction, context) |
 | `src/repositories/` | ORM models and data access |
 | `src/clients/` | 京东外部接口客户端，与 repositories 同级且互不依赖 |
 | `src/agents/` | LLM orchestration, tools, prompt templates |
 | `src/services/` | Business logic |
 | `src/runtime/` | DI, middleware, lifespan, scheduler, request context |
-| `src/routers/` | HTTP / WebSocket entry points |
+| `src/apps/https/` | HTTP / WebSocket entry points |
+| `src/apps/clis/` | CLI entry points (`python -m src.apps.clis`) |
 | `tests/architecture/` | AST test enforcing the layer contract |
 | `agents/` | Progressive-disclosure instructions for coding agents |
 | `docs/` | Architecture and decision records |
@@ -121,11 +123,11 @@ result = await client.holdings()
 真实账号授权可在与用户浏览器同机的终端执行：
 
 ```bash
-uv run python -m src.runtime.jd_auth login
+uv run python -m src.apps.clis.jd_auth login
 # 用户完成浏览器授权并确认成功后，再执行兑换。
-uv run python -m src.runtime.jd_auth complete
-uv run python -m src.runtime.jd_auth verify
-uv run python -m src.runtime.jd_auth status
+uv run python -m src.apps.clis.jd_auth complete
+uv run python -m src.apps.clis.jd_auth verify
+uv run python -m src.apps.clis.jd_auth status
 ```
 
 命令行和应用通过 SQLAlchemy ORM 访问同一个 SQLite 文件。已有 `jd_auth.sqlite3` 的环境，停止应用和授权命令后将文件改名为 `quant-agentic.sqlite3` 即可保留登录态。请勿覆盖已有的同名数据库。数据库权限为 `0600`，内容为未加密的登录凭据，仅保存在 Git 忽略的数据目录；应按密钥文件管理，不上传或分享。每个上游地址仅保存一个账户登录态；应用目前按单进程运行，不支持多个账户并行授权。待授权会话十分钟过期，兑换成功后清除会话参数；401 清除持久化凭据。配置 `JD_ACCESS_TOKEN` 会在新建客户端时覆盖已保存凭据，浏览器授权模式应保持该配置为空。
@@ -192,8 +194,8 @@ postman simulation run postman/simulations/jd-live.sim.yaml --port 4010 --output
 ## 外部黄金 K 线增量入库
 
 ```bash
-uv run python -m src.runtime.external_bars
-uv run python -m src.runtime.external_bars --source dukascopy --start 2025-01-01 --end 2025-02-01
+uv run python -m src.apps.clis.external_bars
+uv run python -m src.apps.clis.external_bars --source dukascopy --start 2025-01-01 --end 2025-02-01
 ```
 
 默认同步上金所、Dukascopy 和 HistData。无日期参数时按各来源、品种和周期从已有数据继续，首次同步从 2024 年开始抓取国际现货，国内现货按上游可用范围回填。显式日期区间用于补历史或重跑，结束日期不含当天。国内日线使用北京时间交易日，其余用 UTC 日期。
@@ -209,7 +211,7 @@ uv run python -m src.runtime.external_bars --source dukascopy --start 2025-01-01
 `GET /api/v1/quotes/bars/kline` 可按 `product_code`、`source`、`interval` 和时间范围查询。Qlib 的 `--kline-source` 可选择指定来源。
 
 ```bash
-uv run python -m src.runtime.qlib_research export --source kline --instruments SGE-Au99.99 --freq day --kline-interval day --kline-source sge_daily
+uv run python -m src.apps.clis.qlib_research export --source kline --instruments SGE-Au99.99 --freq day --kline-interval day --kline-source sge_daily
 ```
 
 ### 合并 XAUUSD 行情
@@ -219,8 +221,8 @@ uv run python -m src.runtime.qlib_research export --source kline --instruments S
 分钟和小时按 UTC 对齐，优先选 Dukascopy 买价的整根柱，缺柱时用 HistData 买价。日线按纽约交易日归并，前一日 18:00 开始，当日 17:00 收盘。优先用 Dukascopy 单源完整会话，再用 HistData 单源完整会话，最后用收盘后采集到的京东日线。京东历史日线的可用时间按纽约收盘估算。换源时保留各源原价。
 
 ```bash
-uv run python -m src.runtime.qlib_research export --source kline --instruments WG-XAUUSD --freq day --output-dir data/qlib_xauusd_day
-uv run python -m src.runtime.qlib_research export --source kline --instruments WG-XAUUSD --freq 1h --output-dir data/qlib_xauusd_hour
+uv run python -m src.apps.clis.qlib_research export --source kline --instruments WG-XAUUSD --freq day --output-dir data/qlib_xauusd_day
+uv run python -m src.apps.clis.qlib_research export --source kline --instruments WG-XAUUSD --freq 1h --output-dir data/qlib_xauusd_hour
 ```
 
 合并导出的周期随 `--freq` 选择。Qlib 的 `origin_source` 字段中，1 为 Dukascopy，2 为 HistData，3 为京东。
@@ -228,7 +230,7 @@ uv run python -m src.runtime.qlib_research export --source kline --instruments W
 也可将 `--freq` 设为 `1min`、`5min`、`15min` 或 `30min` 导出对应的合并分钟线，导出覆盖库中的完整历史。Qlib 因子评估、训练和回测支持这些分钟周期。
 
 ```bash
-uv run python -m src.runtime.qlib_research export --source kline --freq 1min --output-dir data/qlib_xauusd_1min
+uv run python -m src.apps.clis.qlib_research export --source kline --freq 1min --output-dir data/qlib_xauusd_1min
 ```
 
 XAUUSD 短线实验可从「模型工作流 → Qlib 量化研究」执行。默认采用 60 分钟 K 线与 1d 预测期限，切换至 1／5／15／30 分钟时自动填入对应的研究预设。5 分钟预设使用 4h，15 分钟预设使用 1h，其余使用 1d。模型、预测期限、成交阈值、点差和费率均可在节点表单中修改。
@@ -271,8 +273,8 @@ XAUUSD 短线实验可从「模型工作流 → Qlib 量化研究」执行。默
 
 ```bash
 uv sync --extra kronos
-uv run --extra kronos python -m src.runtime.kronos_pipeline bootstrap
-uv run --extra kronos python -m src.runtime.kronos_pipeline run-all
+uv run --extra kronos python -m src.apps.clis.kronos_pipeline bootstrap
+uv run --extra kronos python -m src.apps.clis.kronos_pipeline run-all
 ```
 
 - `prepare` 冻结上金所 Au99.99 日棒版本及民生银行执行窗口报价。历史可见性无法验真的日棒标记为代理数据。缺少民生报价时，V0 使用上一交易日的可见 Au99.99 收盘价估算代理执行价。
@@ -281,3 +283,25 @@ uv run --extra kronos python -m src.runtime.kronos_pipeline run-all
 - V0 通过后，将已导出的模型目录写入 `KRONOS_MODEL_DIR` 并启用 `KRONOS_SHADOW_ENABLED`。启用 `KRONOS_SYNTHETIC_ENABLED` 可在本地影子盘使用民生参考价合成报价。调度与手动触发共享同一套数据库幂等键。通过 `shadow-step` 手动检查执行，通过 `reconcile` 查询报告，使用 `reconcile --retry-shadow` 重新核对当天账务。Kronos 账本与现有模拟盘及实盘辅助账本独立。
 - 默认在北京时间 16:30 冻结信号，在下一交易日 10:00–10:15 执行。交易日使用内置 XSHG 节假日日历及已观测的上金所历史日棒，银行时段由现有交易日历校验。部署前核对上金所和民生银行营业安排以及日历依赖覆盖年份。
 - V1 和 V2 均通过后，核验账户和东八区执行窗口，再显式设置 `KRONOS_LIVE_ENABLED`、`KRONOS_LIVE_ACCOUNT` 和人工批准的最小交易克重。Kronos 实盘需先用 `POST /api/v1/kronos/live/reconciliation` 录入同账户官方流水与快照。用户在银行下单后，通过 `POST /api/v1/kronos/live/fills` 回填银行订单号、真实成交时间、价、量和费用，再对账。账户快照应与 Kronos 独立账本的初始资金及仓位一致。对账差异需人工核实并取得新的匹配报告，再运行 `resume shadow` 或 `resume live`。
+
+
+## E11 主流程参数搜索与研究默认配置
+
+主流程参数搜索针对 `POST /api/v1/models/fusion/pipeline` 对应的 E11 融合流水线，在单一 `kline_source` 与固定 `as_of` 行情快照上执行三折滚动验证（40%/50%/60% 训练截止，按全局最大持有期隔离）与独立 30% 留出集单次验收：
+
+```bash
+OMP_NUM_THREADS=1 uv run python -m src.apps.clis.fusion_pipeline_search \
+  --instrument-id SGE_AU9999 \
+  --kline-product SGE-Au99.99 \
+  --kline-interval day \
+  --kline-source sge_daily \
+  --as-of 2026-11-26T07:30:00Z
+```
+
+- **报告落盘与退出码**：搜索报告原子写入 `DATA_DIR/fusion_pipeline_search/<run_id>.json`。通过留出集验收返回 `0`，数据不足或无合格候选返回 `2`，执行异常返回 `1`。
+- **推荐报告配置**：在 `.env` 的融合模型配置块设置 `FUSION_PIPELINE_PRESET_REPORTS=["<run_id>"]`（默认 `[]`）。启动时校验报告版本、留出验收状态、路径与作用域，每个 `(instrument_id, kline_product, kline_interval)` 仅允许绑定一份报告。
+- **默认值与两种实验模式**：
+  - `GET /api/v1/models/fusion/pipeline/defaults` 按标的、品种与周期返回已验收推荐参数（`source="preset_report"`）或内置默认研究参数（`source="builtin_default"`）及原因说明，前端「研究 → 模型注册与热切换」自动读取预填。
+  - `evaluation_mode="research"`：锁定 `kline_source` 与带时区的 `as_of`，严格校验 `available_at`（缺失、早于 `bar_time` 或随 `bar_time` 倒退直接报错），仅使用临时目录执行无持久化副作用复盘，禁止 `auto_promote=true`。
+  - `evaluation_mode="registered"`：保留原有训练、写入 `factor_snapshots` / `model_registry` / `experiment_runs` 与可选自动晋升流程。
+- **数据不足处理**：若标的历史数据缺失可信 `available_at` 或样本量不足以完成隔离切分，搜索记录 `status="insufficient_data"` 与具体原因；未配置匹配报告的标的（如缺少历史可用时间的积存金）保持内置研究默认值，前端明确提示原因。

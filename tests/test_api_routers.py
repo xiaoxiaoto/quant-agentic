@@ -8,6 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from main import app
+from src.apps.https.dependencies import from_request
 from src.configs.settings import Settings
 from src.runtime.dependencies import RuntimeDependencies
 
@@ -19,7 +20,7 @@ def isolated_runtime(tmp_path: Path) -> Iterator[None]:
     runtime = RuntimeDependencies(
         Settings.model_construct(data_dir=str(tmp_path), timesfm_enabled=False, news_enabled=False)
     )
-    app.dependency_overrides[RuntimeDependencies.from_request] = lambda: runtime
+    app.dependency_overrides[from_request] = lambda: runtime
     yield
     app.dependency_overrides.clear()
 
@@ -170,7 +171,7 @@ def test_decisions_reject_nonpositive_quantity() -> None:
 
 
 def test_routers_share_one_ledger() -> None:
-    runtime = app.dependency_overrides[RuntimeDependencies.from_request]()
+    runtime = app.dependency_overrides[from_request]()
     runtime.ledger.record_buy("shared_buy", grams=2, price=600)
     snapshot = client.get("/api/v1/ledger/snapshot").json()
     assert snapshot["gold_total_g"] == 2
@@ -276,7 +277,7 @@ def test_overflowing_json_number_returns_validation_error() -> None:
 
 
 def test_runtime_applies_configured_fees_and_quality_threshold(tmp_path: Path) -> None:
-    runtime = app.dependency_overrides[RuntimeDependencies.from_request]()
+    runtime = app.dependency_overrides[from_request]()
     runtime.settings.spread_anomaly_threshold = 0.0001
     response = client.post(
         "/api/v1/quotes",
@@ -328,7 +329,7 @@ def test_alerts_router_uses_isolated_runtime_dependencies() -> None:
     from src.contracts.domains.quote import QuoteRaw
     from src.contracts.enums.trading import DecisionAction, HoldingPeriod
 
-    runtime = app.dependency_overrides[RuntimeDependencies.from_request]()
+    runtime = app.dependency_overrides[from_request]()
     now = datetime.now(UTC)
     decision = Decision(
         decision_id="dec_alert_test",
@@ -388,7 +389,7 @@ def test_concurrent_quote_recording_preserves_integrity() -> None:
 
     from src.contracts.domains.quote import QuoteRaw
 
-    runtime = app.dependency_overrides[RuntimeDependencies.from_request]()
+    runtime = app.dependency_overrides[from_request]()
     assert not list(runtime.settings.resolved_data_dir.glob("quotes_*.jsonl"))
     with sqlite3.connect(runtime.settings.database_path) as conn:
         rows = conn.execute("SELECT raw_json FROM quotes WHERE quote_id LIKE 'conc_%'").fetchall()
@@ -477,7 +478,7 @@ def test_cross_site_write_allowed_origins_and_api_token(tmp_path: Path) -> None:
             api_auth_token=SecretStr("super-secret-token"),
         )
     )
-    app.dependency_overrides[RuntimeDependencies.from_request] = lambda: custom_runtime
+    app.dependency_overrides[from_request] = lambda: custom_runtime
 
     now_str = datetime.now(UTC).isoformat()
     payload = {

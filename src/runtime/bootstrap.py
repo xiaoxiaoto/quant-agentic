@@ -6,7 +6,12 @@ import importlib
 import os
 import sys
 
+from src.commons.logging import LogManager
 
+logger = LogManager.get_logger(__name__)
+
+
+@LogManager.trace_class
 class RuntimeBootstrap:
     """统一管理跨平台原生依赖预加载与线程环境变量引导。"""
 
@@ -18,5 +23,6 @@ class RuntimeBootstrap:
         os.environ.setdefault("OMP_NUM_THREADS", "1")
         try:
             importlib.import_module("torch")
+            logger.debug("已完成 macOS 原生运行时引导（OMP_NUM_THREADS=1，PyTorch 预加载成功）")
         except ImportError:
-            pass
+            logger.debug("已完成 macOS 原生运行时引导（未安装 PyTorch，跳过预加载）")

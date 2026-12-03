@@ -5,6 +5,7 @@ from enum import Enum
 from pydantic import JsonValue, NonNegativeInt, PositiveFloat, PositiveInt
 
 from src.clients.jd_gold import JDGoldClient
+from src.commons.logging import LogManager
 from src.contracts.enums.jd_gold import (
     Bank,
     ConditionalOrderStatus,
@@ -24,7 +25,10 @@ from src.contracts.enums.jd_gold import (
     TimeSharingType,
 )
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class JDGoldTradeService:
     """封装持仓查询、订单流水管理与显式模拟盘交易。"""
 

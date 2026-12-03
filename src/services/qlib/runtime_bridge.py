@@ -14,9 +14,13 @@ from pathlib import Path
 from threading import RLock
 from typing import Any
 
+from src.commons.logging import LogManager
 from src.contracts.exceptions import QlibUnavailableError
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class QlibRuntimeBridge:
     """管理可选依赖 pyqlib 的延迟加载、初始化切换与表达式数据查询。"""
 

@@ -11,6 +11,7 @@ from uuid import uuid4
 import numpy as np
 
 from src.agents.kronos import KronosAgent
+from src.commons.logging import LogManager
 from src.contracts.domains.kronos import (
     KronosDatasetManifest,
     KronosExperimentRecord,
@@ -23,7 +24,10 @@ from src.contracts.schemas.model import WalkForwardFoldReport
 from src.repositories.kronos_experiment import KronosExperimentRepository
 from src.services.kronos.dataset_builder import KronosDatasetBuilder
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class KronosTrainer:
     """对多周期 Kronos 数据集执行严格时序切分、可选微调、多持有期校准与实验登记。"""
 

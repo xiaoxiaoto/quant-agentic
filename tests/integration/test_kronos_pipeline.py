@@ -12,6 +12,7 @@ import pandas as pd
 import pytest
 
 from src.agents.kronos import KronosAgent
+from src.apps.clis.kronos_pipeline import KronosPipelineCommand
 from src.configs.settings import Settings
 from src.contracts.domains.feature import FeatureSet
 from src.contracts.domains.kronos import KronosActiveAssets, KronosFinetuneSummary, KronosPredictedBar
@@ -28,7 +29,6 @@ from src.contracts.schemas.kronos import (
 )
 from src.repositories.market_bar import MarketBarRepository
 from src.runtime.dependencies import RuntimeDependencies
-from src.runtime.kronos_pipeline import KronosPipelineCommand
 
 
 def _seed_klines(

@@ -11,13 +11,17 @@ from threading import RLock
 from typing import Literal
 from zoneinfo import ZoneInfo
 
+from src.commons.logging import LogManager
 from src.contracts.domains.account import AccountSnapshot, OrderEvent
 from src.contracts.domains.product import FeeRule
 from src.contracts.enums.trading import OrderState, TradeDirection
 from src.contracts.schemas.trading import FifoLotItem, FifoSummaryResponse
 from src.repositories.runtime_state import RuntimeStateRepository
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class ShadowLedger:
     """本地影子账本核心引擎。
 

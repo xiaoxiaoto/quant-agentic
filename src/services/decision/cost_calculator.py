@@ -12,9 +12,13 @@
 
 import math
 
+from src.commons.logging import LogManager
 from src.contracts.domains.product import FeeRule
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class CostCalculator:
     """积存黄金成本、盈亏与盈亏平衡计算器。
 

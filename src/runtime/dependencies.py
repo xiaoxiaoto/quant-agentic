@@ -1,25 +1,22 @@
 """应用级共享业务依赖。"""
 
-import hmac
-import logging
+import asyncio
 from collections import OrderedDict
 from collections.abc import AsyncGenerator, Generator
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from fcntl import LOCK_EX, LOCK_NB, flock
-from math import isfinite
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock, Thread
 from typing import ClassVar, Literal
-from urllib.parse import urlparse
 from uuid import uuid4
 
 import httpx
-from fastapi import HTTPException, Request
-from fastapi.encoders import jsonable_encoder
-from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
 
+from src.agents.fusion import FusionModelAgent
+from src.agents.gold_unified import GoldUnifiedAgent
+from src.agents.hmm import HMMRegimeAgent
 from src.agents.kronos import KLineLoader, KronosAgent
 from src.agents.lightgbm import LightGBMAgent
 from src.agents.news import NewsAgent
@@ -27,16 +24,24 @@ from src.agents.qlib import QlibAgent
 from src.agents.timesfm import TimesFMAgent
 from src.agents.timesfm_multifactor import TimesFMMultiFactorAgent
 from src.clients.fx_rate import FXRateClient
+from src.commons.logging import LogManager
 from src.configs.settings import Settings
 from src.contracts.domains.decision import RiskBudget
 from src.contracts.domains.feature import NetReturnModelProtocol
 from src.contracts.domains.kronos import KronosActiveAssets
+from src.contracts.domains.model_registry import ModelRegistryEntry
 from src.contracts.domains.product import FeeRule
 from src.contracts.domains.reference_quote import ReferenceQuote
+from src.contracts.enums.trading import HoldingPeriod
+from src.contracts.schemas.fusion import FullPipelineSearchReport
 from src.contracts.schemas.jd_auth import JDAuthStatusResponse
+from src.repositories.factor_store import FactorStoreRepository
+from src.repositories.fusion_pipeline_search import FusionPipelineSearchRepository
+from src.repositories.gold_unified import GoldUnifiedRepository
 from src.repositories.jd_collection import JDCollectionRepository
 from src.repositories.kronos_experiment import KronosExperimentRepository
 from src.repositories.market_bar import MarketBarRepository
+from src.repositories.model_registry import ModelFamily, ModelRegistryRepository
 from src.repositories.product import ProductRepository
 from src.repositories.qlib_experiment import QlibExperimentRepository
 from src.repositories.quote import QuoteRepository
@@ -44,6 +49,7 @@ from src.repositories.reference_quote import ReferenceQuoteRepository
 from src.repositories.runtime_state import RuntimeStateRepository
 from src.repositories.timesfm_experiment import TimesFMExperimentRepository
 from src.services.decision.decision_engine import DecisionEngine
+from src.services.decision.position_state_machine import PositionStateMachine
 from src.services.execution.backtest_service import BacktestService
 from src.services.execution.execution_adapter import ExecutionAdapter
 from src.services.execution.live_trading import LiveTradingService
@@ -51,6 +57,7 @@ from src.services.execution.paper_trading import PaperTradingService
 from src.services.execution.reconciliation import ReconciliationService
 from src.services.execution.rfq_execution import RFQExecutionEngine
 from src.services.execution.shadow_ledger import ShadowLedger
+from src.services.gold_unified.pipeline_service import GoldUnifiedPipelineService
 from src.services.jd_gold.gateway import JDGoldGateway
 from src.services.jd_gold.holdings import JDHoldingsCollector
 from src.services.kronos.backtest_engine import KronosBacktestEngine
@@ -63,6 +70,11 @@ from src.services.market.data_quality import DataQualityGuard
 from src.services.market.live_quotes import LiveQuoteCollector
 from src.services.market.session_calendar import SessionCalendar
 from src.services.prediction.feature_engine import FeatureEngine
+from src.services.prediction.full_pipeline_evaluator import FullPipelineEvaluator
+from src.services.prediction.full_pipeline_experiment import FullPipelineExperimentService
+from src.services.prediction.full_pipeline_search import FullPipelineSearchService
+from src.services.prediction.fusion_training import FusionTrainingService
+from src.services.prediction.model_registry_service import ModelRegistryService
 from src.services.prediction.predictor import HorizonMappedModel, ModelPredictor
 from src.services.prediction.training_pipeline import TrainingPipelineService
 from src.services.qlib.backtest_engine import QlibBacktestEngine
@@ -79,12 +91,29 @@ from src.services.timesfm.dataset_builder import TimesFMDatasetBuilder
 from src.services.timesfm.pipeline_service import TimesFMPipelineService
 from src.services.timesfm.trainer import TimesFMTrainer
 
+logger = LogManager.get_logger(__name__)
 
+
+@dataclass(frozen=True)
+class _RuntimeSwapSnapshot:
+    """热切换前运行期主预测器、HMM 与按标的路由快照，供发布失败回滚恢复。"""
+
+    canonical_id: str
+    primary_model: NetReturnModelProtocol | None
+    primary_hmm: HMMRegimeAgent | None
+    has_instrument_model: bool
+    instrument_model: NetReturnModelProtocol | None
+    has_instrument_hmm: bool
+    instrument_hmm: HMMRegimeAgent | None
+    has_instrument_hmm_id: bool
+    instrument_hmm_id: str | None
+
+
+@LogManager.trace_class(exclude=("background_collection", "gold_unified_consumer", "kronos_file_lock"))
 class RuntimeDependencies:
     """统一构造并共享账本、行情仓储和配置相关服务。"""
 
     _MAX_QUALITY_GUARDS: ClassVar[int] = 1024
-    _FROM_REQUEST_LOCK: ClassVar[Lock] = Lock()
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -94,7 +123,17 @@ class RuntimeDependencies:
         self.kronos_lock = Lock()
         self.backtest_lock = Lock()
         self.state_store = RuntimeStateRepository(settings.database_path)
-        self.products = ProductRepository()
+        self.products = ProductRepository(database_path=settings.database_path)
+        self.factor_store = FactorStoreRepository(settings.database_path)
+        self.model_registry_repo = ModelRegistryRepository(settings.database_path)
+        self.position_states = PositionStateMachine(
+            state_store=self.state_store,
+            cooldown_seconds=settings.signal_cooldown_seconds,
+        )
+        self.hmm: HMMRegimeAgent | None = (
+            HMMRegimeAgent(n_states=settings.hmm_n_states) if settings.hmm_enabled else None
+        )
+        self._default_primary_hmm: HMMRegimeAgent | None = self.hmm
         self.calendar = SessionCalendar(holidays=list(settings.trading_holidays))
         self.collector_quality = CollectorQualityAnalyzer(calendar=self.calendar)
         fee_rule = FeeRule(buy_fee_rate=settings.buy_fee_rate, sell_fee_rate=settings.sell_fee_rate)
@@ -185,7 +224,12 @@ class RuntimeDependencies:
             kline_intervals=settings.market_kline_intervals,
             timesharing_intervals=settings.market_timesharing_intervals,
         )
-        self.features = FeatureEngine(calendar=self.calendar, timesfm_agent=self.timesfm, news_engine=self.news)
+        self.features = FeatureEngine(
+            calendar=self.calendar,
+            timesfm_agent=self.timesfm,
+            news_engine=self.news,
+            hmm_agent=self.hmm,
+        )
         self.training_pipeline = TrainingPipelineService(
             quotes=self.quotes,
             feature_engine=self.features,
@@ -218,7 +262,62 @@ class RuntimeDependencies:
             external_provider_uri=settings.resolved_qlib_external_provider_uri,
             active_model_dir=str(settings.resolved_qlib_model_dir) if settings.resolved_qlib_model_dir else None,
         )
+        self._primary_instrument_id = self.products.resolve_canonical_id(settings.default_product_code)
+        self.instrument_models: dict[str, NetReturnModelProtocol] = {}
+        self.instrument_hmms: dict[str, HMMRegimeAgent] = {}
+        self.instrument_hmm_ids: dict[str, str] = {}
+        if self.model is not None:
+            self.instrument_models[self._primary_instrument_id] = self.model
+        if self.hmm is not None:
+            self.instrument_hmms[self._primary_instrument_id] = self.hmm
         self.predictor = ModelPredictor(fee_rule=fee_rule, model=self.model)
+        self.fusion_training = FusionTrainingService(
+            factor_store=self.factor_store,
+            registry=self.model_registry_repo,
+            models_root=settings.resolved_data_dir / "models",
+        )
+        self.gold_unified_repo = GoldUnifiedRepository(settings.database_path)
+        self.gold_unified_pipeline = GoldUnifiedPipelineService(
+            self.gold_unified_repo,
+            version_root_dir=settings.resolved_data_dir / "models" / "gold_unified",
+            market_bars=MarketBarRepository(settings.database_path),
+        )
+        self.model_registry = ModelRegistryService(
+            self.model_registry_repo,
+            primary_instrument_id=self._primary_instrument_id,
+            normalize_instrument_id=self.products.resolve_canonical_id,
+            resolve_instrument_aliases=self.products.resolve_alias_group,
+            on_swap_gold_unified=self._swap_runtime_gold_unified,
+            on_swap_instrument_predictor=self._swap_runtime_predictor,
+            on_swap_instrument_hmm=self._swap_runtime_hmm,
+            on_swap_instrument_hmm_version=self._swap_runtime_hmm,
+            on_sync_instrument_hmm=self._sync_effective_hmm_for_instrument,
+            on_validate_entry=self._validate_runtime_promotion,
+            get_primary_serving=self._inspect_primary_serving,
+            get_active_model=self._inspect_active_model,
+            capture_runtime_state=self._capture_runtime_swap_state,
+            restore_runtime_state=self._restore_runtime_swap_state,
+        )
+        self._restore_registered_champions(settings)
+        self.fusion_pipeline_search_repo = FusionPipelineSearchRepository(
+            settings.resolved_data_dir / "fusion_pipeline_search"
+        )
+        self.full_pipeline_evaluator = FullPipelineEvaluator(
+            market_bars=MarketBarRepository(settings.database_path),
+            products=self.products,
+        )
+        self.full_pipeline_search = FullPipelineSearchService(evaluator=self.full_pipeline_evaluator)
+        preset_reports = self._load_fusion_pipeline_presets(settings)
+        self.full_pipeline_experiment = FullPipelineExperimentService(
+            market_bars=MarketBarRepository(settings.database_path),
+            products=self.products,
+            fusion_training=self.fusion_training,
+            model_registry_repo=self.model_registry_repo,
+            model_registry_service=self.model_registry,
+            evaluator=self.full_pipeline_evaluator,
+            preset_reports=preset_reports,
+            search_repo=self.fusion_pipeline_search_repo,
+        )
         self.decision = DecisionEngine(
             calendar=self.calendar,
             fee_rule=fee_rule,
@@ -321,6 +420,7 @@ class RuntimeDependencies:
             basis_reference_product=settings.basis_reference_product,
             timesfm_enabled=settings.timesfm_enabled,
             timesfm_context_length=self.timesfm.context_length,
+            portfolio_max_gold_exposure_pct=settings.portfolio_max_gold_exposure_pct,
         )
         self.live = LiveTradingService(
             quotes=self.quotes,
@@ -342,6 +442,7 @@ class RuntimeDependencies:
             default_initial_cash=settings.default_initial_cash,
             timesfm_enabled=settings.timesfm_enabled,
             timesfm_context_length=self.timesfm.context_length,
+            portfolio_max_gold_exposure_pct=settings.portfolio_max_gold_exposure_pct,
         )
         kronos_trainer = KronosTrainer(
             kronos_builder,
@@ -377,6 +478,299 @@ class RuntimeDependencies:
         )
         self._quality_guards_lock = Lock()
         self.quality_guards: OrderedDict[tuple[str, str], DataQualityGuard] = OrderedDict()
+
+    def _load_fusion_pipeline_presets(
+        self,
+        settings: Settings,
+    ) -> dict[tuple[str, str, str], FullPipelineSearchReport]:
+        """校验并加载配置中声明的主流程参数搜索推荐报告，按标的/品种/周期作用域唯一绑定。"""
+        presets: dict[tuple[str, str, str], FullPipelineSearchReport] = {}
+        for raw_id in settings.fusion_pipeline_preset_reports:
+            run_id = raw_id.strip()
+            if not run_id:
+                raise ValueError("FUSION_PIPELINE_PRESET_REPORTS 包含空白报告 ID")
+            report = self.fusion_pipeline_search_repo.load(run_id)
+            FullPipelineSearchService.validate_recommended_report(report)
+            scope_key = (report.instrument_id, report.kline_product, report.kline_interval)
+            if scope_key in presets:
+                raise ValueError(f"作用域 {scope_key} 重复配置了多份推荐报告：{presets[scope_key].run_id} 与 {run_id}")
+            presets[scope_key] = report
+        return presets
+
+    def _swap_runtime_gold_unified(self, model: NetReturnModelProtocol) -> None:
+        """热切换黄金联合模型为主预测器，并同步更新主标的路由指针。"""
+        self.model = model
+        self.instrument_models[self._primary_instrument_id] = model
+        self.predictor.swap_model(model)
+
+    def _can_registry_manage_primary_predictor(self) -> bool:
+        """判断当前后端与模型目录配置是否允许注册表恢复或热切换主预测器。"""
+        backend = self.settings.predictor_backend
+        if backend == "fusion":
+            return self.settings.resolved_fusion_model_dir is None
+        if backend == "auto":
+            return (
+                self.settings.resolved_fusion_model_dir is None
+                and self.settings.resolved_qlib_model_dir is None
+                and not self.settings.lightgbm_model_dir
+                and self.settings.resolved_timesfm_model_dir is None
+                and self.settings.resolved_kronos_model_dir is None
+            )
+        return False
+
+    @staticmethod
+    def _inspect_model_identity(info: dict[str, object] | None) -> tuple[ModelFamily | None, str | None]:
+        """从已挂载模型元信息提取统一家族与版本标识。"""
+        if not info:
+            return None, None
+        if info.get("model_family") == "gold_unified":
+            vid = info.get("version_id") or info.get("model_id")
+            return "gold_unified", str(vid) if vid else None
+        backend = str(info.get("backend") or "")
+        if backend == "fusion":
+            mid = info.get("model_id") or info.get("model_version")
+            return "fusion_lgb", str(mid) if mid else None
+        if backend == "kronos":
+            mid = info.get("model_id") or info.get("run_id") or info.get("model_version")
+            return "kronos", str(mid) if mid else None
+        if backend == "timesfm":
+            mid = info.get("model_id") or info.get("run_id") or info.get("model_version")
+            return "timesfm", str(mid) if mid else None
+        model_version = str(info.get("model_version") or "")
+        if model_version.startswith("qlib"):
+            mid = info.get("run_id") or model_version
+            return "qlib", str(mid)
+        if model_version.startswith("lightgbm"):
+            return "lightgbm", model_version
+        if model_version.startswith("kronos"):
+            return "kronos", str(info.get("run_id") or model_version)
+        if model_version.startswith("timesfm"):
+            return "timesfm", str(info.get("run_id") or model_version)
+        return None, str(info.get("model_id") or info.get("version_id") or model_version or "") or None
+
+    def _inspect_primary_serving(self) -> tuple[ModelFamily | None, str | None]:
+        """以 ModelPredictor 实际挂载实例为准返回主 serving 家族与版本。"""
+        return self._inspect_model_identity(self.predictor.get_model_info())
+
+    def _inspect_active_model(self, family: ModelFamily, instrument_id: str) -> str | None:
+        """按家族与规范标的查询运行期实际挂载的模型版本标识，避免将主模型误归给无路由次标的。"""
+        if family == "gold_unified":
+            serving_family, serving_id = self._inspect_primary_serving()
+            return serving_id if serving_family == "gold_unified" else None
+        canonical_id = self.products.resolve_canonical_id(instrument_id)
+        if family == "hmm":
+            return self.instrument_hmm_ids.get(canonical_id)
+        if canonical_id == self._primary_instrument_id:
+            serving_family, serving_id = self._inspect_primary_serving()
+            return serving_id if serving_family == family else None
+        model = self.instrument_models.get(canonical_id)
+        if model is None:
+            return None
+        model_family, model_id = self._inspect_model_identity(model.get_model_info())
+        return model_id if model_family == family else None
+
+    def _capture_runtime_swap_state(self, family: ModelFamily, instrument_id: str) -> _RuntimeSwapSnapshot:
+        """捕获热切换前主预测器、HMM 及指定标的路由引用。"""
+        canonical_id = (
+            self._primary_instrument_id
+            if family == "gold_unified"
+            else self.products.resolve_canonical_id(instrument_id)
+        )
+        return _RuntimeSwapSnapshot(
+            canonical_id=canonical_id,
+            primary_model=self.model,
+            primary_hmm=self.hmm,
+            has_instrument_model=canonical_id in self.instrument_models,
+            instrument_model=self.instrument_models.get(canonical_id),
+            has_instrument_hmm=canonical_id in self.instrument_hmms,
+            instrument_hmm=self.instrument_hmms.get(canonical_id),
+            has_instrument_hmm_id=canonical_id in self.instrument_hmm_ids,
+            instrument_hmm_id=self.instrument_hmm_ids.get(canonical_id),
+        )
+
+    def _restore_runtime_swap_state(
+        self,
+        family: ModelFamily,
+        instrument_id: str,
+        snapshot: _RuntimeSwapSnapshot,
+    ) -> None:
+        """发布失败时恢复热切换前的运行期主预测器、HMM 与标的路由引用。"""
+        _ = (family, instrument_id)
+        canonical_id = snapshot.canonical_id
+        self.model = snapshot.primary_model
+        self.predictor.swap_model(snapshot.primary_model)
+        self.hmm = snapshot.primary_hmm
+        self.features.set_hmm_agent(snapshot.primary_hmm)
+        if snapshot.has_instrument_model and snapshot.instrument_model is not None:
+            self.instrument_models[canonical_id] = snapshot.instrument_model
+        else:
+            self.instrument_models.pop(canonical_id, None)
+        if snapshot.has_instrument_hmm and snapshot.instrument_hmm is not None:
+            self.instrument_hmms[canonical_id] = snapshot.instrument_hmm
+        else:
+            self.instrument_hmms.pop(canonical_id, None)
+        if snapshot.has_instrument_hmm_id and snapshot.instrument_hmm_id is not None:
+            self.instrument_hmm_ids[canonical_id] = snapshot.instrument_hmm_id
+        else:
+            self.instrument_hmm_ids.pop(canonical_id, None)
+
+    def _validate_runtime_promotion(
+        self,
+        entry: ModelRegistryEntry,
+        loaded: FusionModelAgent | HMMRegimeAgent | GoldUnifiedAgent,
+    ) -> None:
+        """晋升、回滚与恢复前统一校验研究准入限制、主后端优先级与 1w 持有期要求。"""
+        if entry.family == "gold_unified":
+            raise ValueError(
+                f"黄金联合模型 {entry.model_id} 当前仅用于研究训练与离线验证（参考收益口径），"
+                "暂不允许晋升或回滚为线上主积存金预测器"
+            )
+        if entry.family != "fusion_lgb" or not isinstance(loaded, FusionModelAgent):
+            return
+        canonical_id = self.products.resolve_canonical_id(entry.instrument_id)
+        if canonical_id != self._primary_instrument_id:
+            return
+        if not self._can_registry_manage_primary_predictor():
+            raise ValueError(
+                f"当前预测器配置（predictor_backend={self.settings.predictor_backend}）已固定主预测器，"
+                f"禁止通过注册表热切换覆盖主标的 {entry.instrument_id} 预测器"
+            )
+        raw_horizons = loaded.get_model_info().get("horizons")
+        horizons = [
+            item if isinstance(item, HoldingPeriod) else HoldingPeriod(str(item))
+            for item in (raw_horizons if isinstance(raw_horizons, list) else [])
+        ]
+        if HoldingPeriod.W1 not in horizons:
+            raise ValueError(f"标的 {entry.instrument_id} 的融合模型未训练主积存金决策必需的 1w 持有期，禁止晋升")
+
+    def _sync_effective_hmm_for_instrument(
+        self,
+        instrument_id: str,
+        fusion_entry: ModelRegistryEntry | None = None,
+        fusion_hmm: HMMRegimeAgent | None = None,
+        fusion_hmm_id: str | None = None,
+    ) -> None:
+        """统一启动、晋升与回滚的 HMM 解析顺序：最新独立 HMM Champion > Fusion 父 HMM > 默认配置。"""
+        canonical_id = self.products.resolve_canonical_id(instrument_id)
+        aliases = self.products.resolve_alias_group(canonical_id)
+        standalone_entry = self.model_registry_repo.get_champion("hmm", canonical_id, instrument_ids=aliases)
+
+        prefer_standalone = standalone_entry is not None and (
+            fusion_entry is None or fusion_hmm is None or standalone_entry.updated_at >= fusion_entry.updated_at
+        )
+        if prefer_standalone and standalone_entry is not None:
+            loaded_hmm = self.model_registry.load_champion_hmm(canonical_id)
+            if loaded_hmm is not None:
+                hmm_entry, hmm_agent = loaded_hmm
+                self._swap_runtime_hmm(canonical_id, hmm_agent, hmm_entry.model_id)
+                return
+
+        if fusion_hmm is not None:
+            resolved_hmm_id = fusion_hmm_id
+            if resolved_hmm_id is None and fusion_entry is not None:
+                resolved_hmm_id = next(
+                    (
+                        pid
+                        for pid in fusion_entry.parent_model_ids
+                        if (p := self.model_registry_repo.get(pid)) is not None and p.family == "hmm"
+                    ),
+                    None,
+                )
+            self._swap_runtime_hmm(canonical_id, fusion_hmm, resolved_hmm_id)
+            return
+
+        # 切换到无父 HMM 且无独立 HMM Champion 的 Fusion 时，显式重置为默认配置
+        self.instrument_hmm_ids.pop(canonical_id, None)
+        if canonical_id == self._primary_instrument_id:
+            self.hmm = self._default_primary_hmm
+            self.features.set_hmm_agent(self._default_primary_hmm)
+            if self._default_primary_hmm is not None:
+                self.instrument_hmms[canonical_id] = self._default_primary_hmm
+            else:
+                self.instrument_hmms.pop(canonical_id, None)
+        else:
+            self.instrument_hmms.pop(canonical_id, None)
+
+    def _restore_registered_champions(self, settings: Settings) -> None:
+        """启动期按统一准入与后端优先级恢复注册表 Champion，跳过旧库中的 gold_unified Champion。"""
+        gold_champ = self.model_registry_repo.get_champion("gold_unified", "ALL")
+        if gold_champ is not None:
+            logger.warning(
+                "启动恢复跳过旧库中的 gold_unified Champion（%s），该产物仅用于研究与状态核对，不挂载为主预测器",
+                gold_champ.model_id,
+            )
+
+        restored_fusion_by_inst: dict[str, tuple[ModelRegistryEntry, HMMRegimeAgent | None]] = {}
+        if self._can_registry_manage_primary_predictor():
+            bundle = self.model_registry.load_champion_bundle(self._primary_instrument_id)
+            if bundle is not None:
+                entry, fusion_agent, hmm_agent = bundle
+                self._swap_runtime_predictor(entry.instrument_id, fusion_agent)
+                restored_fusion_by_inst[self._primary_instrument_id] = (entry, hmm_agent)
+                self._sync_effective_hmm_for_instrument(
+                    self._primary_instrument_id,
+                    fusion_entry=entry,
+                    fusion_hmm=hmm_agent,
+                )
+            elif settings.predictor_backend == "fusion":
+                raise ValueError("PREDICTOR_BACKEND=fusion 时必须配置 FUSION_MODEL_DIR 或在注册表中存在生效 Champion")
+
+        # 先按阶段过滤枚举全部 Fusion Champion，避免被大量 Candidate 挤出
+        seen_instruments: set[str] = {self._primary_instrument_id}
+        for entry in self.model_registry_repo.list_champions("fusion_lgb"):
+            canonical_id = self.products.resolve_canonical_id(entry.instrument_id)
+            if canonical_id in seen_instruments:
+                continue
+            seen_instruments.add(canonical_id)
+            try:
+                bundle = self.model_registry.load_champion_bundle(canonical_id)
+            except Exception as exc:
+                logger.warning("启动恢复标的 %s 的 Champion 融合模型失败（%s）", entry.instrument_id, exc)
+                continue
+            if bundle is not None:
+                loaded_entry, fusion_agent, hmm_agent = bundle
+                self.instrument_models[canonical_id] = fusion_agent
+                restored_fusion_by_inst[canonical_id] = (loaded_entry, hmm_agent)
+                self._sync_effective_hmm_for_instrument(
+                    canonical_id,
+                    fusion_entry=loaded_entry,
+                    fusion_hmm=hmm_agent,
+                )
+
+        # 枚举其余仅有独立 HMM Champion（无 Fusion Champion）的标的并按同一规则恢复
+        seen_hmm_instruments: set[str] = set(restored_fusion_by_inst)
+        for entry in self.model_registry_repo.list_champions("hmm"):
+            canonical_id = self.products.resolve_canonical_id(entry.instrument_id)
+            if canonical_id in seen_hmm_instruments:
+                continue
+            seen_hmm_instruments.add(canonical_id)
+            try:
+                self._sync_effective_hmm_for_instrument(canonical_id)
+            except Exception as exc:
+                logger.warning("启动恢复标的 %s 的 Champion HMM 模型失败（%s）", entry.instrument_id, exc)
+
+    def _swap_runtime_predictor(self, instrument_id: str, model: NetReturnModelProtocol) -> None:
+        """按标的路由热切换线上预测模型；仅主积存金标的同步替换全局主预测器。"""
+        canonical_id = self.products.resolve_canonical_id(instrument_id)
+        self.instrument_models[canonical_id] = model
+        if canonical_id == self._primary_instrument_id:
+            self.model = model
+            self.predictor.swap_model(model)
+
+    def _swap_runtime_hmm(
+        self,
+        instrument_id: str,
+        hmm_agent: HMMRegimeAgent,
+        model_id: str | None = None,
+    ) -> None:
+        """按标的路由热切换线上因果 HMM 体制识别模型；仅主积存金标的同步至特征引擎。"""
+        canonical_id = self.products.resolve_canonical_id(instrument_id)
+        self.instrument_hmms[canonical_id] = hmm_agent
+        if model_id is not None:
+            self.instrument_hmm_ids[canonical_id] = model_id
+        if canonical_id == self._primary_instrument_id:
+            self.hmm = hmm_agent
+            self.features.set_hmm_agent(hmm_agent)
 
     def _create_offline_timesfm_agent(self, checkpoint_path: str | None = None) -> TimesFMAgent:
         """为离线训练与回测构造与线上单例完全隔离的 TimesFMAgent 实例。"""
@@ -470,12 +864,17 @@ class RuntimeDependencies:
     ) -> NetReturnModelProtocol | None:
         """按 predictor_backend 与模型目录配置装配 Qlib、LightGBM、TimesFM 或 Kronos 预测模型。"""
         backend = settings.predictor_backend
+        fusion_dir = settings.resolved_fusion_model_dir
         qlib_dir = settings.resolved_qlib_model_dir
         timesfm_dir = settings.resolved_timesfm_model_dir
         kronos_dir = settings.resolved_kronos_model_dir
         kronos_source = kronos_repo.upstream_source_dir if kronos_repo is not None else None
         if backend == "heuristic":
             return None
+        if backend == "fusion":
+            if fusion_dir is None:
+                return None
+            return FusionModelAgent(fusion_dir, verify_checksum=True)
         if backend == "kronos":
             if kronos_dir is None:
                 raise ValueError("PREDICTOR_BACKEND=kronos 时必须配置 KRONOS_MODEL_DIR")
@@ -497,6 +896,8 @@ class RuntimeDependencies:
             if not settings.lightgbm_model_dir:
                 raise ValueError("PREDICTOR_BACKEND=lightgbm 时必须配置 LIGHTGBM_MODEL_DIR")
             return LightGBMAgent(settings.resolve_project_path(settings.lightgbm_model_dir))
+        if fusion_dir is not None:
+            return FusionModelAgent(fusion_dir, verify_checksum=True)
         if qlib_dir is not None:
             return QlibAgent(qlib_dir)
         if settings.lightgbm_model_dir:
@@ -522,114 +923,6 @@ class RuntimeDependencies:
             spread_pct=self.settings.synthetic_paper_spread_pct,
         )
         self.quotes.save_quote(synthetic)
-
-    @classmethod
-    def from_request(cls, request: Request) -> "RuntimeDependencies":
-        """读取当前应用独立维护的依赖容器；未通过 lifespan 初始化时加锁惰性创建。"""
-        runtime = getattr(request.app.state, "runtime", None)
-        if runtime is None:
-            with cls._FROM_REQUEST_LOCK:
-                runtime = getattr(request.app.state, "runtime", None)
-                if runtime is None:
-                    runtime = cls(Settings())
-                    request.app.state.runtime = runtime
-        return runtime
-
-    @classmethod
-    def verify_cross_site_write(cls, request: Request, allowed_origins: tuple[str, ...] = ()) -> None:
-        """拦截并拒绝未在白名单中的跨站写入请求（POST/PUT/PATCH/DELETE）。"""
-        if request.method.upper() not in {"POST", "PUT", "PATCH", "DELETE"}:
-            return
-
-        allowed = {item.strip().rstrip("/").lower() for item in allowed_origins if item.strip()}
-        if "*" in allowed:
-            return
-
-        def normalize_host(host_str: str, scheme: str) -> str:
-            normalized = host_str.strip().lower()
-            if scheme == "http" and normalized.endswith(":80"):
-                return normalized[:-3]
-            if scheme == "https" and normalized.endswith(":443"):
-                return normalized[:-4]
-            return normalized
-
-        # 收集受信任的服务端自身访问来源（兼顾直连与多跳反向代理环境）
-        forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
-        request_scheme = (forwarded_proto or request.url.scheme or "http").lower()
-
-        forwarded_host = request.headers.get("x-forwarded-host", "").split(",")[0].strip().lower()
-        direct_host = (request.headers.get("host") or request.url.netloc or "").strip().lower()
-
-        valid_hosts = set()
-        for raw_h in (forwarded_host, direct_host):
-            if raw_h:
-                valid_hosts.add(raw_h)
-                valid_hosts.add(normalize_host(raw_h, request_scheme))
-
-        sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
-        raw_origin = request.headers.get("origin", "").strip()
-        raw_referer = request.headers.get("referer", "").strip()
-
-        # 1. 优先校验 Origin 标头
-        if raw_origin:
-            normalized_origin = raw_origin.rstrip("/").lower()
-            if normalized_origin in allowed:
-                return
-            if normalized_origin == "null":
-                raise HTTPException(status_code=403, detail="拒绝跨站写入请求")
-            parsed_origin = urlparse(raw_origin)
-            origin_scheme = (parsed_origin.scheme or "").lower()
-            origin_host = normalize_host(parsed_origin.netloc or "", origin_scheme)
-            if sec_fetch_site == "cross-site":
-                raise HTTPException(status_code=403, detail="拒绝跨站写入请求")
-            if not origin_host or origin_host not in valid_hosts or origin_scheme != request_scheme:
-                raise HTTPException(status_code=403, detail="拒绝跨站写入请求")
-            return
-
-        # 2. 缺失 Origin 时回退校验 Referer 标头
-        if raw_referer:
-            parsed_ref = urlparse(raw_referer)
-            ref_scheme = (parsed_ref.scheme or "").lower()
-            ref_netloc = (parsed_ref.netloc or "").lower()
-            ref_host = normalize_host(ref_netloc, ref_scheme)
-            ref_origin = f"{ref_scheme}://{ref_netloc}".rstrip("/").lower() if ref_scheme and ref_netloc else ""
-            if ref_origin and ref_origin in allowed:
-                return
-            if sec_fetch_site == "cross-site":
-                raise HTTPException(status_code=403, detail="拒绝跨站写入请求")
-            if not ref_host or ref_host not in valid_hosts or ref_scheme != request_scheme:
-                raise HTTPException(status_code=403, detail="拒绝跨站写入请求")
-            return
-
-        # 3. 若无 Origin 亦无 Referer，但浏览器明确声明 Sec-Fetch-Site: cross-site，则坚决拦截
-        if sec_fetch_site == "cross-site":
-            raise HTTPException(status_code=403, detail="拒绝跨站写入请求")
-
-    @classmethod
-    def verify_api_access(cls, request: Request, runtime: "RuntimeDependencies | None" = None) -> None:
-        """校验 API 访问令牌及浏览器写请求同源约束，防止未授权访问与跨站请求伪造。"""
-        effective_runtime = runtime if runtime is not None else cls.from_request(request)
-
-        # 1. 优先校验跨站写入约束（POST/PUT/PATCH/DELETE）
-        cls.verify_cross_site_write(request, effective_runtime.settings.allowed_origins)
-
-        # 2. 校验 API 访问令牌（若配置）
-        expected = effective_runtime.settings.api_auth_token.get_secret_value().strip()
-        if expected:
-            auth_header = request.headers.get("authorization", "")
-            bearer = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
-            api_key = request.headers.get("x-api-key", "").strip()
-            provided = bearer or api_key
-            if not provided or not hmac.compare_digest(provided, expected):
-                raise HTTPException(status_code=401, detail="缺少或无效的 API 访问令牌")
-
-    @staticmethod
-    async def validation_error(_request: Request, exc: RequestValidationError) -> JSONResponse:
-        """避免无穷大等原始输入使校验错误响应序列化失败。"""
-        detail = jsonable_encoder(
-            exc.errors(), custom_encoder={float: lambda value: value if isfinite(value) else str(value)}
-        )
-        return JSONResponse(status_code=422, content={"detail": detail})
 
     @asynccontextmanager
     async def background_collection(self) -> AsyncGenerator[None, None]:
@@ -660,7 +953,93 @@ class RuntimeDependencies:
             stack.push_async_callback(self.news_sync.stop)
             await self.jd_holdings.start()
             stack.push_async_callback(self.jd_holdings.stop)
+            logger.info("后台采集与同步服务已全部启动")
             yield
+            logger.info("后台采集与同步服务开始停止")
+
+    @asynccontextmanager
+    async def gold_unified_consumer(
+        self,
+        *,
+        poll_interval_seconds: float = 0.25,
+        lock_retry_interval_seconds: float = 0.5,
+    ) -> AsyncGenerator[None, None]:
+        """以独立文件排他锁托管黄金联合研究任务消费者：未持锁副本低频重试抢锁，关闭时抵抗取消直至在途训练结束。"""
+        self.settings.resolved_data_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = self.settings.resolved_data_dir / ".gold-unified-consumer.lock"
+        lock_file = lock_path.open("ab")
+        stop_event = Event()
+        holding_lock = False
+        recovery_completed = False
+
+        try:
+            flock(lock_file, LOCK_EX | LOCK_NB)
+            holding_lock = True
+        except BlockingIOError:
+            logger.info("此 DATA_DIR 已有黄金联合任务消费者持有排他锁，当前实例进入提交/查询及低频重试接管模式")
+
+        if holding_lock:
+            try:
+                recovered = self.gold_unified_pipeline.recover_stale_jobs(current_pid=None)
+                recovery_completed = True
+                if recovered > 0:
+                    logger.warning("黄金联合消费者启动回收遗留 running 任务数量=%d", recovered)
+            except Exception:
+                logger.exception("黄金联合消费者启动回收遗留任务失败，将在后台重试恢复后再领取队列")
+
+        def _consumer_loop() -> None:
+            nonlocal holding_lock, recovery_completed
+            while not stop_event.is_set():
+                if not holding_lock:
+                    try:
+                        flock(lock_file, LOCK_EX | LOCK_NB)
+                        holding_lock = True
+                        recovery_completed = False
+                        logger.info("当前实例成功接管黄金联合任务消费者排他锁")
+                    except BlockingIOError:
+                        stop_event.wait(lock_retry_interval_seconds)
+                        continue
+                    except Exception:
+                        logger.exception("黄金联合消费者抢锁重试异常")
+                        stop_event.wait(lock_retry_interval_seconds)
+                        continue
+
+                if not recovery_completed or self.gold_unified_pipeline.needs_recovery:
+                    try:
+                        recovered_cnt = self.gold_unified_pipeline.recover_stale_jobs(current_pid=None)
+                        recovery_completed = True
+                        if recovered_cnt > 0:
+                            logger.warning("黄金联合消费者恢复回收遗留 running 任务数量=%d", recovered_cnt)
+                    except Exception:
+                        recovery_completed = False
+                        logger.exception("黄金联合消费者恢复遗留任务失败，暂不领取新任务并等待重试")
+                        stop_event.wait(lock_retry_interval_seconds)
+                        continue
+
+                try:
+                    consumed = self.gold_unified_pipeline.consume_one_queued_job()
+                except Exception:
+                    logger.exception("黄金联合任务消费者轮询异常")
+                    stop_event.wait(poll_interval_seconds)
+                    continue
+                if consumed is None:
+                    stop_event.wait(poll_interval_seconds)
+
+        worker = Thread(target=_consumer_loop, name="gold-unified-consumer", daemon=True)
+        worker.start()
+        cancelled: BaseException | None = None
+        try:
+            yield
+        finally:
+            stop_event.set()
+            while worker.is_alive():
+                try:
+                    await asyncio.to_thread(worker.join, 0.05)
+                except asyncio.CancelledError as exc:
+                    cancelled = exc
+            lock_file.close()
+            if cancelled is not None:
+                raise cancelled
 
     async def close(self) -> None:
         """安全释放所有底层异步 HTTP 客户端。"""
@@ -746,6 +1125,11 @@ class RuntimeDependencies:
         stamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S")
         return self.resolve_output_subdir(f"models/{family}/v{stamp}_{uuid4().hex[:6]}")
 
+    def get_predictor_for_instrument(self, instrument_id: str) -> NetReturnModelProtocol | None:
+        """按标的查询当前已路由的运行期预测模型。"""
+        canonical_id = self.products.resolve_canonical_id(instrument_id)
+        return self.instrument_models.get(canonical_id)
+
     def build_lightgbm_predictor(self, raw_model_dir: str) -> ModelPredictor:
         """校验只读模型目录边界并构造独立 LightGBM 预测器。"""
         resolved = self.resolve_data_path(raw_model_dir)
@@ -763,7 +1147,7 @@ class RuntimeDependencies:
         try:
             await self.jd_holdings.collect_once()
         except Exception as exc:
-            logging.getLogger(__name__).warning("%s后首次同步持仓失败（%s）", action_label, type(exc).__name__)
+            logger.warning("%s后首次同步持仓失败（%s）", action_label, type(exc).__name__)
         return await self.jd_gold.auth.status_summary()
 
     def quality_guard(self, source_id: str, product_code: str) -> DataQualityGuard:

@@ -9,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from main import app
+from src.apps.https.dependencies import from_request
 from src.clients.jd_gold import JDGoldClient, JDGoldError
 from src.configs.settings import Settings
 from src.contracts.domains.reference_quote import ReferenceQuote
@@ -153,7 +154,7 @@ def test_failure_is_observable_and_next_poll_recovers(tmp_path: Path) -> None:
 
 def test_live_routes_and_disabled_mode(tmp_path: Path) -> None:
     runtime = runtime_for(tmp_path, enabled=False)
-    app.dependency_overrides[RuntimeDependencies.from_request] = lambda: runtime
+    app.dependency_overrides[from_request] = lambda: runtime
     try:
         with TestClient(app) as client:
             assert client.get("/api/v1/quotes/live/status").json()["enabled"] is False
@@ -178,7 +179,7 @@ def test_live_history_only_returns_valid_source_points(tmp_path: Path, monkeypat
             normal,
         ],
     )
-    monkeypatch.setitem(app.dependency_overrides, RuntimeDependencies.from_request, lambda: runtime)
+    monkeypatch.setitem(app.dependency_overrides, from_request, lambda: runtime)
     client = TestClient(app)
     path = "/api/v1/quotes/live/history"
     response = client.get(path, params={"product_code": "CMBC-JCJ", "limit": 3})
@@ -287,7 +288,7 @@ def test_api_reports_upstream_failure_without_persisting_quote(tmp_path: Path) -
     runtime = runtime_for(tmp_path)
     http = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(403, text="secret")))
     runtime.live_quotes.client = JDGoldClient(http)
-    app.dependency_overrides[RuntimeDependencies.from_request] = lambda: runtime
+    app.dependency_overrides[from_request] = lambda: runtime
     try:
         with TestClient(app) as client:
             response = client.post("/api/v1/quotes/live/collect")

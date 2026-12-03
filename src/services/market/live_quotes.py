@@ -3,7 +3,6 @@
 import asyncio
 import hashlib
 import json
-import logging
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -14,12 +13,15 @@ from pydantic import BaseModel, Field, FiniteFloat, StrictBool
 
 from src.clients.fx_rate import FXRateClient
 from src.clients.jd_gold import JDGoldClient, JDGoldError
+from src.commons.logging import LogManager
 from src.contracts.domains.reference_quote import LiveQuoteStatus, ReferenceProductCatalog, ReferenceQuote
 from src.contracts.enums.trading import DataQualityState
 from src.contracts.exceptions import StorageError
 from src.repositories.database import SQLiteDatabase
 from src.repositories.jd_collection import JDCollectionRepository
 from src.repositories.reference_quote import ReferenceQuoteRepository
+
+logger = LogManager.get_logger(__name__)
 
 
 class _JDPrice(BaseModel):
@@ -38,6 +40,7 @@ class _MarketPrice(BaseModel):
     price: FiniteFloat = Field(gt=0)
 
 
+@LogManager.trace_class
 class LiveQuoteCollector:
     """按产品隔离最新值与状态；单进程内限制并发并串行写入。"""
 
@@ -114,7 +117,6 @@ class LiveQuoteCollector:
         return quote.model_copy(update=updates)
 
     async def _poll(self) -> None:
-        logger = logging.getLogger(__name__)
         while True:
             try:
                 statuses = await self.collect_all(self._product_codes)
@@ -242,7 +244,7 @@ class LiveQuoteCollector:
             except asyncio.CancelledError:
                 cancelled = True
             except Exception:
-                logging.getLogger(__name__).exception("参考行情桥接回调执行失败：%s", quote.product_code)
+                logger.exception("参考行情桥接回调执行失败：%s", quote.product_code)
         self._latest[quote.product_code] = quote
         state.records_saved += 1
         state.last_success_at = datetime.now(UTC)

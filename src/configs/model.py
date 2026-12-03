@@ -10,7 +10,12 @@ class ModelSettings(BaseSettings):
     """数值预测模型、时序基础模型与新闻风险大模型配置。"""
 
     lightgbm_model_dir: str | None = None
-    predictor_backend: Literal["auto", "lightgbm", "qlib", "timesfm", "kronos", "heuristic"] = "auto"
+    predictor_backend: Literal["auto", "lightgbm", "qlib", "timesfm", "kronos", "fusion", "heuristic"] = "auto"
+    fusion_model_dir: str | None = None
+    fusion_pipeline_preset_reports: tuple[str, ...] = ()
+    hmm_enabled: bool = True
+    hmm_n_states: int = Field(default=3, ge=2, le=5)
+    kronos_oof_sample_count: int = Field(default=12, ge=4, le=100)
     qlib_enabled: bool = False
     qlib_provider_uri: str = "data/qlib_data"
     qlib_external_provider_uri: str | None = None
@@ -66,6 +71,7 @@ class ModelSettings(BaseSettings):
 
     @field_validator(
         "lightgbm_model_dir",
+        "fusion_model_dir",
         "qlib_external_provider_uri",
         "qlib_model_dir",
         "qlib_macro_csv_dir",
@@ -80,6 +86,16 @@ class ModelSettings(BaseSettings):
         """将空白字符串环境变量归一化为 None。"""
         if isinstance(value, str) and not value.strip():
             return None
+        return value
+
+    @field_validator("fusion_pipeline_preset_reports", mode="before")
+    @classmethod
+    def _normalize_preset_reports(cls, value: object) -> object:
+        """将空白环境变量归一化为空元组并校验每个报告 ID 非空。"""
+        if value is None:
+            return ()
+        if isinstance(value, str) and not value.strip():
+            return ()
         return value
 
     @model_validator(mode="after")

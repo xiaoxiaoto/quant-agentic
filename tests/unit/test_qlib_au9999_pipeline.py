@@ -27,6 +27,7 @@ from src.contracts.enums.trading import DecisionAction, HoldingPeriod
 from src.contracts.schemas.qlib import (
     QlibBacktestRequest,
     QlibExportRequest,
+    QlibModelHyperparams,
     QlibSignalRequest,
     QlibTrainRequest,
 )
@@ -752,7 +753,7 @@ def test_qlib_backtest_minute_freq_resets_default_step_bars_and_preserves_explic
     """分钟频未显式传参时应将 train_window_bars 与 step_bars 置空，显式传参及日频则原样保留。"""
     from unittest.mock import MagicMock
 
-    from src.runtime.qlib_research import QlibResearchCommand
+    from src.apps.clis.qlib_research import QlibResearchCommand
 
     cli_args = QlibResearchCommand.build_parser().parse_args(["backtest", "--freq", "1min"])
     assert cli_args.train_window_bars is None
@@ -763,8 +764,10 @@ def test_qlib_backtest_minute_freq_resets_default_step_bars_and_preserves_explic
     t1 = t0 + timedelta(minutes=1)
     t2 = t1 + timedelta(minutes=1)
 
-    def _fake_rolling(**kwargs: Any) -> tuple[Any, list[Any], list[Any], dict[datetime, float], dict[datetime, Any]]:
-        captured.append((kwargs["train_window_bars"], kwargs["step_bars"]))
+    def _fake_rolling(
+        request: QlibBacktestRequest, **kwargs: Any
+    ) -> tuple[Any, list[Any], list[Any], dict[datetime, float], dict[datetime, Any]]:
+        captured.append((request.train_window_bars, request.step_bars))
         return (
             Path("data/qlib_test"),
             [],
@@ -824,11 +827,10 @@ def test_walk_forward_rolling_backward_window_and_minute_fold_budget(tmp_path: P
         feature_names=["f0", "f1", "f2"],
         model_type="linear",
         n_splits=3,
-        num_boost_round=20,
-        confidence_level=0.9,
         window_mode="rolling",
         train_window_bars=win_a,
         step_bars=120,
+        hyperparams=QlibModelHyperparams(num_boost_round=20, confidence_level=0.9),
     )
     assert len(folds_a) == 3
     assert len(recorded_trains) == 4
@@ -858,11 +860,10 @@ def test_walk_forward_rolling_backward_window_and_minute_fold_budget(tmp_path: P
         feature_names=["f0", "f1"],
         model_type="linear",
         n_splits=3,
-        num_boost_round=20,
-        confidence_level=0.9,
         window_mode="rolling",
         train_window_bars=3000,
         step_bars=None,
+        hyperparams=QlibModelHyperparams(num_boost_round=20, confidence_level=0.9),
     )
     # 第 0 折（3000 处）成熟样本仅 1620 条，75% 切分后低于前瞻步长 1380 会被校准门禁跳过；
     # 其余折均通过，总折数远低于数百折
@@ -874,8 +875,8 @@ def test_qlib_backtest_request_execution_profile_validation(monkeypatch: pytest.
     """校验 WG-XAUUSD 仅在服务层缺省 execution_profile 时切换为 reference_spot，显式传 gold_accumulation 应报错。"""
     from unittest.mock import MagicMock
 
+    from src.apps.clis.qlib_research import QlibResearchCommand
     from src.configs.settings import Settings
-    from src.runtime.qlib_research import QlibResearchCommand
 
     default_req = QlibBacktestRequest()
     assert QlibBacktestEngine._resolve_execution_profile(default_req) == "gold_accumulation"

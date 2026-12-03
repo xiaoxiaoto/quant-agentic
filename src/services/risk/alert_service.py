@@ -9,16 +9,20 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from threading import RLock
 
+from src.commons.logging import LogManager
 from src.contracts.domains.account import AccountSnapshot
 from src.contracts.domains.alert import AlertPayload
 from src.contracts.domains.decision import Decision
 from src.contracts.domains.product import FeeRule
 from src.contracts.domains.quote import QuoteRaw
-from src.contracts.enums.trading import AlertState, DecisionAction
+from src.contracts.enums.trading import AlertCategory, AlertState, DataQualityState, DecisionAction
 from src.repositories.runtime_state import RuntimeStateRepository
 from src.services.decision.cost_calculator import CostCalculator
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class AlertService:
     """提醒与人工确认流程管理服务。"""
 
@@ -97,19 +101,41 @@ class AlertService:
         validity_minutes: float | None = None,
         *,
         is_reference_estimated: bool = False,
+        category: AlertCategory | None = None,
     ) -> AlertPayload | None:
         """根据风控审核通过的决策建议生成对外提醒。
 
-        若决策为观望（HOLD）或弃权（ABSTAIN）则不生成交易提醒。
+        若决策为观望（HOLD）或弃权（ABSTAIN）则不生成交易提醒；
+        非真实可成交正常双边报价严禁生成实盘可执行提醒，仅允许归类为仅研究参考提醒。
         """
         if decision.action not in (DecisionAction.BUY, DecisionAction.SELL):
             return None
+
+        quote_is_live_executable = (
+            quote.is_tradable
+            and (not quote.is_synthetic)
+            and quote.quality_state == DataQualityState.NORMAL
+            and (not is_reference_estimated)
+        )
+        if category == AlertCategory.LIVE_EXECUTABLE and not quote_is_live_executable:
+            raise ValueError("非真实可成交正常双边报价禁止生成实盘可执行提醒")
+        effective_category = (
+            AlertCategory.RESEARCH_ONLY if not quote_is_live_executable else (category or AlertCategory.LIVE_EXECUTABLE)
+        )
+        effective_ref_estimated = is_reference_estimated or (effective_category == AlertCategory.RESEARCH_ONLY)
 
         with self._lock:
             existing_id = self._alerts_by_decision.get(decision.decision_id)
             if existing_id is not None and existing_id in self._alerts:
                 return self._alerts[existing_id].model_copy(deep=True)
 
+            logger.info(
+                "生成交易提醒 decision_id=%s action=%s delta_g=%.4f category=%s",
+                decision.decision_id,
+                decision.action.value,
+                decision.delta_g,
+                effective_category.value,
+            )
             now_dt = self._now()
             val_m = self._validity_m if validity_minutes is None else validity_minutes
             expires_at = now_dt + timedelta(minutes=val_m)
@@ -127,11 +153,13 @@ class AlertService:
             net_loss = self._compute_net_exit_loss(quote.ask_price, spread)
             initial_state = AlertState.EXPIRED if expires_at <= now_dt else AlertState.ALERT_SENT
             risk_flags = list(decision.risk_flags)
-            if is_reference_estimated and "REFERENCE_ESTIMATED_QUOTE" not in risk_flags:
+            if effective_ref_estimated and "REFERENCE_ESTIMATED_QUOTE" not in risk_flags:
                 risk_flags.append("REFERENCE_ESTIMATED_QUOTE")
+            if effective_category == AlertCategory.RESEARCH_ONLY and "RESEARCH_ONLY_SIGNAL" not in risk_flags:
+                risk_flags.append("RESEARCH_ONLY_SIGNAL")
             disclaimer = (
-                "该信号基于单边参考价与估算点差生成，非投资建议，请以银行官方实时双边报价为准"
-                if is_reference_estimated
+                "该信号基于单边参考价或研究模型生成，仅作研究参考且禁止直接进入实盘执行，请以银行官方实时双边报价为准"
+                if effective_category == AlertCategory.RESEARCH_ONLY
                 else "该信号为研究输出，非投资建议"
             )
 
@@ -152,7 +180,8 @@ class AlertService:
                 risk_flags=risk_flags,
                 state=initial_state,
                 disclaimer=disclaimer,
-                is_reference_estimated=is_reference_estimated,
+                is_reference_estimated=effective_ref_estimated,
+                category=effective_category,
             )
             self._persist_alert(payload)
             self._alerts[alert_id] = payload
@@ -166,6 +195,8 @@ class AlertService:
             alert = self._alerts.get(alert_id)
             if not alert:
                 raise KeyError(f"未找到指定的提醒条目：{alert_id}")
+            if alert.category != AlertCategory.LIVE_EXECUTABLE or alert.is_reference_estimated:
+                raise ValueError("研究或参考估算提醒禁止进入实盘确认状态流转")
             if alert.state not in (AlertState.ALERT_SENT, AlertState.USER_CONFIRMED):
                 raise ValueError(f"当前提醒状态不可确认为意向：{alert.state.value}")
             if self.is_expired(alert, now_dt):
@@ -232,6 +263,8 @@ class AlertService:
             alert = self._alerts.get(alert_id)
             if not alert:
                 raise KeyError(f"未找到指定的提醒条目：{alert_id}")
+            if alert.category != AlertCategory.LIVE_EXECUTABLE or alert.is_reference_estimated:
+                raise ValueError("研究或参考估算提醒禁止进入实盘成交登记状态流转")
             if allow_historical_fill and alert.state == AlertState.USER_EXECUTED:
                 return alert.model_copy(deep=True)
             allowed = (AlertState.ALERT_SENT, AlertState.USER_CONFIRMED)

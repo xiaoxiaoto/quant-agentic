@@ -4,10 +4,11 @@
 """
 
 from datetime import datetime
+from typing import Self
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
-from src.contracts.enums.trading import AlertState, DecisionAction, HoldingPeriod
+from src.contracts.enums.trading import AlertCategory, AlertState, DecisionAction, HoldingPeriod
 
 
 class AlertPayload(BaseModel):
@@ -74,6 +75,10 @@ class AlertPayload(BaseModel):
         default=False,
         description="是否基于单边参考价与估算点差生成（仅限人工复核提醒，请以银行官方双边报价为准）",
     )
+    category: AlertCategory = Field(
+        default=AlertCategory.LIVE_EXECUTABLE,
+        description="提醒类别：实盘可执行提醒或仅研究参考提醒",
+    )
     user_confirmed_at: datetime | None = Field(
         default=None,
         description="用户确认交易意图时间戳",
@@ -82,3 +87,10 @@ class AlertPayload(BaseModel):
         default=None,
         description="用户在银行端完成下单时间戳",
     )
+
+    @model_validator(mode="after")
+    def _enforce_research_category(self) -> Self:
+        """参考估算提醒强制降级为仅研究参考类别，防止历史持久化条目越权流转。"""
+        if self.is_reference_estimated and self.category != AlertCategory.RESEARCH_ONLY:
+            self.category = AlertCategory.RESEARCH_ONLY
+        return self

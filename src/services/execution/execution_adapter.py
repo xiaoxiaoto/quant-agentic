@@ -10,13 +10,17 @@ from datetime import UTC, datetime
 from math import isfinite
 from threading import RLock
 
+from src.commons.logging import LogManager
 from src.contracts.domains.account import OrderEvent
 from src.contracts.domains.execution import BatchOrderInstruction, RFQFillResult
 from src.contracts.enums.trading import OrderState, TradeDirection
 from src.repositories.runtime_state import RuntimeStateRepository
 from src.services.execution.shadow_ledger import ShadowLedger
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class ExecutionAdapter:
     """程序化交易执行与订单生命周期适配器。"""
 

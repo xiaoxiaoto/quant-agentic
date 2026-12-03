@@ -5,15 +5,22 @@
 """
 
 import math
+from collections import deque
+from contextlib import suppress
 from statistics import NormalDist
+from threading import RLock
 from typing import ClassVar
 
+from src.commons.logging import LogManager
 from src.contracts.domains.feature import FeatureSet, ModelPrediction, NetReturnModelProtocol
 from src.contracts.domains.product import FeeRule
 from src.contracts.enums.trading import HoldingPeriod
 from src.services.decision.cost_calculator import CostCalculator
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class HorizonMappedModel:
     """将缺失的目标持有期映射至已训练持有期的模型适配器，供多周期回测与决策复用。"""
 
@@ -67,6 +74,7 @@ class HorizonMappedModel:
         return info
 
 
+@LogManager.trace_class
 class ModelPredictor:
     """优先使用按持有期训练的模型（LightGBM 或 Qlib），兼容未配置模型的研究原型。"""
 
@@ -78,6 +86,9 @@ class ModelPredictor:
         model: NetReturnModelProtocol | None = None,
     ) -> None:
         self._model = model
+        self._shadow_challenger: NetReturnModelProtocol | None = None
+        self._shadow_records: deque[dict[str, object]] = deque(maxlen=500)
+        self._model_lock = RLock()
         self._cost = CostCalculator(fee_rule)
         self._base_uncertainty = base_uncertainty
         if not 0.5 < confidence_level < 1.0 or not math.isfinite(base_uncertainty) or base_uncertainty <= 0:
@@ -87,9 +98,59 @@ class ModelPredictor:
     def _sigmoid(self, x: float) -> float:
         return 1.0 / (1.0 + math.exp(-max(min(x, 20.0), -20.0)))
 
+    def _record_shadow_comparison(
+        self,
+        *,
+        challenger: NetReturnModelProtocol,
+        features: FeatureSet,
+        horizon: HoldingPeriod,
+        primary: ModelPrediction,
+        primary_info: dict[str, object] | None,
+    ) -> None:
+        """只读并行执行影子盘候选模型并记录对照日志，任何异常均隔离不阻塞主路径。"""
+        with suppress(Exception):
+            challenger_pred = challenger.predict(features, horizon)
+            challenger_info = challenger.get_model_info()
+            self._shadow_records.append(
+                {
+                    "as_of": features.as_of.isoformat(),
+                    "horizon": horizon.value,
+                    "primary_expected_net_return": primary.expected_net_return,
+                    "challenger_expected_net_return": challenger_pred.expected_net_return,
+                    "expected_return_diff": round(challenger_pred.expected_net_return - primary.expected_net_return, 6),
+                    "primary_model_version": (primary_info or {}).get("version_id")
+                    or (primary_info or {}).get("model_version")
+                    or "heuristic",
+                    "challenger_model_version": challenger_info.get("version_id")
+                    or challenger_info.get("model_version")
+                    or "unknown",
+                }
+            )
+
     def get_model_info(self) -> dict[str, object] | None:
         """返回底层已挂载模型的元信息，启发式代理模式返回空。"""
-        return dict(self._model.get_model_info()) if self._model is not None else None
+        with self._model_lock:
+            return dict(self._model.get_model_info()) if self._model is not None else None
+
+    def swap_model(self, model: NetReturnModelProtocol | None) -> None:
+        """在互斥锁保护下原子替换底层推理模型，支持运行期无重启热切换与回滚。"""
+        with self._model_lock:
+            self._model = model
+
+    def set_shadow_challenger(self, model: NetReturnModelProtocol | None) -> None:
+        """挂载或卸载只读影子盘候选模型，与主模型在同一输入上并行对照。"""
+        with self._model_lock:
+            self._shadow_challenger = model
+
+    def get_shadow_challenger_info(self) -> dict[str, object] | None:
+        """返回当前挂载的影子盘候选模型元信息。"""
+        with self._model_lock:
+            return dict(self._shadow_challenger.get_model_info()) if self._shadow_challenger is not None else None
+
+    def get_shadow_records(self, *, limit: int = 100) -> list[dict[str, object]]:
+        """返回近期主模型与影子盘候选模型的并行推理对照记录。"""
+        with self._model_lock:
+            return list(self._shadow_records)[-limit:]
 
     def predict(
         self,
@@ -97,8 +158,20 @@ class ModelPredictor:
         horizon: HoldingPeriod = HoldingPeriod.W1,
     ) -> ModelPrediction:
         """根据输入特征综合估计目标持有周期的净收益期望与置信下界。"""
-        if self._model is not None:
-            return self._model.predict(features, horizon)
+        with self._model_lock:
+            active_model = self._model
+            challenger = self._shadow_challenger
+        if active_model is not None:
+            primary_pred = active_model.predict(features, horizon)
+            if challenger is not None:
+                self._record_shadow_comparison(
+                    challenger=challenger,
+                    features=features,
+                    horizon=horizon,
+                    primary=primary_pred,
+                    primary_info=active_model.get_model_info(),
+                )
+            return primary_pred
         # 1. 提取各特征因子打分
         mom_score = 0.0
         if features.return_1w is not None:

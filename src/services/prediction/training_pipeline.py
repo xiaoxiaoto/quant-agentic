@@ -15,16 +15,22 @@ from uuid import uuid4
 from pydantic import ValidationError
 
 from src.agents.lightgbm import LightGBMAgent, TrainingSample
+from src.commons.logging import LogManager
 from src.contracts.domains.feature import LightGBMTrainingSource
 from src.contracts.domains.product import FeeRule
 from src.contracts.domains.quote import QuoteRaw
 from src.contracts.domains.reference_quote import ReferenceProductCatalog, ReferenceQuote
 from src.contracts.enums.trading import DataQualityState, HoldingPeriod
 from src.contracts.schemas.model import (
+    LightGBMHyperparams,
     LightGBMSamplesReport,
+    LightGBMSamplesRequest,
     LightGBMTrainReport,
+    LightGBMTrainRequest,
     LightGBMValidateReport,
+    LightGBMValidateRequest,
     TrainingPipelineReport,
+    TrainingPipelineRequest,
     WalkForwardFoldReport,
 )
 from src.repositories.quote import QuoteRepository
@@ -32,7 +38,10 @@ from src.services.decision.cost_calculator import CostCalculator
 from src.services.market.live_quotes import LiveQuoteCollector
 from src.services.prediction.feature_engine import FeatureEngine
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class TrainingPipelineService:
     """从 SQLite 历史行情自动生成 PIT 样本、执行滚动样本外评估并产出 LightGBM 模型。"""
 
@@ -425,18 +434,10 @@ class TrainingPipelineService:
         samples: list[TrainingSample],
         *,
         n_splits: int = 3,
-        confidence_level: float = 0.9,
-        num_boost_round: int = 80,
-        learning_rate: float = 0.05,
-        max_depth: int = -1,
-        num_leaves: int = 7,
-        min_data_in_leaf: int = 5,
-        reg_alpha: float = 0.0,
-        reg_lambda: float = 0.0,
-        feature_fraction: float = 1.0,
-        bagging_fraction: float = 1.0,
+        hyperparams: LightGBMHyperparams | None = None,
     ) -> tuple[dict[str, list[WalkForwardFoldReport]], dict[str, dict[str, float]]]:
         """执行扩张窗口时间滚动（Walk-Forward）样本外验证，自动清除跨分割点标签。"""
+        resolved_hp = hyperparams if hyperparams is not None else LightGBMHyperparams()
         grouped: dict[HoldingPeriod, list[TrainingSample]] = {}
         for sample in samples:
             grouped.setdefault(sample.horizon, []).append(sample)
@@ -470,16 +471,7 @@ class TrainingPipelineService:
                             agent = LightGBMAgent.train(
                                 train_rows,
                                 tmp_dir,
-                                confidence_level=confidence_level,
-                                num_boost_round=num_boost_round,
-                                learning_rate=learning_rate,
-                                max_depth=max_depth,
-                                num_leaves=num_leaves,
-                                min_data_in_leaf=min_data_in_leaf,
-                                reg_alpha=reg_alpha,
-                                reg_lambda=reg_lambda,
-                                feature_fraction=feature_fraction,
-                                bagging_fraction=bagging_fraction,
+                                hyperparams=resolved_hp,
                             )
                     except ValueError:
                         continue
@@ -529,79 +521,40 @@ class TrainingPipelineService:
 
         return folds_by_horizon, summary_by_horizon
 
-    def run_pipeline(
-        self,
-        *,
-        product_code: str | None = None,
-        reference_product_code: str | None = None,
-        spread_pct: float = 0.002,
-        horizons: list[HoldingPeriod] | None = None,
-        n_splits: int = 3,
-        num_boost_round: int = 80,
-        learning_rate: float = 0.05,
-        max_depth: int = -1,
-        num_leaves: int = 7,
-        min_data_in_leaf: int = 5,
-        reg_alpha: float = 0.0,
-        reg_lambda: float = 0.0,
-        feature_fraction: float = 1.0,
-        bagging_fraction: float = 1.0,
-        confidence_level: float = 0.9,
-        export_samples_path: str | None = None,
-        output_model_dir: str | None = None,
-        exclude_synthetic: bool = True,
-    ) -> TrainingPipelineReport:
+    def run_pipeline(self, request: TrainingPipelineRequest) -> TrainingPipelineReport:
         """一键串联 PIT 样本构建、导出、Walk-Forward 样本外验证与最终模型训练。"""
-        target_horizons = self._normalize_horizons(horizons)
+        target_horizons = self._normalize_horizons(request.horizons)
         samples, source_mode, effective_code = self.build_samples(
-            product_code=product_code,
-            reference_product_code=reference_product_code,
-            spread_pct=spread_pct,
+            product_code=request.product_code,
+            reference_product_code=request.reference_product_code,
+            spread_pct=request.spread_pct,
             horizons=target_horizons,
-            exclude_synthetic=exclude_synthetic,
+            exclude_synthetic=request.exclude_synthetic,
         )
         counts = self._count_samples_by_horizon(samples, target_horizons)
 
         exported_path: str | None = None
-        if export_samples_path is not None:
-            exported_path = str(self.export_samples_jsonl(samples, export_samples_path))
+        if request.export_samples_path is not None:
+            exported_path = str(self.export_samples_jsonl(samples, request.export_samples_path))
 
         folds, oos_summary = self.walk_forward_evaluate(
             samples,
-            n_splits=n_splits,
-            confidence_level=confidence_level,
-            num_boost_round=num_boost_round,
-            learning_rate=learning_rate,
-            max_depth=max_depth,
-            num_leaves=num_leaves,
-            min_data_in_leaf=min_data_in_leaf,
-            reg_alpha=reg_alpha,
-            reg_lambda=reg_lambda,
-            feature_fraction=feature_fraction,
-            bagging_fraction=bagging_fraction,
+            n_splits=request.n_splits,
+            hyperparams=request,
         )
 
         trained_info: dict[str, object] | None = None
         model_dir_str: str | None = None
-        if output_model_dir is not None:
+        if request.output_model_dir is not None:
             if not samples:
                 raise ValueError("未生成有效 PIT 训练样本，无法训练 LightGBM 模型")
             agent = LightGBMAgent.train(
                 samples,
-                output_model_dir,
-                confidence_level=confidence_level,
-                num_boost_round=num_boost_round,
-                learning_rate=learning_rate,
-                max_depth=max_depth,
-                num_leaves=num_leaves,
-                min_data_in_leaf=min_data_in_leaf,
-                reg_alpha=reg_alpha,
-                reg_lambda=reg_lambda,
-                feature_fraction=feature_fraction,
-                bagging_fraction=bagging_fraction,
+                request.output_model_dir,
+                hyperparams=request,
             )
             trained_info = agent.get_model_info()
-            model_dir_str = str(Path(output_model_dir))
+            model_dir_str = str(Path(request.output_model_dir))
 
         return TrainingPipelineReport(
             product_code=effective_code,
@@ -615,27 +568,20 @@ class TrainingPipelineService:
             trained_model_info=trained_info,
         )
 
-    def build_and_export_samples(
-        self,
-        *,
-        product_code: str | None = None,
-        reference_product_code: str | None = None,
-        spread_pct: float = 0.002,
-        horizons: list[HoldingPeriod] | None = None,
-        export_samples_path: str | Path,
-        exclude_synthetic: bool = True,
-    ) -> LightGBMSamplesReport:
+    def build_and_export_samples(self, request: LightGBMSamplesRequest) -> LightGBMSamplesReport:
         """单步构建 PIT 训练样本并导出为 JSONL，供下游验证与训练节点复用。"""
-        target_horizons = self._normalize_horizons(horizons)
+        if request.export_samples_path is None:
+            raise ValueError("缺少样本导出路径")
+        target_horizons = self._normalize_horizons(request.horizons)
         samples, source_mode, effective_code = self.build_samples(
-            product_code=product_code,
-            reference_product_code=reference_product_code,
-            spread_pct=spread_pct,
+            product_code=request.product_code,
+            reference_product_code=request.reference_product_code,
+            spread_pct=request.spread_pct,
             horizons=target_horizons,
-            exclude_synthetic=exclude_synthetic,
+            exclude_synthetic=request.exclude_synthetic,
         )
         counts = self._count_samples_by_horizon(samples, target_horizons)
-        exported = self.export_samples_jsonl(samples, export_samples_path)
+        exported = self.export_samples_jsonl(samples, request.export_samples_path)
         return LightGBMSamplesReport(
             product_code=effective_code,
             source_mode=source_mode,
@@ -644,53 +590,24 @@ class TrainingPipelineService:
             samples_output_path=str(exported),
         )
 
-    def validate_samples(
-        self,
-        *,
-        samples_path: str | Path | None = None,
-        product_code: str | None = None,
-        reference_product_code: str | None = None,
-        spread_pct: float = 0.002,
-        horizons: list[HoldingPeriod] | None = None,
-        n_splits: int = 3,
-        num_boost_round: int = 80,
-        learning_rate: float = 0.05,
-        max_depth: int = -1,
-        num_leaves: int = 7,
-        min_data_in_leaf: int = 5,
-        reg_alpha: float = 0.0,
-        reg_lambda: float = 0.0,
-        feature_fraction: float = 1.0,
-        bagging_fraction: float = 1.0,
-        confidence_level: float = 0.9,
-        exclude_synthetic: bool = True,
-    ) -> LightGBMValidateReport:
+    def validate_samples(self, request: LightGBMValidateRequest) -> LightGBMValidateReport:
         """单步执行 Walk-Forward 样本外滚动验证，优先复用上游导出的 JSONL 样本。"""
-        target_horizons = self._normalize_horizons(horizons)
+        target_horizons = self._normalize_horizons(request.horizons)
         samples, source_mode, effective_code = self._resolve_samples_source(
-            samples_path=samples_path,
-            product_code=product_code,
-            reference_product_code=reference_product_code,
-            spread_pct=spread_pct,
+            samples_path=request.samples_path,
+            product_code=request.product_code,
+            reference_product_code=request.reference_product_code,
+            spread_pct=request.spread_pct,
             horizons=target_horizons,
-            exclude_synthetic=exclude_synthetic,
+            exclude_synthetic=request.exclude_synthetic,
         )
-        if samples_path is not None and not samples:
+        if request.samples_path is not None and not samples:
             raise ValueError("PIT 样本文件为空或不包含目标持仓周期样本")
         counts = self._count_samples_by_horizon(samples, target_horizons)
         folds, oos_summary = self.walk_forward_evaluate(
             samples,
-            n_splits=n_splits,
-            confidence_level=confidence_level,
-            num_boost_round=num_boost_round,
-            learning_rate=learning_rate,
-            max_depth=max_depth,
-            num_leaves=num_leaves,
-            min_data_in_leaf=min_data_in_leaf,
-            reg_alpha=reg_alpha,
-            reg_lambda=reg_lambda,
-            feature_fraction=feature_fraction,
-            bagging_fraction=bagging_fraction,
+            n_splits=request.n_splits,
+            hyperparams=request,
         )
         if not oos_summary:
             raise ValueError(
@@ -701,65 +618,38 @@ class TrainingPipelineService:
             source_mode=source_mode,
             horizons=target_horizons,
             sample_counts=counts,
-            samples_path=str(samples_path) if samples_path is not None else None,
+            samples_path=request.samples_path,
             walk_forward_folds=folds,
             oos_summary=oos_summary,
         )
 
-    def train_model(
-        self,
-        *,
-        samples_path: str | Path | None = None,
-        product_code: str | None = None,
-        reference_product_code: str | None = None,
-        spread_pct: float = 0.002,
-        horizons: list[HoldingPeriod] | None = None,
-        num_boost_round: int = 80,
-        learning_rate: float = 0.05,
-        max_depth: int = -1,
-        num_leaves: int = 7,
-        min_data_in_leaf: int = 5,
-        reg_alpha: float = 0.0,
-        reg_lambda: float = 0.0,
-        feature_fraction: float = 1.0,
-        bagging_fraction: float = 1.0,
-        confidence_level: float = 0.9,
-        output_model_dir: str | Path,
-        exclude_synthetic: bool = True,
-    ) -> LightGBMTrainReport:
+    def train_model(self, request: LightGBMTrainRequest) -> LightGBMTrainReport:
         """单步训练最终 LightGBM 模型、执行时间校准并落盘产物。"""
-        target_horizons = self._normalize_horizons(horizons)
+        if request.output_model_dir is None:
+            raise ValueError("缺少模型导出目录")
+        target_horizons = self._normalize_horizons(request.horizons)
         samples, source_mode, effective_code = self._resolve_samples_source(
-            samples_path=samples_path,
-            product_code=product_code,
-            reference_product_code=reference_product_code,
-            spread_pct=spread_pct,
+            samples_path=request.samples_path,
+            product_code=request.product_code,
+            reference_product_code=request.reference_product_code,
+            spread_pct=request.spread_pct,
             horizons=target_horizons,
-            exclude_synthetic=exclude_synthetic,
+            exclude_synthetic=request.exclude_synthetic,
         )
         if not samples:
             raise ValueError("未生成有效 PIT 训练样本，无法训练 LightGBM 模型")
         counts = self._count_samples_by_horizon(samples, target_horizons)
         agent = LightGBMAgent.train(
             samples,
-            output_model_dir,
-            confidence_level=confidence_level,
-            num_boost_round=num_boost_round,
-            learning_rate=learning_rate,
-            max_depth=max_depth,
-            num_leaves=num_leaves,
-            min_data_in_leaf=min_data_in_leaf,
-            reg_alpha=reg_alpha,
-            reg_lambda=reg_lambda,
-            feature_fraction=feature_fraction,
-            bagging_fraction=bagging_fraction,
+            request.output_model_dir,
+            hyperparams=request,
         )
         return LightGBMTrainReport(
             product_code=effective_code,
             source_mode=source_mode,
             horizons=target_horizons,
             sample_counts=counts,
-            samples_path=str(samples_path) if samples_path is not None else None,
-            model_output_dir=str(Path(output_model_dir)),
+            samples_path=request.samples_path,
+            model_output_dir=str(Path(request.output_model_dir)),
             trained_model_info=agent.get_model_info(),
         )

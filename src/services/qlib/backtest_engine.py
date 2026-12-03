@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
 
+from src.commons.logging import LogManager
 from src.contracts.domains.benchmark import BacktestKLineBar
 from src.contracts.domains.market_bar import XAUUSD_PRODUCT
 from src.contracts.domains.qlib import (
@@ -22,7 +23,10 @@ from src.contracts.schemas.qlib import QlibBacktestReport, QlibBacktestRequest
 from src.services.market.session_calendar import SessionCalendar
 from src.services.qlib.pipeline_service import QlibPipelineService
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class QlibBacktestEngine:
     """消费严格样本外滚动预测序列，模拟黄金现货/积存金单标的做多/空仓阈值择时回测。"""
 
@@ -317,36 +321,10 @@ class QlibBacktestEngine:
                 train_window = None
             if "step_bars" not in request.model_fields_set:
                 step_bars = None
+        effective_request = request.model_copy(update={"train_window_bars": train_window, "step_bars": step_bars})
         provider_uri, folds, oos_preds, closes_by_dt, ohlc_by_dt = self._research.run_rolling_predictions(
-            source_type=request.source_type,
+            effective_request,
             provider_uri_override=provider_uri_override,
-            provider_uri_raw=request.provider_uri,
-            instrument=request.instrument,
-            freq=request.freq,
-            horizon=request.horizon,
-            factor_preset=request.factor_preset,
-            label_mode=request.label_mode,
-            custom_expressions=request.custom_expressions,
-            model_type=request.model_type,
-            window_mode=request.window_mode,
-            train_window_bars=train_window,
-            step_bars=step_bars,
-            use_robust_zscore=request.use_robust_zscore,
-            n_splits=request.n_splits,
-            num_boost_round=request.num_boost_round,
-            lgb_learning_rate=request.lgb_learning_rate,
-            lgb_max_depth=request.lgb_max_depth,
-            lgb_num_leaves=request.lgb_num_leaves,
-            lgb_min_data_in_leaf=request.lgb_min_data_in_leaf,
-            lgb_reg_alpha=request.lgb_reg_alpha,
-            lgb_reg_lambda=request.lgb_reg_lambda,
-            lgb_feature_fraction=request.lgb_feature_fraction,
-            lgb_bagging_fraction=request.lgb_bagging_fraction,
-            ridge_alpha=request.ridge_alpha,
-            confidence_level=request.confidence_level,
-            spread_pct=request.spread_pct,
-            start_time=request.start_time,
-            end_time=request.end_time,
         )
         if not oos_preds:
             raise QlibDatasetError(f"品种 {request.instrument} 样本数不足，未能生成有效滚动样本外预测")

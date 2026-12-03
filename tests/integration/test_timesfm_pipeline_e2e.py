@@ -18,12 +18,12 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from src.agents.timesfm import TimesFMAgent
+from src.apps.clis.timesfm_pipeline import TimesFMPipelineCommand
+from src.apps.https.v1 import api_v1_router
 from src.configs.settings import Settings
 from src.contracts.domains.quote import QuoteRaw
 from src.contracts.enums.trading import DataQualityState
-from src.routers.v1 import api_v1_router
 from src.runtime.dependencies import RuntimeDependencies
-from src.runtime.timesfm_pipeline import TimesFMPipelineCommand
 
 
 class _DeterministicEvaluator:

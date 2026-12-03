@@ -13,9 +13,13 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from src.commons.logging import LogManager
 from src.contracts.domains.market_bar import ExternalCandle
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class ExternalBarClient:
     """通过已建立的 HTTP 会话获取各来源的历史 K 线。"""
 
@@ -108,6 +112,7 @@ class ExternalBarClient:
 
     def sge(self) -> Iterable[ExternalCandle]:
         """获取 Au99.99 官方日线。"""
+        logger.info("开始拉取上金所 Au99.99 官方日线")
         response = self._http.post(
             "https://www.sge.com.cn/graph/Dailyhq",
             headers={"Referer": "https://www.sge.com.cn/sjzx/mrhq", "X-Requested-With": "XMLHttpRequest"},

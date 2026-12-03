@@ -29,7 +29,10 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 from sqlalchemy.pool import NullPool
 
+from src.commons.logging import LogManager
 from src.contracts.exceptions import StorageError
+
+logger = LogManager.get_logger(__name__)
 
 
 class QuantBase(DeclarativeBase):
@@ -172,10 +175,16 @@ class LedgerOrderRecord(QuantBase):
     """影子账本成交订单明细表。"""
 
     __tablename__ = "ledger_orders"
-    __table_args__ = (Index("ix_ledger_orders_scope_seq", "scope", "seq"),)
+    __table_args__ = (
+        Index("ix_ledger_orders_scope_seq", "scope", "seq"),
+        Index("ix_ledger_orders_scope_instrument_seq", "scope", "instrument_id", "seq"),
+    )
 
     seq: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     scope: Mapped[str] = mapped_column(Text, nullable=False, default="live", server_default="live")
+    instrument_id: Mapped[str] = mapped_column(
+        Text, nullable=False, default="GOLD_ACCUMULATION", server_default="GOLD_ACCUMULATION"
+    )
     client_order_id: Mapped[str] = mapped_column(Text, unique=True, nullable=False, index=True)
     bank_order_id: Mapped[str | None] = mapped_column(Text, nullable=True, index=True)
     order_type: Mapped[str] = mapped_column(Text, nullable=False)
@@ -326,6 +335,162 @@ class JDSnapshotRecord(QuantBase):
     checked_at: Mapped[str] = mapped_column(Text)
 
 
+class InstrumentRecord(QuantBase):
+    """多标的与版本化交易规则注册表。"""
+
+    __tablename__ = "instruments"
+    __table_args__ = (
+        UniqueConstraint("instrument_id", "config_version", name="uq_instrument_version"),
+        Index("ix_instruments_id_updated", "instrument_id", "updated_at_utc"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    instrument_id: Mapped[str] = mapped_column(Text, nullable=False)
+    config_version: Mapped[str] = mapped_column(Text, nullable=False)
+    venue: Mapped[str] = mapped_column(Text, nullable=False)
+    currency: Mapped[str] = mapped_column(Text, nullable=False)
+    unit: Mapped[str] = mapped_column(Text, nullable=False)
+    execution_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    raw_json: Mapped[str] = mapped_column(Text, nullable=False)
+    updated_at_utc: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class FactorSnapshotRecord(QuantBase):
+    """统一 PIT 因子快照宽行表（兼顾离线 OOF 训练与线上查询）。"""
+
+    __tablename__ = "factor_snapshots"
+    __table_args__ = (
+        UniqueConstraint(
+            "instrument_id",
+            "bar_freq",
+            "as_of_utc",
+            "horizon",
+            "model_version",
+            "is_oof",
+            name="uq_factor_snapshot_key",
+        ),
+        Index("ix_factor_snapshots_pit", "instrument_id", "bar_freq", "horizon", "is_oof", "available_at_utc"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    instrument_id: Mapped[str] = mapped_column(Text, nullable=False)
+    bar_freq: Mapped[str] = mapped_column(Text, nullable=False)
+    as_of_utc: Mapped[str] = mapped_column(Text, nullable=False)
+    available_at_utc: Mapped[str] = mapped_column(Text, nullable=False)
+    horizon: Mapped[str] = mapped_column(Text, nullable=False)
+    model_version: Mapped[str] = mapped_column(Text, nullable=False)
+    is_oof: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    quality_flag: Mapped[str] = mapped_column(Text, nullable=False, default="NORMAL")
+    factors_json: Mapped[str] = mapped_column(Text, nullable=False)
+    label_net_return: Mapped[float | None] = mapped_column(Float, nullable=True)
+    label_available_at_utc: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class ModelRegistryRecord(QuantBase):
+    """统一模型注册、底座血缘、校验和与准入阶段表。"""
+
+    __tablename__ = "model_registry"
+    __table_args__ = (
+        Index("ix_model_registry_family_inst_stage", "family", "instrument_id", "stage"),
+        Index("ix_model_registry_updated", "updated_at_utc"),
+    )
+
+    model_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    family: Mapped[str] = mapped_column(Text, nullable=False)
+    instrument_id: Mapped[str] = mapped_column(Text, nullable=False)
+    artifact_dir: Mapped[str] = mapped_column(Text, nullable=False)
+    checksum_sha256: Mapped[str] = mapped_column(Text, nullable=False)
+    parent_model_ids_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    data_cutoff_utc: Mapped[str | None] = mapped_column(Text, nullable=True)
+    calibrated_until_utc: Mapped[str | None] = mapped_column(Text, nullable=True)
+    metrics_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    stage: Mapped[str] = mapped_column(Text, nullable=False, default="candidate")
+    created_at_utc: Mapped[str] = mapped_column(Text, nullable=False)
+    updated_at_utc: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class PositionStateRecordORM(QuantBase):
+    """按标的持久化的统一持仓状态机表。"""
+
+    __tablename__ = "position_state_machines"
+
+    instrument_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    state: Mapped[str] = mapped_column(Text, nullable=False)
+    source_freq: Mapped[str | None] = mapped_column(Text, nullable=True)
+    entry_horizon: Mapped[str | None] = mapped_column(Text, nullable=True)
+    entry_reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    cooldown_until_utc: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at_utc: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class ExperimentRunRecord(QuantBase):
+    """离线消融实验（E00-E11）与滚动验证记录表。"""
+
+    __tablename__ = "experiment_runs"
+    __table_args__ = (
+        Index("ix_experiment_runs_code_inst_created", "experiment_code", "instrument_id", "created_at_utc"),
+    )
+
+    run_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    experiment_code: Mapped[str] = mapped_column(Text, nullable=False)
+    backend: Mapped[str] = mapped_column(Text, nullable=False)
+    instrument_id: Mapped[str] = mapped_column(Text, nullable=False)
+    metrics_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at_utc: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class UnifiedLabelRecordORM(QuantBase):
+    """与特征快照物理分离的多期限黄金独立标签表。"""
+
+    __tablename__ = "unified_labels"
+    __table_args__ = (
+        UniqueConstraint(
+            "instrument_id",
+            "decision_at_utc",
+            "horizon",
+            "label_version",
+            name="uq_unified_label_key",
+        ),
+        Index("ix_unified_labels_pit_mature", "instrument_id", "horizon", "label_version", "label_mature_at_utc"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    instrument_id: Mapped[str] = mapped_column(Text, nullable=False)
+    decision_at_utc: Mapped[str] = mapped_column(Text, nullable=False)
+    horizon: Mapped[str] = mapped_column(Text, nullable=False)
+    label_version: Mapped[str] = mapped_column(Text, nullable=False)
+    label_kind: Mapped[str] = mapped_column(Text, nullable=False, default="reference_return")
+    is_synthetic: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    net_return: Mapped[float | None] = mapped_column(Float, nullable=True)
+    downside_risk: Mapped[float | None] = mapped_column(Float, nullable=True)
+    entry_price_kind: Mapped[str] = mapped_column(Text, nullable=False, default="close")
+    exit_price_kind: Mapped[str] = mapped_column(Text, nullable=False, default="close")
+    label_mature_at_utc: Mapped[str] = mapped_column(Text, nullable=False)
+    valid: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    invalid_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class TrainingJobRecordORM(QuantBase):
+    """单并发独立子进程研究训练任务状态表。"""
+
+    __tablename__ = "training_jobs"
+    __table_args__ = (Index("ix_training_jobs_status_created", "status", "created_at_utc"),)
+
+    job_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    job_type: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="queued")
+    progress: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    pid: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    request_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    artifact_dir: Mapped[str | None] = mapped_column(Text, nullable=True)
+    result_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at_utc: Mapped[str] = mapped_column(Text, nullable=False)
+    updated_at_utc: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+@LogManager.trace_class(exclude=("write_session",))
 class SQLiteDatabase:
     """统一创建并配置启用 WAL 模式的 SQLite 数据库引擎。"""
 
@@ -335,7 +500,7 @@ class SQLiteDatabase:
     def _configure_connection(connection: sqlite3.Connection, _record: object) -> None:
         """建立连接时统一启用同步模式、忙等待超时、外键约束与安全删除。"""
         connection.execute("PRAGMA synchronous = NORMAL").close()
-        connection.execute("PRAGMA busy_timeout = 5000").close()
+        connection.execute("PRAGMA busy_timeout = 15000").close()
         connection.execute("PRAGMA foreign_keys = ON").close()
         connection.execute("PRAGMA secure_delete = ON").close()
 
@@ -344,6 +509,8 @@ class SQLiteDatabase:
         """为已有 SQLite 库幂等补齐新增标量列与部分索引。"""
         with engine.connect() as conn:
             cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(market_kline_bars)").fetchall()}
+            ledger_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(ledger_orders)").fetchall()}
+            factor_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(factor_snapshots)").fetchall()}
             idx_exists = (
                 conn.exec_driver_sql(
                     "SELECT 1 FROM sqlite_master "
@@ -351,16 +518,52 @@ class SQLiteDatabase:
                 ).fetchone()
                 is not None
             )
-        if {"available_at_utc", "origin_source"}.issubset(cols) and idx_exists:
+            scope_idx_exists = (
+                conn.exec_driver_sql(
+                    "SELECT 1 FROM sqlite_master "
+                    "WHERE type = 'index' AND name = 'ix_ledger_orders_scope_instrument_seq'"
+                ).fetchone()
+                is not None
+            )
+        if (
+            {"available_at_utc", "origin_source"}.issubset(cols)
+            and {"scope", "instrument_id"}.issubset(ledger_cols)
+            and {"label_net_return", "label_available_at_utc"}.issubset(factor_cols)
+            and idx_exists
+            and scope_idx_exists
+        ):
             return
+        logger.info("检测到旧版 SQLite 表结构，开始执行幂等增量迁移")
         with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
             conn.exec_driver_sql("BEGIN IMMEDIATE")
             try:
                 cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(market_kline_bars)").fetchall()}
+                ledger_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(ledger_orders)").fetchall()}
+                factor_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(factor_snapshots)").fetchall()}
                 if "available_at_utc" not in cols:
                     conn.exec_driver_sql("ALTER TABLE market_kline_bars ADD COLUMN available_at_utc TEXT")
                 if "origin_source" not in cols:
                     conn.exec_driver_sql("ALTER TABLE market_kline_bars ADD COLUMN origin_source TEXT")
+                if "label_net_return" not in factor_cols:
+                    conn.exec_driver_sql("ALTER TABLE factor_snapshots ADD COLUMN label_net_return REAL")
+                if "label_available_at_utc" not in factor_cols:
+                    conn.exec_driver_sql("ALTER TABLE factor_snapshots ADD COLUMN label_available_at_utc TEXT")
+                if "scope" not in ledger_cols:
+                    conn.exec_driver_sql("ALTER TABLE ledger_orders ADD COLUMN scope TEXT NOT NULL DEFAULT 'live'")
+                    conn.exec_driver_sql(
+                        "UPDATE ledger_orders SET scope = 'paper' WHERE client_order_id LIKE 'paper\\_%' ESCAPE '\\'"
+                    )
+                if "instrument_id" not in ledger_cols:
+                    conn.exec_driver_sql(
+                        "ALTER TABLE ledger_orders ADD COLUMN instrument_id TEXT NOT NULL DEFAULT 'GOLD_ACCUMULATION'"
+                    )
+                conn.exec_driver_sql(
+                    "CREATE INDEX IF NOT EXISTS ix_ledger_orders_scope_seq ON ledger_orders (scope, seq)"
+                )
+                conn.exec_driver_sql(
+                    "CREATE INDEX IF NOT EXISTS ix_ledger_orders_scope_instrument_seq "
+                    "ON ledger_orders (scope, instrument_id, seq)"
+                )
                 conn.exec_driver_sql(
                     "CREATE INDEX IF NOT EXISTS ix_ref_quotes_product_valid_received_id "
                     "ON reference_quotes (product_code, received_at_utc, id) "
@@ -395,7 +598,7 @@ class SQLiteDatabase:
         db_path = cls.prepare_sqlite_file(path)
         engine = create_engine(
             URL.create("sqlite", database=str(db_path)),
-            connect_args={"timeout": 5},
+            connect_args={"timeout": 15},
             poolclass=NullPool,
             hide_parameters=hide_parameters,
         )
@@ -428,6 +631,7 @@ class SQLiteDatabase:
                 finally:
                     session.close()
         except SQLAlchemyError as exc:
+            logger.exception("SQLite 写事务执行失败 error_type=%s", type(exc).__name__)
             raise StorageError("SQLite 写事务执行失败") from exc
 
     @staticmethod

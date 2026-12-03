@@ -4,10 +4,14 @@
 在考虑交易摩擦与延迟成本的前提下，动态选择最优持有期或融合决策共识。
 """
 
+from src.commons.logging import LogManager
 from src.contracts.domains.feature import ModelPrediction
 from src.contracts.enums.trading import HoldingPeriod
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class MultiWindowFusion:
     """多时间窗口动态评估与融合决策引擎。"""
 
@@ -89,3 +93,29 @@ class MultiWindowFusion:
         if total_weight > 0:
             return round(weighted_lcb_sum / total_weight, 6)
         return 0.0
+
+    def arbitrate_candidates(
+        self,
+        predictions: dict[HoldingPeriod, ModelPrediction],
+        *,
+        lambda_downside: float = 0.5,
+        lambda_uncertainty: float = 0.5,
+        incremental_switch_cost: float = 0.0,
+    ) -> tuple[HoldingPeriod, ModelPrediction, float]:
+        """按风险调整后机会价值 S = E[r] - λ1*downside - λ2*uncertainty - cost 仲裁最优周期。"""
+        valid_candidates = {h: p for h, p in predictions.items() if h in self._allowed_horizons}
+        if not valid_candidates:
+            raise ValueError("没有允许持有周期的有效预测")
+
+        def _score(pred: ModelPrediction) -> float:
+            downside = max(0.0, pred.expected_net_return - pred.net_return_lcb)
+            return (
+                pred.expected_net_return
+                - lambda_downside * downside
+                - lambda_uncertainty * pred.uncertainty
+                - max(0.0, incremental_switch_cost)
+            )
+
+        best_horizon = max(valid_candidates.keys(), key=lambda h: _score(valid_candidates[h]))
+        best_pred = valid_candidates[best_horizon]
+        return best_horizon, best_pred, round(_score(best_pred), 6)

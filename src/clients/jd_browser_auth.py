@@ -12,9 +12,13 @@ import httpx
 from pydantic import SecretStr
 
 from src.clients.jd_gold import JDGoldError
+from src.commons.logging import LogManager
 from src.contracts.domains.jd_auth import JDGoldBrowserRenewError
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class JDGoldBrowserAuthorizer:
     """优先通过 CDP 复用本机 Chrome 登录态完成京东 PKCE 授权续约，遇风控校验立即中止。"""
 
@@ -357,6 +361,7 @@ class JDGoldBrowserAuthorizer:
         timeout_seconds: float = 300.0,
     ) -> None:
         """打开可见的持久化浏览器窗口供人工完成首次登录与安全校验，完成后自动保存会话与令牌。"""
+        logger.info("启动持久化可见浏览器等待人工完成京东登录授权 timeout=%.1fs", timeout_seconds)
         validated_url = self._validate_authorize_url(authorize_url)
         factory = self._load_playwright_factory()
         deadline = time.monotonic() + timeout_seconds
@@ -376,6 +381,7 @@ class JDGoldBrowserAuthorizer:
                         raise JDGoldBrowserRenewError("MANUAL_LOGIN_ABORTED", "浏览器窗口已关闭，未完成京东授权")
                     try:
                         await complete_callback()
+                        logger.info("人工浏览器京东登录授权已完成并保存令牌")
                         return
                     except JDGoldError as error:
                         if error.code == "INVALID_ENVELOPE":

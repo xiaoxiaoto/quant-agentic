@@ -104,6 +104,12 @@ class PaperOrderRequest(BaseModel):
     amount: PositiveFloat | None = Field(default=None, allow_inf_nan=False, description="买入金额（仅 jd 引擎）")
     ratio: PositiveFloat | None = Field(default=None, allow_inf_nan=False, description="卖出比例（仅 jd 引擎）")
     confirm: bool = Field(default=False, description="向京东模拟盘下单时的显式确认开关")
+    client_order_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=80,
+        description="可选调用方请求级幂等订单号（仅本地模拟盘生效）",
+    )
 
 
 class LocalPaperOrderResponse(BaseModel):

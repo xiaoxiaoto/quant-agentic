@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 
 from pydantic import JsonValue
 
+from src.commons.logging import LogManager
 from src.contracts.domains.account import OrderEvent
 from src.contracts.domains.execution import PaperStepResult, RFQFillResult, RFQRequest
 from src.contracts.domains.feature import ModelPrediction
@@ -28,7 +29,10 @@ from src.services.prediction.feature_engine import FeatureEngine
 from src.services.prediction.predictor import ModelPredictor
 from src.services.risk.risk_engine import RiskEngine
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class PaperTradingService:
     """本地影子模拟盘与京东远程模拟盘统一编排服务。"""
 
@@ -51,6 +55,7 @@ class PaperTradingService:
         basis_reference_product: str = "SGE-Au99.99",
         timesfm_enabled: bool = False,
         timesfm_context_length: int = 512,
+        portfolio_max_gold_exposure_pct: float = 0.60,
     ) -> None:
         self._quotes = quotes
         self._ledger = ledger
@@ -68,6 +73,7 @@ class PaperTradingService:
         self._basis_reference_product = basis_reference_product
         self._timesfm_enabled = timesfm_enabled
         self._timesfm_context_length = timesfm_context_length
+        self._portfolio_max_gold_exposure_pct = portfolio_max_gold_exposure_pct
 
     def _now(self) -> datetime:
         return datetime.now(UTC)
@@ -243,6 +249,27 @@ class PaperTradingService:
             daily_pnl=daily_pnl,
             weekly_pnl=weekly_pnl,
         )
+        if approved_dec.action == DecisionAction.BUY:
+            current_gold_val = snap.gold_total_g * target_quote.bid_price
+            total_equity = snap.cash_available + current_gold_val
+            proposed_delta_cny = abs(approved_dec.delta_g) * target_quote.ask_price
+            ok_exp, _ratio, exp_violation = self._risk.check_portfolio_exposure(
+                instrument_exposures_cny={target_quote.product_code: current_gold_val},
+                proposed_delta_cny=proposed_delta_cny,
+                total_equity_cny=total_equity,
+                max_gold_exposure_pct=self._portfolio_max_gold_exposure_pct,
+            )
+            if not ok_exp and exp_violation is not None:
+                violations.append(exp_violation)
+                approved_dec = approved_dec.model_copy(
+                    update={
+                        "action": DecisionAction.ABSTAIN,
+                        "delta_g": 0.0,
+                        "target_inventory_g": snap.gold_total_g,
+                        "risk_flags": [*approved_dec.risk_flags, exp_violation],
+                        "reason_codes": [*approved_dec.reason_codes, "VETOED_BY_PORTFOLIO_EXPOSURE_GATE"],
+                    }
+                )
 
         order: OrderEvent | None = None
         fill: RFQFillResult | None = None
@@ -297,22 +324,48 @@ class PaperTradingService:
         product_code: str = "GOLD_ACCUMULATION",
         quote: QuoteRaw | None = None,
         as_of: datetime | None = None,
+        client_order_id: str | None = None,
     ) -> tuple[OrderEvent, RFQFillResult]:
-        """手动提交一笔本地影子模拟盘委托并按当前 PIT 报价撮合。"""
+        """手动提交一笔本地影子模拟盘委托并按当前 PIT 报价撮合；支持调用方请求级幂等键。"""
         now = as_of or self._now()
+        if client_order_id is not None:
+            normalized_id = (
+                client_order_id if client_order_id.startswith("paper_") else f"paper_manual_{client_order_id}"
+            )
+            for existing in self._ledger.get_order_history():
+                if existing.client_order_id == normalized_id:
+                    return existing, RFQFillResult(
+                        fill_id=f"fill_idem_{existing.client_order_id}",
+                        request_id=existing.client_order_id,
+                        is_filled=True,
+                        filled_grams=float(existing.filled_grams or 0.0),
+                        filled_price=float(existing.execution_price or 0.0),
+                        fee_cny=float(existing.fee or 0.0),
+                        filled_at=existing.received_at or existing.bank_event_at or now,
+                        slippage_cny=0.0,
+                    )
+        else:
+            normalized_id = f"paper_manual_{uuid.uuid4().hex[:10]}"
+
         target_quote = quote or self._resolve_local_quote(product_code=product_code, as_of=now)
         if target_quote is None:
             raise ValueError(f"未找到标的 {product_code} 的可用 PIT 报价，无法完成本地模拟撮合")
 
-        client_order_id = f"paper_manual_{uuid.uuid4().hex[:10]}"
+        logger.info(
+            "提交本地影子模拟盘手动委托 order_id=%s product=%s direction=%s grams=%.4f",
+            normalized_id,
+            product_code,
+            direction.value,
+            grams,
+        )
         self._execution.submit_order(
-            client_order_id=client_order_id,
+            client_order_id=normalized_id,
             direction=direction,
             grams=grams,
         )
         # 以实际下单时点为决策和可执行时间，RFQ 引擎将按该时点校验报价是否过期
         rfq_req = RFQRequest(
-            request_id=client_order_id,
+            request_id=normalized_id,
             direction=direction,
             grams=grams,
             decision_time=now,
@@ -320,7 +373,7 @@ class PaperTradingService:
             is_programmatic=False,
         )
         fill = self._rfq.simulate_execution(rfq_req, candidate_quotes=[target_quote], allow_prior_quote=True)
-        order = self._execution.process_fill(client_order_id=client_order_id, fill_result=fill)
+        order = self._execution.process_fill(client_order_id=normalized_id, fill_result=fill)
         if fill.is_filled:
             self._ledger.mark_to_market(target_quote.bid_price)
         return order, fill

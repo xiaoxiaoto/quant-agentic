@@ -9,10 +9,10 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from scipy.stats import spearmanr
 
 from src.agents.timesfm import TimesFMAgent
 from src.agents.timesfm_multifactor import TimesFMMultiFactorAgent
+from src.commons.logging import LogManager
 from src.contracts.domains.benchmark import BacktestKLineBar, BacktestSummary
 from src.contracts.domains.feature import FeatureSet, ModelPrediction
 from src.contracts.domains.market_bar import XAUUSD_PRODUCT
@@ -33,12 +33,16 @@ from src.services.execution.rfq_execution import RFQExecutionEngine
 from src.services.execution.shadow_runner import ShadowRunner
 from src.services.market.session_calendar import SessionCalendar
 from src.services.prediction.feature_engine import FeatureEngine
+from src.services.prediction.metrics import CorrelationMetrics
 from src.services.prediction.predictor import ModelPredictor
 from src.services.risk.risk_engine import RiskEngine
 from src.services.timesfm.dataset_builder import TimesFMDatasetBuilder
 from src.services.timesfm.trainer import TimesFMTrainer
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class _PrecomputedDistributions:
     """按决策时点与持有期保存批量因果预计算的 TimesFM 分布特征。"""
 
@@ -54,6 +58,7 @@ class _PrecomputedDistributions:
         return self._store.get((round(as_of.timestamp()), horizon.value))
 
 
+@LogManager.trace_class
 class _MappedModel:
     """将影子仿真请求的持有期映射到已训练持有期，并还原预测结果上的持有期标识。"""
 
@@ -87,6 +92,7 @@ class _MappedModel:
         return self._inner.get_model_info()
 
 
+@LogManager.trace_class
 class TimesFMBacktestEngine:
     """在严格晚于校准结束的样本外区间评估 TimesFM 多因子模型的预测质量与交易表现。"""
 
@@ -200,11 +206,7 @@ class TimesFMBacktestEngine:
 
     @staticmethod
     def _correlations(pred: np.ndarray, actual: np.ndarray) -> tuple[float | None, float | None]:
-        if len(pred) < 3 or float(np.std(pred)) < 1e-15 or float(np.std(actual)) < 1e-15:
-            return None, None
-        ic = float(np.corrcoef(pred, actual)[0, 1])
-        rank = float(getattr(spearmanr(pred, actual), "statistic", float("nan")))
-        return (ic if math.isfinite(ic) else None, rank if math.isfinite(rank) else None)
+        return CorrelationMetrics.ic_and_rank_ic(pred, actual)
 
     def _evaluate_horizon(
         self,

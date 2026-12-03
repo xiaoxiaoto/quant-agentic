@@ -13,43 +13,43 @@ live:
 	uv run python main.py live run
 
 train:
-	uv run python -m src.runtime.train
+	uv run python -m src.apps.clis.train
 
 qlib-status:
-	uv run python -m src.runtime.qlib_research status
+	uv run python -m src.apps.clis.qlib_research status
 
 qlib-export:
-	uv run python -m src.runtime.qlib_research export
+	uv run python -m src.apps.clis.qlib_research export
 
 qlib-train:
-	uv run python -m src.runtime.qlib_research train
+	uv run python -m src.apps.clis.qlib_research train
 
 qlib-au9999-export:
-	uv run python -m src.runtime.qlib_research export --source kline --instruments SGE-Au99.99 --freq day --kline-interval day --kline-source sge_daily --include-macro --output-dir data/qlib_au9999_day
+	uv run python -m src.apps.clis.qlib_research export --source kline --instruments SGE-Au99.99 --freq day --kline-interval day --kline-source sge_daily --include-macro --output-dir data/qlib_au9999_day
 
 qlib-au9999-train:
-	uv run python -m src.runtime.qlib_research train --experiment-name au9999_timing --provider-uri data/qlib_au9999_day --instruments SGE-Au99.99 --freq day --model lgb --preset au9999_timing --horizons 1d 3d --window-mode rolling --train-window-bars 750 --step-bars 63 --robust-zscore
+	uv run python -m src.apps.clis.qlib_research train --experiment-name au9999_timing --provider-uri data/qlib_au9999_day --instruments SGE-Au99.99 --freq day --model lgb --preset au9999_timing --horizons 1d 3d --window-mode rolling --train-window-bars 750 --step-bars 63 --robust-zscore
 
 qlib-au9999-backtest:
-	uv run python -m src.runtime.qlib_research backtest --provider-uri data/qlib_au9999_day --instrument SGE-Au99.99 --preset au9999_timing --window-mode rolling --train-window-bars 750 --step-bars 63
+	uv run python -m src.apps.clis.qlib_research backtest --provider-uri data/qlib_au9999_day --instrument SGE-Au99.99 --preset au9999_timing --window-mode rolling --train-window-bars 750 --step-bars 63
 
 qlib-au9999-signal:
-	uv run python -m src.runtime.qlib_research signal --provider-uri data/qlib_au9999_day --instrument SGE-Au99.99
+	uv run python -m src.apps.clis.qlib_research signal --provider-uri data/qlib_au9999_day --instrument SGE-Au99.99
 
 timesfm-status:
-	uv run python -m src.runtime.timesfm_pipeline status
+	uv run python -m src.apps.clis.timesfm_pipeline status
 
 timesfm-prepare:
-	uv run python -m src.runtime.timesfm_pipeline prepare
+	uv run python -m src.apps.clis.timesfm_pipeline prepare
 
 timesfm-train:
-	OMP_NUM_THREADS=1 uv run python -m src.runtime.timesfm_pipeline train
+	OMP_NUM_THREADS=1 uv run python -m src.apps.clis.timesfm_pipeline train
 
 timesfm-backtest:
-	OMP_NUM_THREADS=1 uv run python -m src.runtime.timesfm_pipeline backtest
+	OMP_NUM_THREADS=1 uv run python -m src.apps.clis.timesfm_pipeline backtest
 
 timesfm-pipeline:
-	OMP_NUM_THREADS=1 uv run python -m src.runtime.timesfm_pipeline run-all
+	OMP_NUM_THREADS=1 uv run python -m src.apps.clis.timesfm_pipeline run-all
 
 web-install:
 	pnpm --dir web install

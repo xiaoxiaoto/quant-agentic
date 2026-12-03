@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import importlib
-import logging
 import math
 import statistics
 import sys
@@ -22,12 +21,16 @@ from typing import Any, ClassVar
 import numpy as np
 
 from src.agents._lora import LoRAAdapter
+from src.commons.logging import LogManager
 from src.contracts.domains.quote import QuoteRaw
 from src.contracts.domains.timesfm_multifactor import TimesFMFinetuneSummary, TimesFMForecastDistribution
 from src.contracts.enums.trading import DataQualityState, HoldingPeriod
 from src.contracts.exceptions import TimesFMTrainingError
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class TimesFMAgent:
     """基于 TimesFM 基础时间序列模型的时序预测 Agent。"""
 
@@ -270,7 +273,7 @@ class TimesFMAgent:
                 with self._state_lock:
                     self._last_error = err_msg
                     self._error_code = "inference_failed"
-                logging.getLogger(__name__).warning("TimesFM 推理失败：%s", err_msg)
+                logger.warning("TimesFM 推理失败：%s", err_msg)
                 return None, "inference_failed"
 
     def predict_feature(
@@ -397,6 +400,14 @@ class TimesFMAgent:
         """在推理互斥锁保护下以分位数损失微调输出头（可选末尾若干层或 LoRA 低秩适配）并保存权重。"""
         if not contexts or len(contexts) != len(targets):
             raise TimesFMTrainingError("微调样本窗口与目标序列数量无效")
+        logger.info(
+            "开始微调 TimesFM 主干 samples=%d steps=%d epochs=%d use_lora=%s checkpoint_dir=%s",
+            len(contexts),
+            steps,
+            epochs,
+            use_lora,
+            checkpoint_dir,
+        )
         if steps <= 0 or epochs <= 0 or batch_size <= 0 or unfreeze_last_layers < 0:
             raise TimesFMTrainingError("微调步长、轮数、批大小或解冻层数参数无效")
         if not math.isfinite(learning_rate) or learning_rate <= 0.0:

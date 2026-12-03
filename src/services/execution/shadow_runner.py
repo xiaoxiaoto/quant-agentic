@@ -10,6 +10,7 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
+from src.commons.logging import LogManager
 from src.contracts.domains.account import AccountSnapshot
 from src.contracts.domains.benchmark import BacktestTradeRecord, ShadowRunReport
 from src.contracts.domains.execution import RFQRequest
@@ -25,6 +26,8 @@ from src.services.prediction.feature_engine import FeatureEngine, ModelContextUn
 from src.services.prediction.predictor import ModelPredictor
 from src.services.risk.risk_engine import RiskEngine
 
+logger = LogManager.get_logger(__name__)
+
 
 @dataclass(slots=True)
 class _PendingExecutionOrder:
@@ -36,6 +39,7 @@ class _PendingExecutionOrder:
     reserved_gold_g: float = 0.0
 
 
+@LogManager.trace_class
 class ShadowRunner:
     """全链路影子运行仿真引擎。"""
 

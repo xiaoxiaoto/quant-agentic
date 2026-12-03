@@ -10,6 +10,7 @@ from pydantic import ValidationError
 
 from src.clients.external_bars import ExternalBarClient
 from src.clients.macro_bars import MacroBarClient
+from src.commons.logging import LogManager
 from src.contracts.domains.market_bar import (
     MACRO_DAILY_PRODUCTS,
     ExternalBarResult,
@@ -21,7 +22,10 @@ from src.contracts.domains.market_bar import (
 from src.repositories.market_bar import MarketBarRepository
 from src.services.market.xauusd_merge import XauusdBarMerge
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class ExternalBarSync:
     """逐批写入独立数据序列，保留已提交的历史区间。"""
 

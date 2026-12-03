@@ -9,18 +9,24 @@ import statistics
 from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
 
+from src.agents.hmm import HMMRegimeAgent
 from src.agents.timesfm import TimesFMAgent
-from src.contracts.domains.feature import FeatureSet
+from src.commons.logging import LogManager
+from src.contracts.domains.feature import FeatureSet, HMMRegimeState
 from src.contracts.domains.quote import QuoteRaw
 from src.contracts.enums.trading import DataQualityState, HoldingPeriod
 from src.services.market.session_calendar import SessionCalendar
+from src.services.prediction.fusion_factors import FusionFactorBuilder
 from src.services.risk.news_risk import NewsRiskEngine
+
+logger = LogManager.get_logger(__name__)
 
 
 class ModelContextUnavailableError(RuntimeError):
     """真实时序模型尚无足够上下文，回放应预热并弃权。"""
 
 
+@LogManager.trace_class
 class FeatureEngine:
     """特征工程统一提取服务。"""
 
@@ -31,13 +37,45 @@ class FeatureEngine:
         news_engine: NewsRiskEngine | None = None,
         *,
         timesfm_adapter: TimesFMAgent | None = None,
+        hmm_agent: HMMRegimeAgent | None = None,
     ) -> None:
         self._calendar = calendar or SessionCalendar()
         self._timesfm = timesfm_agent or timesfm_adapter or TimesFMAgent()
         self._news_engine = news_engine or NewsRiskEngine()
+        self._hmm = hmm_agent
 
     def _now(self) -> datetime:
         return datetime.now(UTC)
+
+    def _compute_fusion_factors(
+        self,
+        history_quotes: Sequence[QuoteRaw],
+        *,
+        spread_pct: float,
+        intl_ref_cny: float | None,
+        mid_price: float,
+        timesfm_return: float | None,
+    ) -> dict[str, float | None]:
+        """使用共享 FusionFactorBuilder 构建与融合实验口径完全一致的因果因子字典。"""
+        timestamps = [q.quote_at for q in history_quotes]
+        prices = [q.bid_price for q in history_quotes]
+        hmm_state: HMMRegimeState | None = None
+        if self._hmm is not None and self._hmm.is_fitted and len(prices) >= 2:
+            obs = FusionFactorBuilder.build_hmm_observations(timestamps, prices)
+            states = self._hmm.filter_causal(obs)
+            if states:
+                hmm_state = states[-1]
+        return FusionFactorBuilder.build_point_factors(
+            timestamps=timestamps,
+            prices=prices,
+            spread_pct=spread_pct,
+            intl_ref_cny=intl_ref_cny,
+            mid_price=mid_price,
+            timesfm_forecast_return=timesfm_return,
+            kronos_stats=None,
+            hmm_state=hmm_state,
+            hmm_n_states=None,
+        )
 
     def _calc_historical_return(
         self,
@@ -174,6 +212,13 @@ class FeatureEngine:
 
         # 新闻风险特征
         active_flags = self._news_engine.get_active_risk_flags(ref_dt)
+        fusion_factors = self._compute_fusion_factors(
+            history_quotes,
+            spread_pct=spread_pct,
+            intl_ref_cny=intl_ref_cny,
+            mid_price=mid,
+            timesfm_return=timesfm_return,
+        )
 
         return FeatureSet(
             quote_id=latest_q.quote_id,
@@ -191,7 +236,12 @@ class FeatureEngine:
             is_weekend_risk_window=is_risk_window,
             timesfm_forecast_return=timesfm_return,
             event_risk_flag_count=len(active_flags),
+            fusion_factors=fusion_factors,
         )
+
+    def set_hmm_agent(self, hmm_agent: HMMRegimeAgent | None) -> None:
+        """热切换线上因果 HMM 体制模型引用，使线上特征提取同步输出最新体制因子。"""
+        self._hmm = hmm_agent
 
     def create_stream(self) -> "IncrementalFeatureStream":
         """创建增量特征提取会话，用于回测流式回放时复用公共特征与在线波动率统计。"""
@@ -202,6 +252,7 @@ class FeatureEngine:
         return WarmupFeatureEngine(self, warmup_quotes)
 
 
+@LogManager.trace_class
 class IncrementalFeatureStream:
     """流式增量特征提取器，将回测每步公共统计从 O(n) 降至 O(log n) / O(1)。"""
 
@@ -384,15 +435,32 @@ class IncrementalFeatureStream:
 
         is_timesfm_enabled = bool(self._engine._timesfm.get_model_info()["is_enabled"])
         if not is_timesfm_enabled:
-            return dict.fromkeys(horizons, base)
+            fusion_factors = self._engine._compute_fusion_factors(
+                self._quotes,
+                spread_pct=spread_pct,
+                intl_ref_cny=intl_ref_cny,
+                mid_price=mid,
+                timesfm_return=None,
+            )
+            return dict.fromkeys(horizons, base.model_copy(update={"fusion_factors": fusion_factors}))
 
         result: dict[HoldingPeriod, FeatureSet] = {}
         for horizon in horizons:
             tf_ret = self._predict_timesfm(horizon, as_of)
-            result[horizon] = base.model_copy(update={"timesfm_forecast_return": tf_ret})
+            fusion_factors = self._engine._compute_fusion_factors(
+                self._quotes,
+                spread_pct=spread_pct,
+                intl_ref_cny=intl_ref_cny,
+                mid_price=mid,
+                timesfm_return=tf_ret,
+            )
+            result[horizon] = base.model_copy(
+                update={"timesfm_forecast_return": tf_ret, "fusion_factors": fusion_factors}
+            )
         return result
 
 
+@LogManager.trace_class
 class WarmupFeatureEngine(FeatureEngine):
     """在增量特征流中预灌入历史行情的预热适配器，保证严格样本外首步具备完整特征上下文。"""
 

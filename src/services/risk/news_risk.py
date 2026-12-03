@@ -10,10 +10,14 @@ from datetime import UTC, datetime, timedelta
 from threading import RLock
 from typing import ClassVar
 
+from src.commons.logging import LogManager
 from src.contracts.domains.event import MacroCalendarEvent, NewsEvent
 from src.repositories.runtime_state import RuntimeStateRepository
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class NewsRiskEngine:
     """宏观日程锁定与新闻事件风控引擎。"""
 

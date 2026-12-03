@@ -9,6 +9,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Self
 
+from src.commons.logging import LogManager
 from src.contracts.domains.account import AccountSnapshot
 from src.contracts.domains.decision import Decision
 from src.contracts.domains.feature import ModelPrediction
@@ -20,7 +21,10 @@ from src.services.market.session_calendar import SessionCalendar
 from src.services.prediction.multi_window import MultiWindowFusion
 from src.services.risk.news_risk import NewsRiskEngine
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class DecisionEngine:
     """规则型元决策（Meta-Decision）引擎。"""
 
@@ -92,6 +96,8 @@ class DecisionEngine:
         target_buy_grams: float = 1.0,
         as_of: datetime | None = None,
         last_signal_at: datetime | None = None,
+        *,
+        allow_research_quote: bool = False,
     ) -> Decision:
         """执行完整分层决策流水线并生成不可变决策指令契约。"""
         dec_id = f"dec_{uuid.uuid4().hex[:12]}"
@@ -113,7 +119,7 @@ class DecisionEngine:
         if quality_state != DataQualityState.NORMAL:
             reasons.append(f"DATA_QUALITY_FAIL_{quality_state.value}")
             risk_flags.append("DATA_QUALITY_BREACH")
-        elif not quote.is_tradable:
+        elif not quote.is_tradable and not allow_research_quote:
             reasons.append("MARKET_NOT_TRADABLE")
         elif not self._calendar.is_trading_time(now_dt):
             reasons.append("MARKET_CLOSED")

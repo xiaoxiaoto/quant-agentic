@@ -19,7 +19,10 @@ from pydantic import (
     SecretStr,
 )
 
+from src.commons.logging import LogManager
 from src.contracts.domains.jd_auth import JD_GOLD_REAUTH_LEAD_SECONDS, JDGoldAuthState, JDGoldAuthStore
+
+logger = LogManager.get_logger(__name__)
 
 
 class JDGoldError(RuntimeError):
@@ -50,6 +53,7 @@ class JDGoldLoginRequiredError(JDGoldError):
         self.authorize_url = authorize_url
 
 
+@LogManager.trace_class
 class JDGoldClient:
     """统一封装行情、账户、授权与显式模拟交易请求。"""
 

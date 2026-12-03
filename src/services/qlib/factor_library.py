@@ -7,6 +7,7 @@ import math
 import re
 from typing import ClassVar, Literal
 
+from src.commons.logging import LogManager
 from src.contracts.domains.product import FeeRule
 from src.contracts.domains.qlib import (
     QLIB_BARS_PER_HOUR,
@@ -17,7 +18,10 @@ from src.contracts.domains.qlib import (
 )
 from src.contracts.enums.trading import HoldingPeriod
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class QlibFactorLibrary:
     """管理黄金核心因子集、轻量 Alpha158 因子集与银行扣费净收益标签表达式。"""
 

@@ -1,18 +1,20 @@
 """京东实盘持仓的定时采集与本地快照读取。"""
 
 import asyncio
-import logging
 from contextlib import suppress
 from datetime import UTC, datetime
 from operator import attrgetter
 
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, JsonValue
 
+from src.commons.logging import LogManager
 from src.contracts.domains.jd_auth import JDGoldAuthState
 from src.contracts.domains.jd_collection import JDHoldingsSnapshot
 from src.repositories.database import SQLiteDatabase
 from src.repositories.jd_collection import JDCollectionRepository
 from src.services.jd_gold.gateway import JDGoldGateway
+
+logger = LogManager.get_logger(__name__)
 
 
 class _Holding(BaseModel):
@@ -31,6 +33,7 @@ class _Holdings(BaseModel):
     holding_list: list[_Holding] = Field(alias="holdingList")
 
 
+@LogManager.trace_class
 class JDHoldingsCollector:
     """只在有效授权下拉取持仓，按凭据隔离持久化版本。"""
 
@@ -71,7 +74,6 @@ class JDHoldingsCollector:
         }
 
     async def _poll(self) -> None:
-        logger = logging.getLogger(__name__)
         while True:
             try:
                 await self.collect_once()

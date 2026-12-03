@@ -9,13 +9,17 @@
 import math
 from decimal import ROUND_HALF_UP, Decimal
 
+from src.commons.logging import LogManager
 from src.contracts.domains.account import AccountSnapshot
 from src.contracts.domains.decision import Decision, RiskBudget
 from src.contracts.domains.product import FeeRule, TradeRule
 from src.contracts.enums.trading import DecisionAction, RiskState
 from src.services.decision.cost_calculator import CostCalculator
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class RiskEngine:
     """独立风控一票否决检查引擎。"""
 
@@ -151,6 +155,13 @@ class RiskEngine:
 
         if violations:
             # 触发一票否决
+            logger.warning(
+                "独立风控门控否决交易决策 decision_id=%s action=%s violations=%s next_risk=%s",
+                approved_decision.decision_id,
+                approved_decision.action.value,
+                violations,
+                next_risk_state.value,
+            )
             approved_decision.action = DecisionAction.ABSTAIN
             approved_decision.delta_g = 0.0
             approved_decision.target_inventory_g = account.gold_total_g
@@ -158,3 +169,21 @@ class RiskEngine:
             approved_decision.reason_codes.append("VETOED_BY_INDEPENDENT_RISK_GATE")
 
         return approved_decision, next_risk_state, violations
+
+    @staticmethod
+    def check_portfolio_exposure(
+        *,
+        instrument_exposures_cny: dict[str, float],
+        proposed_delta_cny: float,
+        total_equity_cny: float,
+        max_gold_exposure_pct: float = 0.60,
+    ) -> tuple[bool, float, str | None]:
+        """校验跨标的统一人民币折算后的组合总黄金敞口是否超限。"""
+        if not math.isfinite(total_equity_cny) or total_equity_cny <= 0.0:
+            return False, 1.0, "INVALID_PORTFOLIO_EQUITY"
+        current_exposure = sum(max(0.0, float(v)) for v in instrument_exposures_cny.values() if math.isfinite(v))
+        projected_exposure = max(0.0, current_exposure + max(0.0, proposed_delta_cny))
+        ratio = projected_exposure / total_equity_cny
+        if proposed_delta_cny > 0.0 and ratio > max_gold_exposure_pct + 1e-9:
+            return False, round(ratio, 6), "PORTFOLIO_GOLD_EXPOSURE_LIMIT_BREACHED"
+        return True, round(ratio, 6), None

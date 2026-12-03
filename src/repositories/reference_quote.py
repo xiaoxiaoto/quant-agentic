@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-import logging
 from collections.abc import Collection
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,11 +11,15 @@ from pydantic import ValidationError
 from sqlalchemy import desc, select, text
 from sqlalchemy.orm import Session
 
+from src.commons.logging import LogManager
 from src.contracts.domains.reference_quote import ReferenceQuote
 from src.contracts.enums.trading import DataQualityState
 from src.repositories.database import ReferenceQuoteImportRecord, ReferenceQuoteRecord, SQLiteDatabase
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class ReferenceQuoteRepository:
     """将采集的参考行情写入 SQLite `reference_quotes` 表，并保留按日 JSONL 审计日志。"""
 
@@ -138,9 +141,7 @@ class ReferenceQuoteRepository:
                     try:
                         quote = ReferenceQuote.model_validate_json(line)
                     except ValidationError as exc:
-                        logging.getLogger(__name__).warning(
-                            "跳过损坏的参考行情 JSONL 行（%s:%d）：%s", path.name, line_no, exc
-                        )
+                        logger.warning("跳过损坏的参考行情 JSONL 行（%s:%d）：%s", path.name, line_no, exc)
                         continue
                     if quote.record_hash != self._record_hash(quote):
                         raise ValueError("参考行情记录完整性校验失败")

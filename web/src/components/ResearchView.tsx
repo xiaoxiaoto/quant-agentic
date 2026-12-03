@@ -1,8 +1,9 @@
-import { FlaskConical, Workflow } from "lucide-react";
+import { Database, FlaskConical, Sparkles } from "lucide-react";
 import { useState } from "react";
 import type { BacktestSummary } from "../api/types";
 import { BacktestLab } from "./BacktestLab";
-import { ModelWorkflowStudio } from "./workflow/ModelWorkflowStudio";
+import { GoldUnifiedPanel } from "./GoldUnifiedPanel";
+import { ModelRegistryPanel } from "./ModelRegistryPanel";
 
 interface ResearchViewProps {
   busyAction: string | null;
@@ -17,20 +18,29 @@ export function ResearchView({
   onNotify,
   onRunBacktest,
 }: ResearchViewProps) {
-  const [subTab, setSubTab] = useState<"backtest" | "workflow">("workflow");
+  const [subTab, setSubTab] = useState<"unified" | "registry" | "backtest">("unified");
 
   return (
     <div className="space-y-6">
-      {/* 实验室子导航 (SUB NAV HUD) */}
+      {/* 精简实验室子导航 (SUB NAV HUD) */}
       <div className="segmented-control">
         <button
           type="button"
-          onClick={() => setSubTab("workflow")}
-          aria-pressed={subTab === "workflow"}
+          onClick={() => setSubTab("unified")}
+          aria-pressed={subTab === "unified"}
           className="segment"
         >
-          <Workflow className="size-3.5" />
-          模型工作流
+          <Sparkles className="size-3.5" />
+          黄金联合预测
+        </button>
+        <button
+          type="button"
+          onClick={() => setSubTab("registry")}
+          aria-pressed={subTab === "registry"}
+          className="segment"
+        >
+          <Database className="size-3.5" />
+          模型注册与热切换
         </button>
         <button
           type="button"
@@ -43,11 +53,14 @@ export function ResearchView({
         </button>
       </div>
 
+      <div className={subTab === "unified" ? "" : "hidden"}>
+        <GoldUnifiedPanel onNotify={onNotify} />
+      </div>
+      <div className={subTab === "registry" ? "" : "hidden"}>
+        <ModelRegistryPanel onNotify={onNotify} />
+      </div>
       <div className={subTab === "backtest" ? "" : "hidden"}>
         <BacktestLab busyAction={busyAction} result={backtestResult} onRunBacktest={onRunBacktest} />
-      </div>
-      <div className={subTab === "workflow" ? "" : "hidden"}>
-        <ModelWorkflowStudio onNotify={onNotify} />
       </div>
     </div>
   );

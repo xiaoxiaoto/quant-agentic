@@ -12,6 +12,7 @@ from typing import ClassVar
 
 import httpx
 
+from src.commons.logging import LogManager
 from src.contracts.domains.market_bar import (
     MACRO_DXY_PRODUCT,
     MACRO_US10Y_PRODUCT,
@@ -19,7 +20,10 @@ from src.contracts.domains.market_bar import (
     ExternalCandle,
 )
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class MacroBarClient:
     """拉取 USD/CNY、美元指数（DXY）与 10 年期美债收益率日线，支持本地 CSV 兜底。"""
 
@@ -108,6 +112,7 @@ class MacroBarClient:
         """从 Frankfurter 公共汇率接口拉取 USD/CNY 历史日线。"""
         if start >= end:
             return
+        logger.info("开始拉取 Frankfurter USD/CNY 历史日线 start=%s end=%s", start.isoformat(), end.isoformat())
         url = f"{self._FRANKFURTER_BASE}/{start.isoformat()}..{end.isoformat()}"
         resp = self._http.get(url, params={"base": "USD", "symbols": "CNY"}).raise_for_status()
         payload = resp.json()

@@ -86,6 +86,13 @@ class Settings(AppSettings, ServerSettings, TradingSettings, ModelSettings, JDSe
         return self.resolve_project_path(self.timesfm_experiment_dir)
 
     @property
+    def resolved_fusion_model_dir(self) -> Path | None:
+        """返回锚定后的多模型融合头推理产物目录。"""
+        if not self.fusion_model_dir:
+            return None
+        return self.resolve_project_path(self.fusion_model_dir)
+
+    @property
     def resolved_kronos_model_dir(self) -> Path | None:
         """返回锚定后的 Kronos 推理模型产物目录。"""
         if not self.kronos_model_dir:

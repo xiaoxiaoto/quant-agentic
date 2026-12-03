@@ -135,8 +135,10 @@ export function AlertsPanel({
               cls: "border-white/10 bg-white/[0.03] text-slate-300",
             };
             const isBuy = alert.action === "BUY";
+            const isResearchOnly = alert.category === "RESEARCH_ONLY" || Boolean(alert.is_reference_estimated);
             const canDecide = alert.state === "ALERT_SENT";
-            const canExecute = alert.state === "ALERT_SENT" || alert.state === "USER_CONFIRMED";
+            const canConfirm = canDecide && !isResearchOnly;
+            const canExecute = !isResearchOnly && (alert.state === "ALERT_SENT" || alert.state === "USER_CONFIRMED");
 
             return (
               <div
@@ -157,10 +159,10 @@ export function AlertsPanel({
                       {isBuy ? "买入" : "卖出"} {alert.suggested_grams}g
                     </span>
                     <span className={`data-label ${st.cls}`}>{st.text}</span>
-                    {alert.is_reference_estimated && (
+                    {isResearchOnly && (
                       <span className="inline-flex items-center gap-1 data-label border-amber-500/40 bg-amber-500/10 text-amber-200">
                         <AlertTriangle className="size-3 text-amber-400" />
-                        参考价估算
+                        仅研究参考（不可实盘执行）
                       </span>
                     )}
                   </div>
@@ -206,27 +208,27 @@ export function AlertsPanel({
                 <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.04] pt-2.5 text-[11px]">
                   <span className="text-slate-400">{alert.disclaimer}</span>
                   <div className="flex flex-wrap items-center gap-2">
+                    {canConfirm && (
+                      <button
+                        type="button"
+                        onClick={() => onConfirm(alert.alert_id)}
+                        disabled={busyAction !== null}
+                        className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-3 py-1 text-xs font-semibold text-cyan-300 transition hover:bg-cyan-500/20 hover:border-cyan-400 disabled:opacity-40"
+                      >
+                        <Check className="size-3.5" />
+                        确认意向
+                      </button>
+                    )}
                     {canDecide && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => onConfirm(alert.alert_id)}
-                          disabled={busyAction !== null}
-                          className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-3 py-1 text-xs font-semibold text-cyan-300 transition hover:bg-cyan-500/20 hover:border-cyan-400 disabled:opacity-40"
-                        >
-                          <Check className="size-3.5" />
-                          确认意向
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onDecline(alert.alert_id)}
-                          disabled={busyAction !== null}
-                          className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-black/40 px-3 py-1 text-xs text-slate-400 hover:text-slate-200 hover:border-white/20 disabled:opacity-40"
-                        >
-                          <X className="size-3.5" />
-                          拒绝
-                        </button>
-                      </>
+                      <button
+                        type="button"
+                        onClick={() => onDecline(alert.alert_id)}
+                        disabled={busyAction !== null}
+                        className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-black/40 px-3 py-1 text-xs text-slate-400 hover:text-slate-200 hover:border-white/20 disabled:opacity-40"
+                      >
+                        <X className="size-3.5" />
+                        {isResearchOnly ? "忽略" : "拒绝"}
+                      </button>
                     )}
                     {canExecute && (
                       <button

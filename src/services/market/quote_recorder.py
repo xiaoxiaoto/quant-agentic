@@ -14,12 +14,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock
 
+from src.commons.logging import LogManager
 from src.contracts.domains.quote import QuoteDerived, QuoteRaw
 from src.contracts.enums.trading import DataQualityState
 from src.repositories.quote import QuoteRepository
 from src.services.market.data_quality import DataQualityGuard
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class QuoteRecorder:
     """7x24 银行双边报价记录器，提供不可变追加写入持久化。"""
 

@@ -15,11 +15,13 @@ from sqlalchemy import Text, column, delete, desc, func, inspect, select, table,
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
+from src.commons.logging import LogManager
 from src.contracts.domains.account import OrderEvent, ReconciliationReport
 from src.contracts.domains.alert import AlertPayload
 from src.contracts.domains.event import MacroCalendarEvent, NewsEvent
 from src.contracts.domains.execution import BatchOrderInstruction
-from src.contracts.enums.trading import RiskState
+from src.contracts.domains.position_state import PositionStateRecord
+from src.contracts.enums.trading import HoldingPeriod, PositionState, RiskState
 from src.repositories.database import (
     AlertRecord,
     BatchInstructionRecord,
@@ -28,11 +30,15 @@ from src.repositories.database import (
     LedgerOrderRecord,
     MacroEventRecord,
     NewsEventRecord,
+    PositionStateRecordORM,
     ReconciliationReportRecord,
     SQLiteDatabase,
 )
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class RuntimeStateRepository:
     """基于 SQLite 规范表的运行时状态持久化仓储。"""
 
@@ -376,6 +382,19 @@ class RuntimeStateRepository:
         with SQLiteDatabase.write_session(self._engine) as session:
             self._save_control_in_session(session, risk_state, kill_switch_active, last_signal_at)
 
+    def save_alert_and_control_state(
+        self,
+        alert: AlertPayload,
+        risk_state: RiskState,
+        kill_switch_active: bool,
+        *,
+        last_signal_at: datetime | None = None,
+    ) -> None:
+        """在同一 SQLite 写事务中原子持久化交易提醒与风控/冷却状态，消除崩溃丢失冷却窗口。"""
+        with SQLiteDatabase.write_session(self._engine) as session:
+            self._upsert_alert_in_session(session, alert)
+            self._save_control_in_session(session, risk_state, kill_switch_active, last_signal_at)
+
     def load_last_signal_at(self) -> datetime | None:
         """读取最近一次交易信号触发时间（用于信号冷却期控制）。"""
         with Session(self._engine) as session:
@@ -516,3 +535,62 @@ class RuntimeStateRepository:
                 .all()
             )
         return [ReconciliationReport.model_validate_json(raw) for raw in rows]
+
+    def load_position_state(self, instrument_id: str) -> PositionStateRecord | None:
+        """读取指定标的的持久化持仓状态机快照。"""
+        with Session(self._engine) as session:
+            row = session.get(PositionStateRecordORM, instrument_id)
+        if row is None:
+            return None
+        return PositionStateRecord(
+            instrument_id=row.instrument_id,
+            state=PositionState(row.state),
+            source_freq=row.source_freq,
+            entry_horizon=HoldingPeriod(row.entry_horizon) if row.entry_horizon else None,
+            entry_reason=row.entry_reason,
+            cooldown_until=self._parse_utc(row.cooldown_until_utc) if row.cooldown_until_utc else None,
+            updated_at=self._parse_utc(row.updated_at_utc) or datetime.now(UTC),
+        )
+
+    def upsert_position_state(self, record: PositionStateRecord) -> None:
+        """原子更新指定标的的持仓状态机快照。"""
+        stmt = insert(PositionStateRecordORM).values(
+            instrument_id=record.instrument_id,
+            state=record.state.value,
+            source_freq=record.source_freq,
+            entry_horizon=record.entry_horizon.value if record.entry_horizon else None,
+            entry_reason=record.entry_reason,
+            cooldown_until_utc=self._format_utc(record.cooldown_until) if record.cooldown_until else None,
+            updated_at_utc=self._format_utc(record.updated_at),
+        )
+        with SQLiteDatabase.write_session(self._engine) as session:
+            session.execute(
+                stmt.on_conflict_do_update(
+                    index_elements=[PositionStateRecordORM.instrument_id],
+                    set_={
+                        "state": stmt.excluded.state,
+                        "source_freq": stmt.excluded.source_freq,
+                        "entry_horizon": stmt.excluded.entry_horizon,
+                        "entry_reason": stmt.excluded.entry_reason,
+                        "cooldown_until_utc": stmt.excluded.cooldown_until_utc,
+                        "updated_at_utc": stmt.excluded.updated_at_utc,
+                    },
+                )
+            )
+
+    def list_position_states(self) -> list[PositionStateRecord]:
+        """返回全部已持久化的标的持仓状态机列表。"""
+        with Session(self._engine) as session:
+            rows = session.execute(select(PositionStateRecordORM)).scalars().all()
+        return [
+            PositionStateRecord(
+                instrument_id=row.instrument_id,
+                state=PositionState(row.state),
+                source_freq=row.source_freq,
+                entry_horizon=HoldingPeriod(row.entry_horizon) if row.entry_horizon else None,
+                entry_reason=row.entry_reason,
+                cooldown_until=self._parse_utc(row.cooldown_until_utc) if row.cooldown_until_utc else None,
+                updated_at=self._parse_utc(row.updated_at_utc) or datetime.now(UTC),
+            )
+            for row in rows
+        ]

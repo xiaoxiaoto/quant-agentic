@@ -10,13 +10,14 @@ from fastapi.testclient import TestClient
 
 from main import app
 from src.agents.lightgbm import LightGBMAgent
+from src.apps.clis.train import ModelTrainCommand
 from src.configs.settings import Settings
 from src.contracts.domains.quote import QuoteRaw
 from src.contracts.domains.reference_quote import ReferenceQuote
 from src.contracts.enums.trading import DataQualityState, HoldingPeriod
+from src.contracts.schemas.model import TrainingPipelineRequest
 from src.repositories.reference_quote import ReferenceQuoteRepository
 from src.runtime.dependencies import RuntimeDependencies
-from src.runtime.train import ModelTrainCommand
 
 
 def _runtime(tmp_path: Path) -> RuntimeDependencies:
@@ -60,13 +61,15 @@ def test_training_pipeline_end_to_end_walk_forward_and_export(tmp_path: Path) ->
     model_dir = tmp_path / "models" / "lgbm_v1"
 
     report = runtime.training_pipeline.run_pipeline(
-        product_code="GOLD_ACCUMULATION",
-        horizons=[HoldingPeriod.H1],
-        n_splits=2,
-        num_boost_round=15,
-        confidence_level=0.85,
-        export_samples_path=str(samples_path),
-        output_model_dir=str(model_dir),
+        TrainingPipelineRequest(
+            product_code="GOLD_ACCUMULATION",
+            horizons=[HoldingPeriod.H1],
+            n_splits=2,
+            num_boost_round=15,
+            confidence_level=0.85,
+            export_samples_path=str(samples_path),
+            output_model_dir=str(model_dir),
+        )
     )
 
     assert report.source_mode == "quotes"

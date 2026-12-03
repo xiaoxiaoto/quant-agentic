@@ -2,7 +2,14 @@ import type {
   AccountSnapshot,
   AlertPayload,
   BacktestSummary,
+  ExperimentRunEntry,
   FifoSummaryResponse,
+  FullPipelineDefaultsResponse,
+  FullPipelineExperimentReport,
+  FullPipelineExperimentRequest,
+  GoldUnifiedStatusResponse,
+  GoldUnifiedTrainingJob,
+  GoldUnifiedTrainRequest,
   JDAuthActionResponse,
   JDAuthLoginResponse,
   JDAuthStatusResponse,
@@ -32,7 +39,12 @@ import type {
   LiveStatusResponse,
   LiveStepResult,
   MacroCalendarEvent,
+  ModelFamily,
+  ModelPromoteRequest,
+  ModelRegistryEntry,
+  ModelRollbackRequest,
   ModelStatusResponse,
+  ModelSwapResult,
   NewsOverviewResponse,
   OrderEvent,
   PaperStepResult,
@@ -299,4 +311,67 @@ export const api = {
     }),
   listKronosExperiments: (limit = 20, signal?: AbortSignal) =>
     request<KronosExperimentListResponse>(`/api/v1/kronos/experiments?limit=${limit}`, { signal }),
+
+  // SQLite 统一模型注册表、热切换与消融实验
+  listModelRegistry: (
+    params: { family?: ModelFamily; instrument_id?: string; limit?: number } = {},
+    signal?: AbortSignal,
+  ) => {
+    const query = new URLSearchParams();
+    if (params.family) query.set("family", params.family);
+    if (params.instrument_id) query.set("instrument_id", params.instrument_id);
+    if (params.limit !== undefined) query.set("limit", String(params.limit));
+    const qs = query.toString();
+    return request<ModelRegistryEntry[]>(`/api/v1/models/registry${qs ? `?${qs}` : ""}`, { signal });
+  },
+  promoteModel: (payload: ModelPromoteRequest) =>
+    request<ModelSwapResult>("/api/v1/models/promote", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  rollbackModel: (payload: ModelRollbackRequest) =>
+    request<ModelSwapResult>("/api/v1/models/rollback", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  listModelExperiments: (
+    params: { instrument_id?: string; experiment_code?: string; limit?: number } = {},
+    signal?: AbortSignal,
+  ) => {
+    const query = new URLSearchParams();
+    if (params.instrument_id) query.set("instrument_id", params.instrument_id);
+    if (params.experiment_code) query.set("experiment_code", params.experiment_code);
+    if (params.limit !== undefined) query.set("limit", String(params.limit));
+    const qs = query.toString();
+    return request<ExperimentRunEntry[]>(`/api/v1/models/experiments${qs ? `?${qs}` : ""}`, { signal });
+  },
+  getFullPipelineDefaults: (
+    params: { instrument_id: string; kline_interval: "day" | "m60" | "m15"; kline_product?: string },
+    signal?: AbortSignal,
+  ) => {
+    const query = new URLSearchParams({
+      instrument_id: params.instrument_id,
+      kline_interval: params.kline_interval,
+    });
+    if (params.kline_product) query.set("kline_product", params.kline_product);
+    return request<FullPipelineDefaultsResponse>(`/api/v1/models/fusion/pipeline/defaults?${query.toString()}`, {
+      signal,
+    });
+  },
+  runFullPipelineExperiment: (payload: FullPipelineExperimentRequest) =>
+    request<FullPipelineExperimentReport>("/api/v1/models/fusion/pipeline", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  // 黄金联合预测模型（gold_unified）状态、版本核对、影子盘与单并发任务
+  getGoldUnifiedStatus: (limit = 20, signal?: AbortSignal) =>
+    request<GoldUnifiedStatusResponse>(`/api/v1/models/gold-unified/status?limit=${limit}`, { signal }),
+  submitGoldUnifiedJob: (payload: GoldUnifiedTrainRequest) =>
+    request<GoldUnifiedTrainingJob>("/api/v1/models/gold-unified/jobs", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  getGoldUnifiedJob: (jobId: string, signal?: AbortSignal) =>
+    request<GoldUnifiedTrainingJob>(`/api/v1/models/gold-unified/jobs/${encodeURIComponent(jobId)}`, { signal }),
 };

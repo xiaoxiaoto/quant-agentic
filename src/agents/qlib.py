@@ -19,16 +19,20 @@ import numpy as np
 from scipy.optimize import minimize
 from scipy.special import expit
 
+from src.commons.logging import LogManager
 from src.contracts.domains.feature import FeatureSet, ModelPrediction
 from src.contracts.enums.trading import HoldingPeriod
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class QlibAgent:
     """加载 Qlib 标准化校准产物并执行严格 PIT 净收益推理的 Agent。"""
 
     _VERSION: ClassVar[str] = "qlib_v1"
     _FEATURE_NAMES: ClassVar[list[str]] = [
-        name for name in FeatureSet.model_fields if name not in {"quote_id", "as_of"}
+        name for name in FeatureSet.model_fields if name not in {"quote_id", "as_of", "fusion_factors"}
     ]
 
     def __init__(self, model_dir: str | Path, *, allow_non_serving: bool = False) -> None:

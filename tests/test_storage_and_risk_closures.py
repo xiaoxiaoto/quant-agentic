@@ -11,6 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from main import app
+from src.apps.https.dependencies import from_request
 from src.clients.jd_gold import JDGoldClient
 from src.configs.settings import Settings
 from src.contracts.domains.account import AccountSnapshot, OrderEvent
@@ -340,7 +341,7 @@ def test_reconcile_with_jd_holdings_and_reports_route(tmp_path: Path) -> None:
 
     runtime.jd_gold.trade.get_holdings = mock_holdings  # type: ignore[method-assign]
 
-    app.dependency_overrides[RuntimeDependencies.from_request] = lambda: runtime
+    app.dependency_overrides[from_request] = lambda: runtime
     try:
         with TestClient(app) as client:
             resp = client.post("/api/v1/reconciliation/jd-holdings")
@@ -390,7 +391,7 @@ def test_init_ledger_from_jd_route(tmp_path: Path) -> None:
         }
 
     runtime.jd_gold.trade.get_holdings = mock_holdings  # type: ignore[method-assign]
-    app.dependency_overrides[RuntimeDependencies.from_request] = lambda: runtime
+    app.dependency_overrides[from_request] = lambda: runtime
     try:
         with TestClient(app) as client:
             status_resp = client.get("/api/v1/live/status")
@@ -492,7 +493,7 @@ def test_init_ledger_replays_jd_gold_order_flow(tmp_path: Path) -> None:
 
     runtime.jd_gold.trade.get_holdings = mock_holdings  # type: ignore[method-assign]
     runtime.jd_gold.trade.list_orders = mock_list_orders  # type: ignore[method-assign]
-    app.dependency_overrides[RuntimeDependencies.from_request] = lambda: runtime
+    app.dependency_overrides[from_request] = lambda: runtime
     try:
         with TestClient(app) as client:
             resp = client.post("/api/v1/ledger/init-from-jd")

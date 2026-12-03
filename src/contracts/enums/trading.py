@@ -101,6 +101,13 @@ class AlertState(DescribedStrEnum):
     DISCREPANCY = ("DISCREPANCY", "成交对账发现差异")
 
 
+class AlertCategory(DescribedStrEnum):
+    """提醒类别：区分真实双边可执行提醒与仅研究参考提醒。"""
+
+    LIVE_EXECUTABLE = ("LIVE_EXECUTABLE", "实盘可执行提醒")
+    RESEARCH_ONLY = ("RESEARCH_ONLY", "仅研究参考提醒")
+
+
 class GateResult(DescribedStrEnum):
     """阶段准入闸门结论。"""
 
@@ -150,3 +157,24 @@ class PaperEngine(DescribedStrEnum):
 
     LOCAL = ("local", "本地影子模拟盘")
     JD = ("jd", "京东黄金远程模拟盘")
+
+
+class PositionState(DescribedStrEnum):
+    """统一持仓状态机状态，防止多周期并发重复下单。"""
+
+    FLAT = ("FLAT", "空仓观望")
+    ENTRY_PENDING = ("ENTRY_PENDING", "开仓在途")
+    LONG = ("LONG", "持有多头")
+    EXIT_PENDING = ("EXIT_PENDING", "平仓或减仓在途")
+    COOLDOWN = ("COOLDOWN", "平仓后冷却期")
+    HALTED = ("HALTED", "熔断暂停")
+
+
+class ModelStage(DescribedStrEnum):
+    """SQLite 模型注册表生命周期阶段。"""
+
+    CANDIDATE = ("candidate", "离线候选产物")
+    CHALLENGER = ("challenger", "待准入挑战者")
+    CHAMPION = ("champion", "当前生效主模型")
+    ARCHIVED = ("archived", "历史归档版本")
+    ROLLBACK = ("rollback", "可回滚前任版本")

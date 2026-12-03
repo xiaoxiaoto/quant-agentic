@@ -13,6 +13,7 @@ from threading import RLock
 from pydantic import JsonValue
 
 from src.clients.jd_gold import JDGoldError
+from src.commons.logging import LogManager
 from src.contracts.domains.account import AccountSnapshot, BankStatementItem, OrderEvent, ReconciliationReport
 from src.contracts.domains.alert import AlertPayload
 from src.contracts.domains.execution import BatchOrderInstruction, LiveStepResult
@@ -20,6 +21,7 @@ from src.contracts.domains.feature import ModelPrediction
 from src.contracts.domains.quote import QuoteRaw
 from src.contracts.domains.reference_quote import ReferenceQuote
 from src.contracts.enums.trading import (
+    AlertCategory,
     AlertState,
     DataQualityState,
     DecisionAction,
@@ -43,7 +45,10 @@ from src.services.prediction.predictor import ModelPredictor
 from src.services.risk.alert_service import AlertService
 from src.services.risk.risk_engine import RiskEngine
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class LiveTradingService:
     """实盘辅助信号、人工确认提醒与对账风控闭环服务。"""
 
@@ -69,6 +74,7 @@ class LiveTradingService:
         default_initial_cash: float = 100000.0,
         timesfm_enabled: bool = False,
         timesfm_context_length: int = 512,
+        portfolio_max_gold_exposure_pct: float = 0.60,
     ) -> None:
         self._lock = RLock()
         self._quotes = quotes
@@ -90,6 +96,7 @@ class LiveTradingService:
         self._default_initial_cash = default_initial_cash
         self._timesfm_enabled = timesfm_enabled
         self._timesfm_context_length = timesfm_context_length
+        self._portfolio_max_gold_exposure_pct = portfolio_max_gold_exposure_pct
         self._risk_state: RiskState = RiskState.NORMAL
         self._last_reconciliation: ReconciliationReport | None = None
         self._last_signal_at: datetime | None = None
@@ -236,10 +243,10 @@ class LiveTradingService:
             quote_at=source_time,
             received_at=effective_received,
             available_at=effective_received,
-            is_tradable=True,
+            is_tradable=False,
             is_synthetic=True,
             payload_hash=reference.payload_hash,
-            quality_state=DataQualityState.NORMAL,
+            quality_state=reference.quality_state,
         )
 
     def _load_reference_assist_history(
@@ -474,6 +481,13 @@ class LiveTradingService:
                 violations.append("KILL_SWITCH_ACTIVE")
             if current_risk_state == RiskState.HALT_RECONCILE:
                 violations.append("HALT_RECONCILE_ACTIVE")
+            logger.warning(
+                "实盘信号评估被安全门控阻断 product=%s risk_state=%s kill_switch=%s violations=%s",
+                product_code,
+                current_risk_state.value,
+                kill_active,
+                violations,
+            )
             return LiveStepResult(
                 as_of=now,
                 product_code=product_code,
@@ -500,7 +514,8 @@ class LiveTradingService:
                 ref_quote is not None
                 and ref_quote.unit == "CNY/g"
                 and ref_quote.price > 0
-                and ref_quote.quality_state in (DataQualityState.NORMAL, DataQualityState.GAP)
+                and ref_quote.quality_state == DataQualityState.NORMAL
+                and ref_quote.quote_at is not None
                 and self._to_utc(ref_quote.available_at or ref_quote.received_at) <= self._to_utc(now)
             ):
                 target_quote = self._build_reference_estimated_quote(
@@ -509,7 +524,7 @@ class LiveTradingService:
                     as_of=now,
                 )
                 is_reference_estimated = True
-                reference_missing_source_time = ref_quote.quality_state == DataQualityState.GAP
+                reference_missing_source_time = False
 
         if target_quote is None:
             hint = (
@@ -553,6 +568,7 @@ class LiveTradingService:
             target_buy_grams=trade_grams,
             as_of=now,
             last_signal_at=last_signal_at,
+            allow_research_quote=is_reference_estimated,
         )
         if is_reference_estimated:
             if "REFERENCE_ESTIMATED_QUOTE" not in raw_dec.risk_flags:
@@ -570,6 +586,27 @@ class LiveTradingService:
             daily_pnl=daily_pnl,
             weekly_pnl=weekly_pnl,
         )
+        if approved_dec.action == DecisionAction.BUY:
+            current_gold_val = snap.gold_total_g * target_quote.bid_price
+            total_equity = snap.cash_available + current_gold_val
+            proposed_delta_cny = abs(approved_dec.delta_g) * target_quote.ask_price
+            ok_exp, _ratio, exp_violation = self._risk.check_portfolio_exposure(
+                instrument_exposures_cny={product_code: current_gold_val},
+                proposed_delta_cny=proposed_delta_cny,
+                total_equity_cny=total_equity,
+                max_gold_exposure_pct=self._portfolio_max_gold_exposure_pct,
+            )
+            if not ok_exp and exp_violation is not None:
+                violations.append(exp_violation)
+                approved_dec = approved_dec.model_copy(
+                    update={
+                        "action": DecisionAction.ABSTAIN,
+                        "delta_g": 0.0,
+                        "target_inventory_g": snap.gold_total_g,
+                        "risk_flags": [*approved_dec.risk_flags, exp_violation],
+                        "reason_codes": [*approved_dec.reason_codes, "VETOED_BY_PORTFOLIO_EXPOSURE_GATE"],
+                    }
+                )
         if is_reference_estimated and "REFERENCE_ESTIMATED_QUOTE" not in approved_dec.risk_flags:
             approved_dec.risk_flags.append("REFERENCE_ESTIMATED_QUOTE")
 
@@ -618,13 +655,23 @@ class LiveTradingService:
                     quote=target_quote,
                     account=snap,
                     is_reference_estimated=is_reference_estimated,
+                    category=(AlertCategory.RESEARCH_ONLY if is_reference_estimated else AlertCategory.LIVE_EXECUTABLE),
                 )
                 state_changed = next_risk_state != self._risk_state
                 if state_changed:
                     self._risk_state = next_risk_state
-                if alert is not None:
+                if alert is not None and alert.category == AlertCategory.LIVE_EXECUTABLE:
                     self._last_signal_at = now
-                    state_changed = True
+                    if self._state_store is not None:
+                        self._state_store.save_alert_and_control_state(
+                            alert,
+                            self._risk_state,
+                            self._execution.is_kill_switch_active(),
+                            last_signal_at=self._last_signal_at,
+                        )
+                        state_changed = False
+                    else:
+                        state_changed = True
                 if state_changed:
                     self._persist_control()
         prefix = "【参考价估算辅助】" if is_reference_estimated else ""
@@ -683,6 +730,8 @@ class LiveTradingService:
             alert = self._alerts.get_alert(alert_id)
             if alert is None:
                 raise KeyError(f"未找到指定的提醒条目：{alert_id}")
+            if alert.category != AlertCategory.LIVE_EXECUTABLE or alert.is_reference_estimated:
+                raise ValueError("研究或参考估算提醒禁止登记为实盘影子账本成交，请通过独立人工成交入口登记")
 
             has_fill = filled_grams is not None and filled_price is not None
             if alert.state == AlertState.USER_EXECUTED:

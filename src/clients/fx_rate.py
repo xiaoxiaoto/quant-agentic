@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import math
 import time
 from collections.abc import Mapping
@@ -14,7 +13,12 @@ from datetime import UTC, datetime
 
 import httpx
 
+from src.commons.logging import LogManager
 
+logger = LogManager.get_logger(__name__)
+
+
+@LogManager.trace_class
 class FXRateClient:
     """带内存 TTL 缓存和双源降级的实时 USD/CNY 汇率查询客户端。"""
 
@@ -81,7 +85,6 @@ class FXRateClient:
             if not force_refresh and self._cached_rate is not None and (now - self._cached_at) < self._ttl_seconds:
                 return self._cached_rate
 
-            logger = logging.getLogger(__name__)
             for url in (self._primary_url, self._fallback_url):
                 try:
                     resp = await self._http.get(url)
@@ -91,8 +94,12 @@ class FXRateClient:
                         self._cached_rate = rate
                         self._cached_at = time.monotonic()
                         self._observed_at = datetime.now(UTC)
+                        logger.info("成功刷新实时 USD/CNY 汇率 rate=%.4f source=%s", rate, url)
                         return rate
                 except (httpx.HTTPError, ValueError) as exc:
                     logger.warning("实时汇率接口请求失败（%s）：%s", url, exc)
 
-            return self.cached_usd_cny()
+            fallback = self.cached_usd_cny()
+            if fallback is not None:
+                logger.warning("双源实时汇率刷新失败，回退使用内存缓存汇率 rate=%.4f", fallback)
+            return fallback

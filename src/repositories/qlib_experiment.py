@@ -5,9 +5,13 @@ from __future__ import annotations
 from pathlib import Path
 from threading import Lock
 
+from src.commons.logging import LogManager
 from src.contracts.domains.qlib import QlibExperimentRecord
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class QlibExperimentRepository:
     """负责 Qlib 实验元数据 JSONL 文件的并发安全追加写入与倒序查询。"""
 

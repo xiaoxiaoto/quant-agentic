@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
 from main import app
+from src.apps.https.dependencies import from_request
 from src.clients.jd_browser_auth import JDGoldBrowserAuthorizer
 from src.clients.jd_gold import JDGoldClient, JDGoldError, JDGoldLoginRequiredError
 from src.configs.settings import Settings
@@ -243,7 +244,7 @@ def test_jd_auth_api_full_lifecycle_login_complete_verify_logout(tmp_path) -> No
     runtime.jd_http = mock_http
     runtime.jd_gold = JDGoldGateway(mock_http, settings)
     runtime.jd_holdings._gateway = runtime.jd_gold
-    app.dependency_overrides[RuntimeDependencies.from_request] = lambda: runtime
+    app.dependency_overrides[from_request] = lambda: runtime
 
     try:
         client = TestClient(app)
@@ -472,7 +473,7 @@ def test_jd_auth_renew_api_endpoint_success_and_error_mapping(tmp_path) -> None:
     authorizer = _ModeAuthorizer()
     runtime.jd_gold.auth._browser_authorizer = authorizer
     runtime.jd_gold.auth._auto_renew_enabled = True
-    app.dependency_overrides[RuntimeDependencies.from_request] = lambda: runtime
+    app.dependency_overrides[from_request] = lambda: runtime
 
     try:
         client = TestClient(app)

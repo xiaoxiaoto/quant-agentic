@@ -15,6 +15,7 @@ from src.contracts.domains.feature import FeatureSet
 from src.contracts.enums.trading import HoldingPeriod
 from src.contracts.schemas.kronos import KronosBacktestRequest, KronosTrainRequest
 from src.contracts.schemas.model import (
+    LightGBMHyperparams,
     LightGBMTrainRequest,
     LightGBMValidateRequest,
     TrainingPipelineRequest,
@@ -172,16 +173,18 @@ def test_lightgbm_agent_train_passes_custom_hyperparams(tmp_path: Path, monkeypa
     LightGBMAgent.train(
         samples,
         tmp_path / "lgb_custom",
-        confidence_level=0.85,
-        num_boost_round=15,
-        learning_rate=0.08,
-        max_depth=4,
-        num_leaves=11,
-        min_data_in_leaf=6,
-        reg_alpha=0.2,
-        reg_lambda=0.4,
-        feature_fraction=0.8,
-        bagging_fraction=0.9,
+        hyperparams=LightGBMHyperparams(
+            confidence_level=0.85,
+            num_boost_round=15,
+            learning_rate=0.08,
+            max_depth=4,
+            num_leaves=11,
+            min_data_in_leaf=6,
+            reg_alpha=0.2,
+            reg_lambda=0.4,
+            feature_fraction=0.8,
+            bagging_fraction=0.9,
+        ),
     )
     assert len(captured) == 2
     for params in captured:

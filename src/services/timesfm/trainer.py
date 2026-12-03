@@ -18,6 +18,7 @@ from scipy.stats import spearmanr
 
 from src.agents.timesfm import TimesFMAgent
 from src.agents.timesfm_multifactor import TimesFMMultiFactorAgent
+from src.commons.logging import LogManager
 from src.contracts.domains.timesfm_multifactor import (
     TimesFMDatasetManifest,
     TimesFMExperimentRecord,
@@ -30,9 +31,12 @@ from src.contracts.schemas.timesfm_multifactor import TimesFMTrainReport, TimesF
 from src.repositories.timesfm_experiment import TimesFMExperimentRepository
 from src.services.timesfm.dataset_builder import TimesFMDatasetBuilder
 
+logger = LogManager.get_logger(__name__)
+
 _Pool = dict[str, np.ndarray]
 
 
+@LogManager.trace_class
 class TimesFMTrainer:
     """串联 TimesFM 条件预测特征、融合头训练、独立校准、滚动样本外验证与暂存产物落盘。"""
 

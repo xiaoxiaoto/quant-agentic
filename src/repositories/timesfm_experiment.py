@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 from threading import Lock
 
+from src.commons.logging import LogManager
 from src.contracts.domains.timesfm_multifactor import TimesFMExperimentRecord
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class TimesFMExperimentRepository:
     """负责 TimesFM 实验元数据 JSONL 文件的追加写入与按 run_id 去重的倒序查询。"""
 
@@ -39,7 +42,7 @@ class TimesFMExperimentRepository:
             try:
                 record = TimesFMExperimentRecord.model_validate_json(clean)
             except ValueError:
-                logging.getLogger(__name__).warning("跳过损坏的 TimesFM 实验记录行：%s:%d", self._file_path, line_no)
+                logger.warning("跳过损坏的 TimesFM 实验记录行：%s:%d", self._file_path, line_no)
                 continue
             if record.run_id in seen:
                 continue

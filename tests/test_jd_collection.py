@@ -13,6 +13,7 @@ from pydantic import SecretStr, ValidationError
 
 from main import app
 from src.agents.news import NewsAgentError
+from src.apps.https.dependencies import from_request
 from src.clients.jd_gold import JDGoldError
 from src.configs.settings import Settings
 from src.contracts.domains.event import NewsEvent
@@ -130,7 +131,7 @@ def test_workspace_reads_committed_data_and_keeps_holdings_when_source_fails(tmp
             payload_hash="b" * 64,
         )
     )
-    app.dependency_overrides[RuntimeDependencies.from_request] = lambda: runtime
+    app.dependency_overrides[from_request] = lambda: runtime
     try:
         with (
             patch.object(

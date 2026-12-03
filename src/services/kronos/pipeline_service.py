@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from src.agents.kronos import KronosAgent
 from src.clients.kronos_assets import KronosAssetsClient
+from src.commons.logging import LogManager
 from src.contracts.domains.kronos import KronosActiveAssets, KronosDatasetManifest, KronosExperimentRecord
 from src.contracts.exceptions import KronosDatasetError
 from src.contracts.schemas.kronos import (
@@ -34,7 +35,10 @@ from src.services.kronos.backtest_engine import KronosBacktestEngine
 from src.services.kronos.dataset_builder import KronosDatasetBuilder
 from src.services.kronos.trainer import KronosTrainer
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class KronosPipelineService:
     """统一编排 Kronos 多周期 K 线研究全链路，与 TimesFMPipelineService 对称。"""
 
@@ -220,6 +224,7 @@ class KronosPipelineService:
             if latest is None:
                 raise KronosDatasetError("未指定数据集目录且没有可用数据集，请先执行数据准备")
             dataset_dir = Path(latest.dataset_dir)
+        logger.info("开始执行 Kronos 训练与实验登记 dataset_dir=%s", dataset_dir)
         report = self._trainer.train_and_record(request, dataset_dir=dataset_dir)
         if request.output_model_dir is not None:
             exported = self.export_model(
@@ -239,6 +244,7 @@ class KronosPipelineService:
         if model_dir is None:
             record = self._record_for(request.run_id)
             model_dir = Path(record.exported_model_dir or record.staging_dir)
+        logger.info("开始执行 Kronos 样本外回测 run_id=%s model_dir=%s", request.run_id, model_dir)
         model = self._load_model_agent(model_dir)
         run_id = model.manifest.get("run_id")
         if request.run_id is not None and run_id is not None and request.run_id != run_id:

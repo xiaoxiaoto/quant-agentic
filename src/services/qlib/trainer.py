@@ -13,10 +13,15 @@ import numpy as np
 from scipy.special import expit
 
 from src.agents.qlib import QlibAgent
+from src.commons.logging import LogManager
 from src.contracts.domains.qlib import QlibWindowMode
 from src.contracts.schemas.model import WalkForwardFoldReport
+from src.contracts.schemas.qlib import QlibModelHyperparams
+
+logger = LogManager.get_logger(__name__)
 
 
+@LogManager.trace_class
 class QlibTrainer:
     """负责 Qlib 窗口拟合、时间切分校准与 Purged Walk-Forward 样本外滚动评估。"""
 
@@ -124,20 +129,11 @@ class QlibTrainer:
         *,
         feature_names: list[str],
         model_type: Literal["lgb", "linear"],
-        num_boost_round: int,
-        confidence_level: float,
         use_robust_zscore: bool = False,
-        lgb_learning_rate: float = 0.05,
-        lgb_max_depth: int = 4,
-        lgb_num_leaves: int = 12,
-        lgb_min_data_in_leaf: int = 5,
-        lgb_reg_alpha: float = 0.0,
-        lgb_reg_lambda: float = 1.0,
-        lgb_feature_fraction: float = 0.8,
-        lgb_bagging_fraction: float = 0.8,
-        ridge_alpha: float = 1.0,
+        hyperparams: QlibModelHyperparams | None = None,
     ) -> tuple[dict[str, Any], lgb.Booster | None, lgb.Booster | None]:
         """在单个窗口内执行严格时间切分、模型拟合与概率/LCB 校准，并返回内存 Booster 以便复用。"""
+        hp = hyperparams if hyperparams is not None else QlibModelHyperparams()
         split = int(len(rows) * 0.75)
         cal_rows = rows[split:]
         if len(cal_rows) < 20:
@@ -177,15 +173,15 @@ class QlibTrainer:
                 train_x,
                 train_y,
                 feature_names,
-                num_boost_round,
-                learning_rate=lgb_learning_rate,
-                max_depth=lgb_max_depth,
-                num_leaves=lgb_num_leaves,
-                min_data_in_leaf=lgb_min_data_in_leaf,
-                reg_alpha=lgb_reg_alpha,
-                reg_lambda=lgb_reg_lambda,
-                feature_fraction=lgb_feature_fraction,
-                bagging_fraction=lgb_bagging_fraction,
+                hp.num_boost_round,
+                learning_rate=hp.lgb_learning_rate,
+                max_depth=hp.lgb_max_depth,
+                num_leaves=hp.lgb_num_leaves,
+                min_data_in_leaf=hp.lgb_min_data_in_leaf,
+                reg_alpha=hp.lgb_reg_alpha,
+                reg_lambda=hp.lgb_reg_lambda,
+                feature_fraction=hp.lgb_feature_fraction,
+                bagging_fraction=hp.lgb_bagging_fraction,
             )
             lgb_threads = 1 if sys.platform == "darwin" else 2
             cal_pred = np.asarray(regressor.predict(cal_x, num_threads=lgb_threads), dtype=np.float64)
@@ -198,7 +194,7 @@ class QlibTrainer:
                 "classifier": classifier.model_to_string(),
             }
         else:
-            weights, intercept, means, stds = self._fit_ridge_model(train_x, train_y, alpha=ridge_alpha)
+            weights, intercept, means, stds = self._fit_ridge_model(train_x, train_y, alpha=hp.ridge_alpha)
             cal_pred = self._predict_ridge(cal_x, weights, intercept, means, stds)
             cal_scores = cal_pred
             extra_payload = {
@@ -215,7 +211,7 @@ class QlibTrainer:
             cal_predicted=cal_pred,
             cal_raw_scores=cal_scores,
             cal_actual=cal_y,
-            confidence_level=confidence_level,
+            confidence_level=hp.confidence_level,
             training_count=len(train_rows),
             purged_count=split - len(train_rows),
             trained_until=trained_until,
@@ -230,36 +226,16 @@ class QlibTrainer:
         *,
         feature_names: list[str],
         model_type: Literal["lgb", "linear"],
-        num_boost_round: int,
-        confidence_level: float,
         use_robust_zscore: bool = False,
-        lgb_learning_rate: float = 0.05,
-        lgb_max_depth: int = 4,
-        lgb_num_leaves: int = 12,
-        lgb_min_data_in_leaf: int = 5,
-        lgb_reg_alpha: float = 0.0,
-        lgb_reg_lambda: float = 1.0,
-        lgb_feature_fraction: float = 0.8,
-        lgb_bagging_fraction: float = 0.8,
-        ridge_alpha: float = 1.0,
+        hyperparams: QlibModelHyperparams | None = None,
     ) -> dict[str, Any]:
         """在单个窗口内执行拟合与校准并仅返回序列化产物条目。"""
         entry, _, _ = self.fit_and_calibrate_with_boosters(
             rows,
             feature_names=feature_names,
             model_type=model_type,
-            num_boost_round=num_boost_round,
-            confidence_level=confidence_level,
             use_robust_zscore=use_robust_zscore,
-            lgb_learning_rate=lgb_learning_rate,
-            lgb_max_depth=lgb_max_depth,
-            lgb_num_leaves=lgb_num_leaves,
-            lgb_min_data_in_leaf=lgb_min_data_in_leaf,
-            lgb_reg_alpha=lgb_reg_alpha,
-            lgb_reg_lambda=lgb_reg_lambda,
-            lgb_feature_fraction=lgb_feature_fraction,
-            lgb_bagging_fraction=lgb_bagging_fraction,
-            ridge_alpha=ridge_alpha,
+            hyperparams=hyperparams,
         )
         return entry
 
@@ -270,21 +246,11 @@ class QlibTrainer:
         feature_names: list[str],
         model_type: Literal["lgb", "linear"],
         n_splits: int,
-        num_boost_round: int,
-        confidence_level: float,
         window_mode: QlibWindowMode = "expanding",
         train_window_bars: int | None = None,
         step_bars: int | None = None,
         use_robust_zscore: bool = False,
-        lgb_learning_rate: float = 0.05,
-        lgb_max_depth: int = 4,
-        lgb_num_leaves: int = 12,
-        lgb_min_data_in_leaf: int = 5,
-        lgb_reg_alpha: float = 0.0,
-        lgb_reg_lambda: float = 1.0,
-        lgb_feature_fraction: float = 0.8,
-        lgb_bagging_fraction: float = 0.8,
-        ridge_alpha: float = 1.0,
+        hyperparams: QlibModelHyperparams | None = None,
     ) -> tuple[list[WalkForwardFoldReport], dict[str, float], list[tuple[datetime, float, float, float, float]]]:
         """执行单持有期的 Purged Walk-Forward 滚动样本外验证。"""
         total = len(rows)
@@ -349,18 +315,8 @@ class QlibTrainer:
                     eligible_train,
                     feature_names=feature_names,
                     model_type=model_type,
-                    num_boost_round=num_boost_round,
-                    confidence_level=confidence_level,
                     use_robust_zscore=use_robust_zscore,
-                    lgb_learning_rate=lgb_learning_rate,
-                    lgb_max_depth=lgb_max_depth,
-                    lgb_num_leaves=lgb_num_leaves,
-                    lgb_min_data_in_leaf=lgb_min_data_in_leaf,
-                    lgb_reg_alpha=lgb_reg_alpha,
-                    lgb_reg_lambda=lgb_reg_lambda,
-                    lgb_feature_fraction=lgb_feature_fraction,
-                    lgb_bagging_fraction=lgb_bagging_fraction,
-                    ridge_alpha=ridge_alpha,
+                    hyperparams=hyperparams,
                 )
             except ValueError:
                 continue

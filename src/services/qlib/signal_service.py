@@ -10,17 +10,21 @@ from typing import ClassVar, cast
 from uuid import uuid4
 
 from src.agents.qlib import QlibAgent
+from src.commons.logging import LogManager
 from src.contracts.domains.decision import Decision
 from src.contracts.domains.qlib import QlibFactorPreset, QlibSignalRecord
 from src.contracts.domains.quote import QuoteRaw
-from src.contracts.enums.trading import DataQualityState, DecisionAction, HoldingPeriod
+from src.contracts.enums.trading import AlertCategory, DataQualityState, DecisionAction, HoldingPeriod
 from src.contracts.exceptions import QlibDatasetError
 from src.contracts.schemas.qlib import QlibSignalRequest, QlibSignalResponse
 from src.services.execution.shadow_ledger import ShadowLedger
 from src.services.qlib.pipeline_service import QlibPipelineService
 from src.services.risk.alert_service import AlertService
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class QlibSignalService:
     """加载已校准 Qlib 产物生成 Au99.99 盘前择时信号，可选写入人工复核提醒队列（严禁自动下单）。"""
 
@@ -132,6 +136,7 @@ class QlibSignalService:
             snapshot,
             validity_minutes=360.0,
             is_reference_estimated=True,
+            category=AlertCategory.RESEARCH_ONLY,
         )
         return alert.alert_id if alert is not None else None
 

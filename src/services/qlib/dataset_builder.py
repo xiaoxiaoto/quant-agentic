@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 
+from src.commons.logging import LogManager
 from src.contracts.domains.market_bar import (
     MACRO_DXY_PRODUCT,
     MACRO_US10Y_PRODUCT,
@@ -41,7 +42,10 @@ from src.services.market.bar_collector import MarketBarCollector
 from src.services.market.live_quotes import LiveQuoteCollector
 from src.services.market.session_calendar import SessionCalendar
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class _WeakTargetLock:
     """支持弱引用的可重入目录锁包装器，供 WeakValueDictionary 自动回收闲置条目。"""
 
@@ -70,6 +74,7 @@ class _WeakTargetLock:
         self._lock.release()
 
 
+@LogManager.trace_class
 class QlibDatasetBuilder:
     """将本地 SQLite 双边报价/参考行情/K 线按 PIT 导出为标准 Qlib 二进制目录，并支持外部目录校验。"""
 

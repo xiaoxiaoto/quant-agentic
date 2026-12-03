@@ -9,9 +9,12 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
+from src.commons.logging import LogManager
 from src.contracts.domains.jd_auth import JDGoldAuthState
 from src.contracts.exceptions import StorageError
 from src.repositories.database import SQLiteDatabase
+
+logger = LogManager.get_logger(__name__)
 
 
 class _Base(DeclarativeBase):
@@ -27,6 +30,7 @@ class JDGoldAuth(_Base):
     payload: Mapped[str] = mapped_column(Text)
 
 
+@LogManager.trace_class
 class JDGoldAuthRepository:
     """按上游地址隔离单账户授权，不记录查询结果。"""
 

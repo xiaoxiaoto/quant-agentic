@@ -80,6 +80,10 @@ class FeatureSet(BaseModel):
         default=0,
         description="来自新闻事件处理的活跃高风险标签数量",
     )
+    fusion_factors: dict[str, float | None] = Field(
+        default_factory=dict,
+        description="与融合实验共享定义和口径的因果因子键值映射",
+    )
 
 
 class ModelPrediction(BaseModel):
@@ -106,6 +110,48 @@ class ModelPrediction(BaseModel):
     feature_importance: dict[str, float] = Field(
         default_factory=dict,
         description="主要输入特征贡献度字典",
+    )
+
+
+class KronosPathStats(BaseModel):
+    """Kronos 多路径独立采样聚合统计特征。"""
+
+    ret_mean: float = Field(description="多路径终点平均收益率")
+    ret_std: float = Field(ge=0.0, description="多路径终点收益率标准差")
+    mfe: float = Field(description="路径内最大有利偏移均值")
+    mae: float = Field(description="路径内最大不利偏移均值")
+    range_pct: float = Field(ge=0.0, description="路径内高低价平均波幅比例")
+    up_barrier_prob: float = Field(ge=0.0, le=1.0, description="先触及止盈上障碍的采样路径占比")
+    sample_count: int = Field(ge=1, description="有效参与统计的合法路径数量")
+
+
+class HMMRegimeState(BaseModel):
+    """严格因果前向过滤输出的隐状态体制特征。"""
+
+    state_probs: list[float] = Field(description="按隐状态波动率升序对齐后的后验概率向量")
+    dominant_state: int = Field(ge=0, description="当前概率最高的隐状态编号")
+    expected_vol: float = Field(ge=0.0, description="状态加权条件期望波动率")
+    entropy: float = Field(ge=0.0, description="隐状态分布香农熵")
+    switch_prob: float = Field(ge=0.0, le=1.0, description="下一周期发生状态切换的概率")
+    duration_bars: int = Field(ge=1, description="当前主导状态已连续维持的周期数")
+
+
+class FactorSnapshot(BaseModel):
+    """统一 PIT 因子存储与融合推理快照。"""
+
+    instrument_id: str = Field(min_length=1, description="标的编码")
+    bar_freq: str = Field(default="60m", min_length=1, description="因子聚合频率")
+    as_of: datetime = Field(description="因子业务观测时间戳（UTC）")
+    available_at: datetime = Field(description="因子实际可用时间戳（严格 PIT 过滤依据）")
+    horizon: HoldingPeriod = Field(default=HoldingPeriod.W1, description="对应目标预测持有期")
+    model_version: str = Field(default="fusion_v1", min_length=1, description="生成该批因子的版本标识")
+    is_oof: bool = Field(default=False, description="是否为滚动样本外离线训练因子")
+    quality_flag: str = Field(default="NORMAL", description="因子质量状态")
+    factors: dict[str, float | None] = Field(default_factory=dict, description="统一命名因子键值映射")
+    label_net_return: float | None = Field(default=None, description="持有期到期后的扣费净收益标签")
+    label_available_at: datetime | None = Field(
+        default=None,
+        description="收益标签实际成熟可用时间戳（退出行情可用时刻）",
     )
 
 

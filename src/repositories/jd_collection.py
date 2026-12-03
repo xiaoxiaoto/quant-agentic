@@ -11,6 +11,7 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
+from src.commons.logging import LogManager
 from src.contracts.domains.jd_collection import JDNewsArticle
 from src.repositories.database import (
     JDCollectionCheckpointRecord,
@@ -20,7 +21,10 @@ from src.repositories.database import (
     SQLiteDatabase,
 )
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class JDCollectionRepository:
     """以 SQLite 为准保存增量原文、分页进度和变化后的快照。"""
 

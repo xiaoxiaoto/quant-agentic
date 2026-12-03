@@ -113,7 +113,7 @@ Code comments and docstrings must be written in Chinese (代码注释与文档�
 Exempt paths:
 
 - `main.py`
-- `src/routers/**`
+- `src/apps/https/**`
 - `tests/**`
 
 Class bodies must be ordered by member category:
@@ -130,19 +130,20 @@ For non-exempt modules, avoid top-level business functions. Put behavior on clas
 This project follows a strict layered architecture. Each layer may import any layer to its left; reverse imports are forbidden and are caught by `import-linter` and the AST test under `tests/architecture/`.
 
 ```
-(contracts | configs) → (repositories | clients) → agents → services → runtime → routers
+(contracts | configs | commons) → (repositories | clients) → agents → services → runtime → apps
 ```
 
 | Layer | May import | Purpose |
 | --- | --- | --- |
 | `contracts` | (nothing in `src/`) | Domain types, Pydantic v2 schemas, enums, domain exceptions |
-| `configs` | (nothing in `src/`) | Settings (Pydantic Settings), env, constants, logging config |
-| `repositories` | `contracts`, `configs` | SQLAlchemy ORM models + DB access |
-| `clients` | `contracts`, `configs` | External HTTP clients; sibling of repositories, mutually isolated |
-| `agents` | `contracts`, `configs`, `repositories`, `clients` | Decision / orchestration (LLM tools, planners) |
-| `services` | `contracts`, `configs`, `repositories`, `clients`, `agents` | Business logic |
-| `runtime` | all above | Shared execution primitives — DI providers, middleware, lifespan, scheduler, request context. **Must not import `routers`.** |
-| `routers` | all above | HTTP / WebSocket entry points. **Not imported by any layer** — only mounted by `main.py`. |
+| `configs` | (nothing in `src/`) | Settings (Pydantic Settings), env, constants |
+| `commons` | (nothing in `src/`) | Cross-layer foundational utilities (logging, redaction, context) |
+| `repositories` | `contracts`, `configs`, `commons` | SQLAlchemy ORM models + DB access |
+| `clients` | `contracts`, `configs`, `commons` | External HTTP clients; sibling of repositories, mutually isolated |
+| `agents` | `contracts`, `configs`, `commons`, `repositories`, `clients` | Decision / orchestration (LLM tools, planners) |
+| `services` | `contracts`, `configs`, `commons`, `repositories`, `clients`, `agents` | Business logic |
+| `runtime` | all above | Shared execution primitives — DI providers, middleware, lifespan, scheduler, request context. **Must not import `apps`.** |
+| `apps` | all above | Application entry points: `apps/https` (HTTP / WebSocket) and `apps/clis` (CLI), mutually isolated. **Not imported by any layer** — only wired by `main.py`. |
 | `main.py` | everything | Composition root, lives outside `src/`. Only file allowed to wire every layer. |
 
 ### Rules when writing or modifying code
@@ -150,7 +151,7 @@ This project follows a strict layered architecture. Each layer may import any la
 1. **Identify the target layer first.** If a change spans layers, plan the cuts up front.
 2. **Every new import must respect the table above.** If a needed dependency points "upward", invert it — inject via parameter, define an interface in `types`, or move the shared piece to a layer below. Never relax the contract.
 3. **Run `uv run lint-imports` and `uv run pytest tests/architecture/` after editing.** A failure means the design is wrong, not the tool.
-4. **`main.py` is the only file that may import every layer.** It is the composition root, deliberately placed outside `src/` so the contract can declare "no `src/` package imports `routers`" without exception.
+4. **`main.py` is the only file that may import every layer.** It is the composition root, deliberately placed outside `src/` so the contract can declare "no `src/` package imports `apps`" without exception.
 
 ## Configuration
 
@@ -165,7 +166,7 @@ This project follows a strict layered architecture. Each layer may import any la
 
 ## External systems
 
-京东接口统一位于 `src/clients/jd_gold.py`，浏览器自动续约客户端位于 `src/clients/jd_browser_auth.py`，与 `src/repositories` 同层且互不依赖。`JDGoldGateway` 整合共享客户端、浏览器自动授权执行器和 SQLite 授权仓储；应用生命周期默认轮询全部 29 个公开参考行情品种（7 家银行积存金、京东指数、4 种国际贵金属、17 种上金所品种），最多 3 请求并发，每轮完成后等待配置周期，独立存储于 `DATA_DIR/references`，不构造双边报价、不接入交易决策。账户授权状态通过 contracts 层存储协议注入，由 `JDGoldAuthRepository` 保存到 `DATA_DIR/quant-agentic.sqlite3`；CLI `uv run python -m src.runtime.jd_auth login|complete|status|verify|renew` 与应用共享登录态。服务运行时在到期前 30 分钟（`JD_AUTO_RENEW_LEAD_SECONDS=1800`）自动准备重新授权会话并按配置通过 Playwright（优先连接本机 Chrome CDP，登录凭据由 `JD_LOGIN_USERNAME`/`JD_LOGIN_PASSWORD` 脱敏注入，遇验证码立即中止并降级人工授权）执行续约。分析接口仍需独立密钥，模拟交易仅显式调用。
+京东接口统一位于 `src/clients/jd_gold.py`，浏览器自动续约客户端位于 `src/clients/jd_browser_auth.py`，与 `src/repositories` 同层且互不依赖。`JDGoldGateway` 整合共享客户端、浏览器自动授权执行器和 SQLite 授权仓储；应用生命周期默认轮询全部 29 个公开参考行情品种（7 家银行积存金、京东指数、4 种国际贵金属、17 种上金所品种），最多 3 请求并发，每轮完成后等待配置周期，独立存储于 `DATA_DIR/references`，不构造双边报价、不接入交易决策。账户授权状态通过 contracts 层存储协议注入，由 `JDGoldAuthRepository` 保存到 `DATA_DIR/quant-agentic.sqlite3`；CLI `uv run python -m src.apps.clis.jd_auth login|complete|status|verify|renew` 与应用共享登录态。服务运行时在到期前 30 分钟（`JD_AUTO_RENEW_LEAD_SECONDS=1800`）自动准备重新授权会话并按配置通过 Playwright（优先连接本机 Chrome CDP，登录凭据由 `JD_LOGIN_USERNAME`/`JD_LOGIN_PASSWORD` 脱敏注入，遇验证码立即中止并降级人工授权）执行续约。分析接口仍需独立密钥，模拟交易仅显式调用。
 
 参考品种、单位及价格方向统一由 `ReferenceProductCatalog` 定义。`live_quotes_products: tuple[str, ...] | None` 对应 `LIVE_QUOTES_PRODUCTS=null`（默认全部）或 JSON 数组（后台子集）；未知品种启动报错。`GET /api/v1/quotes/live/products` 返回完整清单，原 `/live/latest`、`/live/status`、`/live/collect` 接口均支持 `product_code` 查询参数，默认 `CMBC-JCJ`。新增 `/live/latest/all`、`/live/status/all` 与 `POST /live/collect/all`，全量采集返回 `list[LiveQuoteStatus]`，单个品种失败不阻断其余品种。后台子集配置不限制手动全量或单品种采集。
 
@@ -177,7 +178,8 @@ This project follows a strict layered architecture. Each layer may import any la
 
 - `main.py` — composition root; builds the FastAPI app, mounts routers, runs uvicorn on `0.0.0.0:8000`.
 - `main:app` — ASGI target for `uvicorn` and deployments.
-- `src/routers/health.py` — `GET /health`.
+- `src/apps/https/health.py` — `GET /health`.
+- `src/apps/clis/__main__.py` — CLI entry point (`uv run python -m src.apps.clis`).
 - `make dev` / `make check-all` — Makefile wrappers for the above.
 
 ## Agent instructions

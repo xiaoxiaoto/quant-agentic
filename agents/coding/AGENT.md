@@ -27,7 +27,7 @@ Use this guide for implementation, refactoring, and bug fixes.
 ## Python class organization
 
 - New non-exempt `.py` modules must manage behavior with classes.
-- Exempt paths are `main.py`, `src/routers/**`, and `tests/**`.
+- Exempt paths are `main.py`, `src/apps/https/**`, and `tests/**`.
 - Keep class bodies in this order: private variables, public variables, private methods, public methods.
 - Do not add top-level business functions in non-exempt modules.
 

@@ -13,6 +13,7 @@ from main import app
 from src.agents.lightgbm import LightGBMAgent, TrainingSample
 from src.agents.news import NewsAgent
 from src.agents.timesfm import TimesFMAgent
+from src.apps.https.dependencies import from_request
 from src.configs.settings import Settings
 from src.contracts.domains.feature import FeatureSet
 from src.contracts.domains.quote import QuoteRaw
@@ -27,7 +28,7 @@ def runtime(tmp_path: Path) -> Iterator[RuntimeDependencies]:
     instance = RuntimeDependencies(
         Settings.model_construct(data_dir=str(tmp_path), timesfm_enabled=False, news_enabled=False)
     )
-    app.dependency_overrides[RuntimeDependencies.from_request] = lambda: instance
+    app.dependency_overrides[from_request] = lambda: instance
     yield instance
     app.dependency_overrides.clear()
 
@@ -195,6 +196,53 @@ def test_shadow_records_context_warmup_without_model_predictions() -> None:
     assert "模型上下文预热弃权 1 次" in report.summary
 
 
+def test_gold_unified_jobs_http_queue_conflict_not_found_and_503(runtime: RuntimeDependencies) -> None:
+    """验证 HTTP 提交仅入队返回 queued、冲突返回 409、查询缺失返回 404、容器未就绪返回 503。"""
+    client = TestClient(app)
+    resp = client.post("/api/v1/models/gold-unified/jobs", json={"snapshot_id": "snap_http_1"})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "queued"
+
+    # 活跃任务冲突返回 409
+    conflict = client.post("/api/v1/models/gold-unified/jobs", json={"snapshot_id": "snap_http_2"})
+    assert conflict.status_code == 409
+
+    # 查询存在的任务与缺失的任务（404）
+    fetched = client.get(f"/api/v1/models/gold-unified/jobs/{body['job_id']}")
+    assert fetched.status_code == 200
+    assert fetched.json()["status"] == "queued"
+
+    missing = client.get("/api/v1/models/gold-unified/jobs/job_nonexistent")
+    assert missing.status_code == 404
+
+    # 清除依赖覆写且不启动 lifespan 时，容器未就绪应返回 503
+    app.dependency_overrides.clear()
+    prev_runtime = app.state.runtime
+    app.state.runtime = None
+    try:
+        unready = client.get("/api/v1/models/status")
+        assert unready.status_code == 503
+    finally:
+        app.state.runtime = prev_runtime
+        app.dependency_overrides[from_request] = lambda: runtime
+
+    # SQLite 存储故障（StorageError）应返回 503 而非 409
+    from src.contracts.exceptions import StorageError
+
+    orig_submit = runtime.gold_unified_pipeline.submit_training_job
+
+    def _fail_storage(_req: object) -> object:
+        raise StorageError("sqlite io error")
+
+    runtime.gold_unified_pipeline.submit_training_job = _fail_storage  # type: ignore[method-assign]
+    try:
+        storage_resp = client.post("/api/v1/models/gold-unified/jobs", json={"snapshot_id": "snap_err"})
+        assert storage_resp.status_code == 503
+    finally:
+        runtime.gold_unified_pipeline.submit_training_job = orig_submit  # type: ignore[method-assign]
+
+
 def test_shadow_stops_on_real_inference_failure_after_warmup() -> None:
     class FailingEvaluator:
         def predict_batch(self, *args: object, **kwargs: object) -> list[object]:
@@ -243,7 +291,7 @@ def test_real_lightgbm_artifact_reaches_runtime_and_decision_api(tmp_path: Path)
             news_enabled=False,
         )
     )
-    app.dependency_overrides[RuntimeDependencies.from_request] = lambda: configured
+    app.dependency_overrides[from_request] = lambda: configured
     try:
         with TestClient(app) as client:
             now = datetime.now(UTC).isoformat()

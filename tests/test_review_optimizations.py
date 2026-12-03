@@ -9,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from main import app
+from src.apps.https.dependencies import from_request
 from src.configs.settings import Settings
 from src.contracts.domains.account import AccountSnapshot, OrderEvent
 from src.contracts.domains.decision import Decision
@@ -54,7 +55,7 @@ def _runtime(tmp_path: Path, **overrides: object) -> RuntimeDependencies:
 
 def test_reconciliation_http_routes_trigger_halt_and_kill_switch(tmp_path: Path) -> None:
     runtime = _runtime(tmp_path)
-    app.dependency_overrides[RuntimeDependencies.from_request] = lambda: runtime
+    app.dependency_overrides[from_request] = lambda: runtime
     try:
         with TestClient(app) as client:
             snap_resp = client.post(
@@ -118,7 +119,7 @@ def test_alert_execute_rejects_partial_fill_and_guards_expiry_boundary(tmp_path:
     alert = runtime.alerts.create_alert(decision, quote, AccountSnapshot(cash_available=50000.0, as_of=now))
     assert alert is not None
 
-    app.dependency_overrides[RuntimeDependencies.from_request] = lambda: runtime
+    app.dependency_overrides[from_request] = lambda: runtime
     try:
         with TestClient(app) as client:
             resp = client.post(f"/api/v1/alerts/{alert.alert_id}/execute", json={"filled_grams": 1.0})
@@ -362,7 +363,7 @@ def test_shadow_ledger_weighted_cost_replay_consistency() -> None:
 
 def test_http_routes_reject_path_traversal_outside_data_dir(tmp_path: Path) -> None:
     runtime = _runtime(tmp_path)
-    app.dependency_overrides[RuntimeDependencies.from_request] = lambda: runtime
+    app.dependency_overrides[from_request] = lambda: runtime
     try:
         with TestClient(app) as client:
             bt = client.post("/api/v1/backtest/run", json={"quotes_file": "../../etc/passwd"})

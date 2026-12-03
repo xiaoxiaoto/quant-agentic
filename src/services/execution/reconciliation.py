@@ -8,6 +8,7 @@ import math
 import uuid
 from datetime import UTC, datetime
 
+from src.commons.logging import LogManager
 from src.contracts.domains.account import (
     AccountSnapshot,
     BankStatementItem,
@@ -17,7 +18,10 @@ from src.contracts.domains.account import (
 )
 from src.contracts.enums.trading import OrderState, RiskState
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class ReconciliationService:
     """对账与一致性校验核心服务。
 
@@ -128,6 +132,14 @@ class ReconciliationService:
         summary = (
             "资产快照对账完全一致" if matched else f"资产快照发现 {len(discrepancies)} 项差异，触发 HALT_RECONCILE"
         )
+        if matched:
+            logger.info("资产快照对账通过 bank_cash=%.2f bank_gold_g=%.4f", bank_cash, bank_gold_g)
+        else:
+            logger.warning(
+                "资产快照对账发现差异 count=%d recommended_risk=%s",
+                len(discrepancies),
+                recommended_risk.value,
+            )
 
         report = ReconciliationReport(
             report_id=report_id,

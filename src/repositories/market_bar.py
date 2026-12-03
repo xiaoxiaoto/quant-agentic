@@ -1,22 +1,36 @@
 """多周期 K 线与分时行情的 SQLite 批量去重存储与查询仓储。"""
 
-from datetime import UTC, datetime
+import operator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Lock
 from typing import ClassVar
 
-from sqlalchemy import desc, select
+from sqlalchemy import desc, or_, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
+from src.commons.logging import LogManager
 from src.contracts.domains.market_bar import KLineBar, TimeSharingPoint
 from src.repositories.database import KLineBarRecord, SQLiteDatabase, TimeSharingRecord
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class MarketBarRepository:
     """将多周期 K 线与分时点位批量幂等写入 SQLite 并提供时间序列查询。"""
 
     _BATCH_SIZE: ClassVar[int] = 50
+    _INTERVAL_DELTAS: ClassVar[dict[str, timedelta]] = {
+        "m1": timedelta(minutes=1),
+        "m5": timedelta(minutes=5),
+        "m15": timedelta(minutes=15),
+        "m30": timedelta(minutes=30),
+        "m60": timedelta(hours=1),
+        "day": timedelta(days=1),
+        "week": timedelta(days=7),
+    }
 
     def __init__(self, database_path: str | Path) -> None:
         self._engine = SQLiteDatabase.create_engine_for_path(Path(database_path))
@@ -272,6 +286,70 @@ class MarketBarRepository:
         items = [KLineBar.model_validate_json(raw) for raw in rows]
         items.reverse()
         return items
+
+    def query_klines_as_of(
+        self,
+        product_code: str,
+        interval: str,
+        *,
+        as_of_cutoff: datetime,
+        limit: int = 5000,
+        include_delayed_within_window: bool = True,
+    ) -> list[KLineBar]:
+        """按 max(柱结束时间, available_at) <= 截止时刻选出最近 limit 个不同 bar_time 并返回窗口内全量版本。"""
+        if limit < 0:
+            raise ValueError("limit 不能为负数")
+        if limit == 0:
+            return []
+        cutoff_utc = (
+            as_of_cutoff.astimezone(UTC) if as_of_cutoff.tzinfo is not None else as_of_cutoff.replace(tzinfo=UTC)
+        )
+        cutoff_iso = self._format_utc(cutoff_utc)
+        delta = self._INTERVAL_DELTAS.get(interval, timedelta(days=1))
+        max_closed_bar_iso = self._format_utc(cutoff_utc - delta)
+
+        # 先按去重后的 bar_time 应用窗口上限，避免未收盘柱（bar_end > cutoff）或多来源重复占用名额
+        distinct_times_stmt = (
+            select(KLineBarRecord.bar_time_utc)
+            .where(
+                KLineBarRecord.product_code == product_code,
+                KLineBarRecord.interval == interval,
+                KLineBarRecord.bar_time_utc <= max_closed_bar_iso,
+                or_(
+                    KLineBarRecord.available_at_utc.is_(None),
+                    KLineBarRecord.available_at_utc <= cutoff_iso,
+                ),
+            )
+            .distinct()
+            .order_by(desc(KLineBarRecord.bar_time_utc))
+            .limit(limit)
+        )
+        with Session(self._engine) as session:
+            selected_times = [str(ts) for ts in session.execute(distinct_times_stmt).scalars().all()]
+            if not selected_times:
+                return []
+            earliest_bar_time = min(selected_times)
+            upper_bar_time = cutoff_iso if include_delayed_within_window else max_closed_bar_iso
+            window_stmt = select(KLineBarRecord.id, KLineBarRecord.bar_time_utc, KLineBarRecord.raw_json).where(
+                KLineBarRecord.product_code == product_code,
+                KLineBarRecord.interval == interval,
+                KLineBarRecord.bar_time_utc >= earliest_bar_time,
+                KLineBarRecord.bar_time_utc <= upper_bar_time,
+            )
+            if not include_delayed_within_window:
+                window_stmt = window_stmt.where(
+                    or_(
+                        KLineBarRecord.available_at_utc.is_(None),
+                        KLineBarRecord.available_at_utc <= cutoff_iso,
+                    )
+                )
+            rows = session.execute(window_stmt).all()
+
+        ordered = sorted(
+            ((str(row[1]), int(row[0]), str(row[2])) for row in rows),
+            key=operator.itemgetter(0, 1),
+        )
+        return [KLineBar.model_validate_json(raw) for _, _, raw in ordered]
 
     def query_time_sharing(
         self,

@@ -1,7 +1,6 @@
 """京东黄金授权与登录态会话服务。"""
 
 import asyncio
-import logging
 import time
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -10,6 +9,7 @@ from typing import Literal
 from pydantic import SecretStr
 
 from src.clients.jd_gold import JDGoldClient, JDGoldError
+from src.commons.logging import LogManager
 from src.contracts.domains.jd_auth import (
     JD_GOLD_AUTO_RENEW_DEFAULT_LEAD_SECONDS,
     JDGoldAuthState,
@@ -20,7 +20,10 @@ from src.contracts.exceptions import StorageError
 from src.contracts.schemas.jd_auth import JDAuthStatusResponse
 from src.repositories.jd_gold_auth import JDGoldAuthRepository
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class JDGoldAuthService:
     """负责京东黄金授权凭据持久化、到期前自动浏览器续约与会话监听。"""
 
@@ -119,7 +122,6 @@ class JDGoldAuthService:
 
     async def _watch_expiry(self) -> None:
         """周期读取 SQLite，在到期前窗口自动续约或准备重授权；失败时指数退避。"""
-        logger = logging.getLogger(__name__)
         delay = 15.0
         while True:
             try:
@@ -178,7 +180,6 @@ class JDGoldAuthService:
 
     async def prepare_reauthorization(self, now: float | None = None) -> bool:
         """在到期前窗口准备待确认会话，并在启用自动续约时通过浏览器完成续约。"""
-        logger = logging.getLogger(__name__)
         state = await asyncio.to_thread(self._store.load)
         actual_expiry = state.actual_expires_at
         current_time = now if now is not None else time.time()

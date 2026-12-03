@@ -1,7 +1,6 @@
 """多周期 K 线与分时行情后台定时采集服务。"""
 
 import asyncio
-import logging
 from contextlib import suppress
 from datetime import UTC, datetime
 from math import isfinite
@@ -12,6 +11,7 @@ from zoneinfo import ZoneInfo
 from pydantic import ValidationError
 
 from src.clients.jd_gold import JDGoldError
+from src.commons.logging import LogManager
 from src.contracts.domains.market_bar import (
     XAUUSD_MERGED_SOURCE,
     XAUUSD_PRODUCT,
@@ -27,7 +27,10 @@ from src.repositories.market_bar import MarketBarRepository
 from src.services.jd_gold.gateway import JDGoldGateway
 from src.services.market.xauusd_merge import XauusdBarMerge
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class MarketBarCollector:
     """定时采集公开多品种日/周/月 K 线与授权多周期 K 线、分时走势。"""
 
@@ -376,7 +379,6 @@ class MarketBarCollector:
             return task_key, 0, f"{self._SIM_PRODUCT_CODE}/ts-{granularity}: {err}"
 
     async def _poll(self) -> None:
-        logger = logging.getLogger(__name__)
         while True:
             try:
                 status = await self.collect_once(force=False)

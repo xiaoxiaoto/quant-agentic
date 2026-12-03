@@ -65,6 +65,9 @@ from src.contracts.schemas.kronos import (
     KronosTrainRequest as KronosTrainRequest,
 )
 from src.contracts.schemas.model import (
+    LightGBMHyperparams as LightGBMHyperparams,
+)
+from src.contracts.schemas.model import (
     LightGBMSamplesReport as LightGBMSamplesReport,
 )
 from src.contracts.schemas.model import (
@@ -126,6 +129,9 @@ from src.contracts.schemas.qlib import (
 )
 from src.contracts.schemas.qlib import (
     QlibFactorEvaluateRequest as QlibFactorEvaluateRequest,
+)
+from src.contracts.schemas.qlib import (
+    QlibModelHyperparams as QlibModelHyperparams,
 )
 from src.contracts.schemas.qlib import (
     QlibSignalRequest as QlibSignalRequest,

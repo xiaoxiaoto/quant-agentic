@@ -20,7 +20,8 @@ import numpy as np
 
 from src.agents._lora import LoRAAdapter
 from src.clients.kronos_assets import KronosAssetsClient
-from src.contracts.domains.feature import FeatureSet, ModelPrediction
+from src.commons.logging import LogManager
+from src.contracts.domains.feature import FeatureSet, KronosPathStats, ModelPrediction
 from src.contracts.domains.kronos import (
     KronosActiveAssets,
     KronosFinetuneSummary,
@@ -31,10 +32,13 @@ from src.contracts.domains.market_bar import KLineBar
 from src.contracts.enums.trading import HoldingPeriod
 from src.contracts.exceptions import KronosDatasetError, KronosTrainingError
 
+logger = LogManager.get_logger(__name__)
+
 KLineLoader = Callable[[str, KronosFreq, datetime, int], list[KLineBar]]
 AssetsResolver = Callable[[], KronosActiveAssets | None]
 
 
+@LogManager.trace_class
 class KronosAgent:
     """统一管理 Kronos 本地模型生命周期、多周期 K 线预测、主干微调与主流程净收益预测。"""
 
@@ -493,6 +497,78 @@ class KronosAgent:
         raw_return = bars[-1].close_price / last_close - 1.0
         return raw_return, bars
 
+    @staticmethod
+    def compute_path_stats_from_bars(
+        last_close: float,
+        paths: Sequence[Sequence[KronosPredictedBar]],
+        *,
+        tp_pct: float = 0.005,
+        sl_pct: float = 0.005,
+    ) -> KronosPathStats:
+        """从多条独立预测 K 线路径汇总收益分布、MFE/MAE、波幅与双障碍先止盈概率。"""
+        if not math.isfinite(last_close) or last_close <= 0.0:
+            raise KronosDatasetError("最新历史收盘价无效，无法计算路径统计")
+        if not paths:
+            raise KronosDatasetError("独立预测路径列表为空")
+        end_returns: list[float] = []
+        mfes: list[float] = []
+        maes: list[float] = []
+        ranges: list[float] = []
+        tp_hits = 0
+        for path in paths:
+            if not path:
+                continue
+            highs = [max(bar.high_price, bar.open_price, bar.close_price) for bar in path]
+            lows = [min(bar.low_price, bar.open_price, bar.close_price) for bar in path]
+            end_ret = path[-1].close_price / last_close - 1.0
+            mfe = max(highs) / last_close - 1.0
+            mae = min(lows) / last_close - 1.0
+            range_pct = max(0.0, (max(highs) - min(lows)) / last_close)
+            end_returns.append(end_ret)
+            mfes.append(mfe)
+            maes.append(mae)
+            ranges.append(range_pct)
+            # 同 K 线双障碍触发采用保守规则（先视作止损触发，不计入止盈）
+            for bar in path:
+                hit_tp = (bar.high_price / last_close - 1.0) >= tp_pct
+                hit_sl = (bar.low_price / last_close - 1.0) <= -sl_pct
+                if hit_sl:
+                    break
+                if hit_tp:
+                    tp_hits += 1
+                    break
+        if not end_returns:
+            raise KronosDatasetError("没有有效的预测 K 线路径")
+        arr = np.asarray(end_returns, dtype=np.float64)
+        return KronosPathStats(
+            ret_mean=round(float(np.mean(arr)), 6),
+            ret_std=round(float(np.std(arr)), 6),
+            mfe=round(float(np.mean(mfes)), 6),
+            mae=round(float(np.mean(maes)), 6),
+            range_pct=round(float(np.mean(ranges)), 6),
+            up_barrier_prob=round(tp_hits / len(end_returns), 4),
+            sample_count=len(end_returns),
+        )
+
+    def extract_path_stats(
+        self,
+        values: list[list[float]],
+        history: list[datetime],
+        future: list[datetime],
+        *,
+        sample_count: int = 12,
+        seed: int = 42,
+        tp_pct: float = 0.005,
+        sl_pct: float = 0.005,
+    ) -> KronosPathStats:
+        """执行多条独立路径自回归采样并聚合为融合层可用的路径风险统计特征。"""
+        last_close = float(values[-1][3])
+        paths: list[list[KronosPredictedBar]] = []
+        for idx in range(max(1, sample_count)):
+            bars = self.forecast_klines(values, history, future, seed=seed + idx, sample_count=1)
+            paths.append(bars)
+        return self.compute_path_stats_from_bars(last_close, paths, tp_pct=tp_pct, sl_pct=sl_pct)
+
     def calibrate_return(
         self,
         raw_return: float,
@@ -616,6 +692,15 @@ class KronosAgent:
         """冻结分词器微调主干权重（可选 LoRA 低秩适配），按验证集损失保留最佳检查点。"""
         if not train or not validation:
             raise KronosDatasetError("Kronos 微调训练集或验证集为空")
+        logger.info(
+            "开始微调 Kronos 主干 train=%d val=%d pred_steps=%d epochs=%d use_lora=%s output=%s",
+            len(train),
+            len(validation),
+            pred_steps,
+            epochs,
+            use_lora,
+            output,
+        )
         if pred_steps <= 0:
             raise KronosDatasetError(f"Kronos 微调预测步数必须大于 0，当前为 {pred_steps}")
         if batch_size <= 0 or not math.isfinite(weight_decay) or weight_decay < 0.0:

@@ -126,6 +126,7 @@ export interface AlertPayload {
   state: string;
   disclaimer: string;
   is_reference_estimated?: boolean;
+  category?: "LIVE_EXECUTABLE" | "RESEARCH_ONLY" | string;
   user_confirmed_at: string | null;
   user_executed_at: string | null;
 }
@@ -155,15 +156,232 @@ export interface PaperStepResult {
   message: string;
 }
 
+export type PredictorBackend = "auto" | "fusion" | "lightgbm" | "qlib" | "timesfm" | "kronos" | "heuristic";
+export type ModelFamily = "timesfm" | "kronos" | "hmm" | "fusion_lgb" | "qlib" | "lightgbm" | "gold_unified";
+export type ModelStage = "candidate" | "challenger" | "champion" | "archived" | "rollback";
+
+export interface GoldUnifiedVersionVerification {
+  family: ModelFamily;
+  instrument_id: string;
+  target_model_id: string | null;
+  active_model_id: string | null;
+  serving_family?: ModelFamily | null;
+  serving_model_id?: string | null;
+  status?: "unconfigured" | "active" | "mismatch";
+  matched: boolean;
+}
+
+export interface GoldUnifiedShadowRecord {
+  as_of: string;
+  horizon: string;
+  primary_expected_net_return: number;
+  challenger_expected_net_return: number;
+  expected_return_diff: number;
+  primary_model_version: string;
+  challenger_model_version: string;
+}
+
+export interface GoldUnifiedTrainingJob {
+  job_id: string;
+  job_type: string;
+  status: "queued" | "running" | "succeeded" | "failed";
+  progress: number;
+  pid: number | null;
+  request_json: string;
+  artifact_dir: string | null;
+  result_json: string | null;
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GoldUnifiedTrainRequest {
+  snapshot_id: string;
+  backbone_family: "timesfm" | "kronos";
+  horizons: HoldingPeriod[];
+  num_boost_round?: number;
+  seed?: number;
+}
+
+export interface GoldUnifiedStatusResponse {
+  version_verification: GoldUnifiedVersionVerification;
+  active_model_info: Record<string, unknown> | null;
+  shadow_challenger_info: Record<string, unknown> | null;
+  shadow_records: GoldUnifiedShadowRecord[];
+  jobs: GoldUnifiedTrainingJob[];
+}
+
+export interface ModelRegistryEntry {
+  model_id: string;
+  family: ModelFamily;
+  instrument_id: string;
+  artifact_dir: string;
+  checksum_sha256: string;
+  parent_model_ids: string[];
+  data_cutoff_at: string | null;
+  calibrated_until: string | null;
+  metrics: Record<string, number | string | boolean | null>;
+  stage: ModelStage;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ModelPromoteRequest {
+  model_id: string;
+}
+
+export interface ModelRollbackRequest {
+  family: ModelFamily;
+  instrument_id: string;
+}
+
+export interface ModelSwapResult {
+  model_id: string;
+  family: ModelFamily;
+  instrument_id?: string;
+  parent_model_ids?: string[];
+  swap_mode: "lightweight" | "backbone_reload";
+  stage: ModelStage;
+}
+
+export interface ExperimentRunEntry {
+  run_id: string;
+  experiment_code: string;
+  backend: string;
+  instrument_id: string;
+  metrics: Record<string, number | string | boolean | null>;
+  notes: string;
+  created_at: string;
+}
+
+export interface FullPipelineExperimentRequest {
+  evaluation_mode?: "registered" | "research";
+  instrument_id: string;
+  kline_product?: string | null;
+  kline_interval: "day" | "m60" | "m15";
+  kline_source?: string | null;
+  as_of?: string | null;
+  horizons: HoldingPeriod[];
+  spread_pct?: number;
+  enable_hmm?: boolean;
+  hmm_n_states?: number;
+  group_dropout_rate?: number;
+  num_boost_round?: number;
+  learning_rate?: number;
+  lambda_downside?: number;
+  lambda_uncertainty?: number;
+  entry_threshold?: number;
+  exit_threshold?: number;
+  hmm_switch_prob_threshold?: number;
+  hmm_entry_penalty?: number;
+  max_gold_exposure_pct?: number;
+  proposed_position_pct?: number;
+  other_instruments_exposure_cny?: number;
+  cooldown_seconds?: number;
+  seed?: number;
+  preset_run_id?: string | null;
+  auto_promote?: boolean;
+}
+
+export interface PipelineStageSummary {
+  stage: string;
+  title: string;
+  status: "ok" | "skipped";
+  detail: string;
+}
+
+export interface AblationMetricRow {
+  experiment_code: string;
+  name: string;
+  backend: string;
+  total_net_return_pct: number;
+  sharpe_ratio: number;
+  max_drawdown_pct: number;
+  win_rate: number;
+  trade_count: number;
+  fee_drag_pct: number;
+  blocked_by_state_or_risk: number;
+}
+
+export interface FullPipelineExperimentReport {
+  run_id: string;
+  evaluation_mode?: "registered" | "research";
+  instrument_id: string;
+  kline_product: string;
+  kline_interval: string;
+  kline_source?: string | null;
+  as_of?: string | null;
+  data_hash?: string | null;
+  product_config_version?: string | null;
+  buy_fee_rate?: number | null;
+  sell_fee_rate?: number | null;
+  preset_run_id?: string | null;
+  preset_verification_status?: "matched" | "invalidated" | "not_applicable";
+  preset_invalidation_reasons?: string[];
+  total_bars: number;
+  train_bars: number;
+  test_bars: number;
+  oof_factors_written: number;
+  registered_model_ids: string[];
+  degradation_check_passed: boolean;
+  e11_beats_baseline: boolean;
+  promoted: boolean;
+  factor_coverage?: Record<string, number>;
+  effective_request?: FullPipelineExperimentRequest | null;
+  stages: PipelineStageSummary[];
+  ablations: AblationMetricRow[];
+  executed_at: string;
+}
+
+export interface FullPipelinePresetSummary {
+  run_id: string;
+  schema_version: string;
+  kline_source: string;
+  as_of: string;
+  data_hash: string;
+  total_bars: number;
+  validation_start_time?: string | null;
+  validation_end_time?: string | null;
+  holdout_start_time?: string | null;
+  holdout_end_time?: string | null;
+  holdout_e11_return_pct?: number | null;
+  holdout_e11_max_drawdown_pct?: number | null;
+  holdout_e11_sharpe_ratio?: number | null;
+  holdout_e11_trade_count?: number | null;
+  holdout_baseline_e11_return_pct?: number | null;
+  holdout_e00_return_pct?: number | null;
+  holdout_e01_return_pct?: number | null;
+  factor_coverage?: Record<string, number>;
+  executed_at: string;
+}
+
+export interface FullPipelineDefaultsResponse {
+  instrument_id: string;
+  kline_product: string;
+  kline_interval: "day" | "m60" | "m15";
+  source: "preset_report" | "builtin_default";
+  reason?: string | null;
+  defaults: FullPipelineExperimentRequest;
+  preset_report?: FullPipelinePresetSummary | null;
+}
+
 export interface ModelStatusResponse {
   predictor: {
     model_version?: string;
+    backend?: PredictorBackend | string;
+    instrument_id?: string;
+    parent_model_ids?: string[];
     is_calibrated?: boolean;
     [key: string]: unknown;
   };
   timesfm: {
     enabled?: boolean;
     loaded?: boolean;
+    [key: string]: unknown;
+  };
+  kronos?: {
+    enabled?: boolean;
+    available?: boolean;
     [key: string]: unknown;
   };
   news_llm: {
@@ -182,6 +400,7 @@ export interface ModelStatusResponse {
   };
   qlib?: QlibStatusResponse;
   timesfm_pipeline?: TimesFMStatusResponse;
+  kronos_pipeline?: KronosStatusResponse;
 }
 
 export interface NewsSyncReport {

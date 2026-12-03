@@ -10,7 +10,12 @@ from typing import ClassVar
 
 import httpx
 
+from src.commons.logging import LogManager
 
+logger = LogManager.get_logger(__name__)
+
+
+@LogManager.trace_class
 class KronosAssetsClient:
     """负责 Kronos 固定版本上游源码、预训练权重下载及上游源码完整性校验。"""
 
@@ -81,6 +86,7 @@ class KronosAssetsClient:
             if not ((source / name).is_file() and hashlib.sha256((source / name).read_bytes()).hexdigest() == digest)
         ]
         if missing:
+            logger.info("开始下载缺失的 Kronos 上游源码文件 count=%d", len(missing))
             client_context = nullcontext(http) if http is not None else cls.create_http_client()
             with client_context as client:
                 for name, digest in missing:
@@ -93,6 +99,12 @@ class KronosAssetsClient:
                     path = source / name
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_bytes(data)
+        logger.info(
+            "开始下载或校验 Kronos 预训练权重 model=%s rev=%s tokenizer=%s",
+            model_name,
+            resolved_model_revision[:8],
+            cls.TOKENIZER,
+        )
         model, tokenizer = (
             Path(snapshot_download(repo, revision=rev, allow_patterns=["config.json", "model.safetensors"]))
             for repo, rev in ((model_name, resolved_model_revision), (cls.TOKENIZER, resolved_tokenizer_revision))

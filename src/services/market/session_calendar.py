@@ -10,9 +10,13 @@
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
+from src.commons.logging import LogManager
 from src.contracts.domains.product import SessionConfig
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class SessionCalendar:
     """黄金积存交易时段日历。
 

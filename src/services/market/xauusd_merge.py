@@ -4,10 +4,14 @@ from datetime import UTC, date, datetime, time, timedelta
 from typing import ClassVar
 from zoneinfo import ZoneInfo
 
+from src.commons.logging import LogManager
 from src.contracts.domains.market_bar import XAUUSD_MERGED_SOURCE, XAUUSD_PRODUCT, KLineBar, XauusdOrigin
 from src.repositories.market_bar import MarketBarRepository
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class XauusdBarMerge:
     """生成带原始来源的现货黄金日线及分钟线。"""
 

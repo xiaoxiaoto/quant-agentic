@@ -10,12 +10,16 @@ from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from math import isfinite
 
+from src.commons.logging import LogManager
 from src.contracts.domains.execution import RFQFillResult, RFQRequest
 from src.contracts.domains.product import FeeRule
 from src.contracts.domains.quote import QuoteRaw
 from src.contracts.enums.trading import DataQualityState, TradeDirection
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class RFQExecutionEngine:
     """RFQ（报价接受）成交仿真与撮合模型引擎。"""
 

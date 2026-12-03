@@ -10,12 +10,12 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
+from src.apps.https.v1 import quotes as quotes_router
 from src.clients.jd_gold import JDGoldError
 from src.configs.settings import Settings
 from src.contracts.domains.jd_auth import JDGoldAuthState
 from src.contracts.domains.market_bar import KLineBar, TimeSharingPoint
 from src.repositories.market_bar import MarketBarRepository
-from src.routers.v1 import quotes as quotes_router
 from src.runtime.dependencies import RuntimeDependencies
 from src.services.market.bar_collector import MarketBarCollector
 

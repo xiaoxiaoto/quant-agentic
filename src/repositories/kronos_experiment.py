@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
-import logging
 import os
 import tempfile
 from pathlib import Path
 from threading import Lock
 
+from src.commons.logging import LogManager
 from src.contracts.domains.kronos import KronosActiveAssets, KronosExperimentRecord
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class KronosExperimentRepository:
     """负责 Kronos 实验元数据 JSONL 文件的追加写入、按 run_id 去重查询与活动资产登记。"""
 
@@ -42,7 +45,7 @@ class KronosExperimentRepository:
             try:
                 record = KronosExperimentRecord.model_validate_json(clean)
             except ValueError:
-                logging.getLogger(__name__).warning("跳过损坏的 Kronos 实验记录行：%s:%d", self._file_path, line_no)
+                logger.warning("跳过损坏的 Kronos 实验记录行：%s:%d", self._file_path, line_no)
                 continue
             if record.run_id in seen:
                 continue
@@ -125,5 +128,5 @@ class KronosExperimentRepository:
             try:
                 return KronosActiveAssets.model_validate_json(self._assets_path.read_text(encoding="utf-8"))
             except ValueError:
-                logging.getLogger(__name__).warning("跳过损坏的 Kronos 资产登记文件：%s", self._assets_path)
+                logger.warning("跳过损坏的 Kronos 资产登记文件：%s", self._assets_path)
                 return None

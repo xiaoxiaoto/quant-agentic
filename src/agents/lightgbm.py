@@ -16,8 +16,12 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from scipy.optimize import minimize
 from scipy.special import expit
 
+from src.commons.logging import LogManager
 from src.contracts.domains.feature import FeatureSet, LightGBMTrainingSource, ModelPrediction
 from src.contracts.enums.trading import HoldingPeriod
+from src.contracts.schemas.model import LightGBMHyperparams
+
+logger = LogManager.get_logger(__name__)
 
 
 class TrainingSample(BaseModel):
@@ -52,10 +56,11 @@ class TrainingSample(BaseModel):
         return self
 
 
+@LogManager.trace_class
 class LightGBMAgent:
     """按期限加载训练产物并输出量化收益预测的 Agent；校准不代表已获生产准入。"""
 
-    _feature_names = [name for name in FeatureSet.model_fields if name not in {"quote_id", "as_of"}]
+    _feature_names = [name for name in FeatureSet.model_fields if name not in {"quote_id", "as_of", "fusion_factors"}]
 
     def __init__(self, model_dir: str | Path) -> None:
         try:
@@ -150,34 +155,17 @@ class LightGBMAgent:
         cls,
         samples: list[TrainingSample],
         output_dir: str | Path,
-        confidence_level: float = 0.9,
-        num_boost_round: int = 80,
+        confidence_level: float | None = None,
+        num_boost_round: int | None = None,
         *,
-        learning_rate: float = 0.05,
-        max_depth: int = -1,
-        num_leaves: int = 7,
-        min_data_in_leaf: int = 5,
-        reg_alpha: float = 0.0,
-        reg_lambda: float = 0.0,
-        feature_fraction: float = 1.0,
-        bagging_fraction: float = 1.0,
+        hyperparams: LightGBMHyperparams | None = None,
     ) -> LightGBMAgent:
         """按时间保留后 25% 校准，并剔除跨越分割点的训练标签。"""
-        if not 0.5 < confidence_level < 1 or num_boost_round < 1:
+        base_hp = hyperparams if hyperparams is not None else LightGBMHyperparams()
+        resolved_confidence = confidence_level if confidence_level is not None else base_hp.confidence_level
+        resolved_rounds = num_boost_round if num_boost_round is not None else base_hp.num_boost_round
+        if not 0.5 < resolved_confidence < 1 or resolved_rounds < 1:
             raise ValueError("置信水平或训练轮数无效")
-        if not math.isfinite(learning_rate) or not 0.0 < learning_rate <= 1.0:
-            raise ValueError("学习率必须在 (0, 1] 范围内")
-        if max_depth < -1 or num_leaves < 2 or min_data_in_leaf < 1:
-            raise ValueError("树深、叶节点数或叶节点最小样本数无效")
-        if not math.isfinite(reg_alpha) or reg_alpha < 0.0 or not math.isfinite(reg_lambda) or reg_lambda < 0.0:
-            raise ValueError("正则系数必须为非负有限数")
-        if (
-            not math.isfinite(feature_fraction)
-            or not 0.0 < feature_fraction <= 1.0
-            or not math.isfinite(bagging_fraction)
-            or not 0.0 < bagging_fraction <= 1.0
-        ):
-            raise ValueError("特征采样比例与样本采样比例必须在 (0, 1] 范围内")
         grouped: dict[HoldingPeriod, list[TrainingSample]] = {}
         source = samples[0].source if samples else None
         for sample in samples:
@@ -191,6 +179,13 @@ class LightGBMAgent:
             rows.append(sample)
         if not grouped:
             raise ValueError("训练样本不能为空")
+        logger.info(
+            "开始训练 LightGBM 模型 sample_count=%d horizons=%s rounds=%d output_dir=%s",
+            len(samples),
+            [h.value for h in grouped],
+            resolved_rounds,
+            output_dir,
+        )
         entries: dict[str, Any] = {}
         for horizon, rows in grouped.items():
             split = int(len(rows) * 0.75)
@@ -214,30 +209,30 @@ class LightGBMAgent:
                 "seed": 42,
                 "deterministic": True,
                 "force_col_wise": True,
-                "max_depth": max_depth,
-                "num_leaves": num_leaves,
-                "min_data_in_leaf": min_data_in_leaf,
-                "learning_rate": learning_rate,
-                "lambda_l1": reg_alpha,
-                "lambda_l2": reg_lambda,
-                "feature_fraction": feature_fraction,
-                "bagging_fraction": bagging_fraction,
-                "bagging_freq": 1 if bagging_fraction < 1.0 else 0,
+                "max_depth": base_hp.max_depth,
+                "num_leaves": base_hp.num_leaves,
+                "min_data_in_leaf": base_hp.min_data_in_leaf,
+                "learning_rate": base_hp.learning_rate,
+                "lambda_l1": base_hp.reg_alpha,
+                "lambda_l2": base_hp.reg_lambda,
+                "feature_fraction": base_hp.feature_fraction,
+                "bagging_fraction": base_hp.bagging_fraction,
+                "bagging_freq": 1 if base_hp.bagging_fraction < 1.0 else 0,
             }
             regressor = lgb.train(
                 {**parameters, "objective": "regression"},
                 lgb.Dataset(train_x, label=train_y, feature_name=cls._feature_names),
-                num_boost_round=num_boost_round,
+                num_boost_round=resolved_rounds,
             )
             classifier = lgb.train(
                 {**parameters, "objective": "binary"},
                 lgb.Dataset(train_x, label=(train_y > 0).astype(int), feature_name=cls._feature_names),
-                num_boost_round=num_boost_round,
+                num_boost_round=resolved_rounds,
             )
             raw_scores = classifier.predict(cal_x, raw_score=True, num_threads=lgb_threads)
             slope, intercept = cls._fit_probability(raw_scores, (cal_y > 0).astype(int))
             residuals = np.maximum(np.asarray(regressor.predict(cal_x, num_threads=lgb_threads)) - cal_y, 0)
-            rank = math.ceil((len(calibration) + 1) * confidence_level)
+            rank = math.ceil((len(calibration) + 1) * resolved_confidence)
             if rank > len(calibration):
                 raise ValueError("校准样本不足以支持指定置信水平")
             residual_bound = float(np.sort(residuals)[rank - 1])
@@ -248,7 +243,7 @@ class LightGBMAgent:
                 "probability_slope": slope,
                 "probability_intercept": intercept,
                 "residual_bound": residual_bound,
-                "confidence_level": confidence_level,
+                "confidence_level": resolved_confidence,
                 "training_count": len(training),
                 "calibration_count": len(calibration),
                 "purged_count": split - len(training),

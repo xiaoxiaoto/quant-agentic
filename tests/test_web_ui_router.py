@@ -5,8 +5,8 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from main import app
+from src.apps.https import web_ui
 from src.configs.settings import Settings
-from src.routers import web_ui
 from src.runtime.dependencies import RuntimeDependencies
 
 

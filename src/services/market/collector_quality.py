@@ -7,11 +7,15 @@ import statistics
 import uuid
 from datetime import UTC, datetime
 
+from src.commons.logging import LogManager
 from src.contracts.domains.quality import CollectorQualityReport, WeekendGapRecord
 from src.contracts.domains.quote import QuoteRaw
 from src.services.market.session_calendar import SessionCalendar
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class CollectorQualityAnalyzer:
     """采集器数据质量与行情统计分析引擎。"""
 

@@ -3,9 +3,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { AccountsView } from "../components/AccountsView";
 import { BacktestLab } from "../components/BacktestLab";
 import { NewsView } from "../components/NewsView";
-import { LightGBMParamForm } from "../components/workflow/LightGBMParamForm";
-import { TargetSymbolSelect } from "../components/workflow/WorkflowFormFields";
-import { createInitialLightGBMParams } from "../components/workflow/types";
 
 afterEach(() => {
   cleanup();
@@ -231,63 +228,5 @@ describe("Code Review 回归测试", () => {
         lock_window_hours_after: 2,
       })
     );
-  });
-
-  it("TargetSymbolSelect 为未知标的补充兜底选项并支持切换回预置首项", () => {
-    const onChange = vi.fn();
-    render(
-      <TargetSymbolSelect
-        label="标的代码"
-        value="CUSTOM-GOLD"
-        onChange={onChange}
-      />
-    );
-
-    const select = screen.getByLabelText("标的代码") as HTMLSelectElement;
-    expect(select.value).toBe("CUSTOM-GOLD");
-    expect(Array.from(select.options).map((opt) => opt.value)).toEqual([
-      "CUSTOM-GOLD",
-      "SGE-Au99.99",
-      "WG-XAUUSD",
-    ]);
-
-    fireEvent.change(select, { target: { value: "SGE-Au99.99" } });
-    expect(onChange).toHaveBeenCalledWith("SGE-Au99.99");
-  });
-
-  it("LightGBMParamForm 在 quotes 模式与 backtest 节点保留默认积存金标的选项", () => {
-    const baseParams = createInitialLightGBMParams();
-    const quotesParams = {
-      ...baseParams,
-      samples: {
-        ...baseParams.samples,
-        source_mode: "quotes" as const,
-        product_code: undefined,
-      },
-    };
-
-    const { rerender } = render(
-      <LightGBMParamForm
-        nodeId="samples"
-        params={quotesParams}
-        linkedHints={{}}
-        onUpdate={vi.fn()}
-      />
-    );
-
-    const quotesSelect = screen.getByLabelText("标的代码（可选）") as HTMLSelectElement;
-    expect(Array.from(quotesSelect.options).map((opt) => opt.value)).toContain("CMBC-JCJ");
-
-    rerender(
-      <LightGBMParamForm
-        nodeId="backtest"
-        params={baseParams}
-        linkedHints={{}}
-        onUpdate={vi.fn()}
-      />
-    );
-
-    const backtestSelect = screen.getByLabelText("标的代码（可选）") as HTMLSelectElement;
-    expect(Array.from(backtestSelect.options).map((opt) => opt.value)).toContain("CMBC-JCJ");
   });
 });

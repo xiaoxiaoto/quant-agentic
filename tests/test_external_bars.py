@@ -11,10 +11,10 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 
+from src.apps.clis.external_bars import ExternalBarsCLI
 from src.clients.external_bars import ExternalBarClient
 from src.contracts.domains.market_bar import KLineBar
 from src.repositories.market_bar import MarketBarRepository
-from src.runtime.external_bars import ExternalBarsCLI
 from src.services.market.external_bars import ExternalBarSync
 from src.services.market.xauusd_merge import XauusdBarMerge
 

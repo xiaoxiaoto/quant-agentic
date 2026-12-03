@@ -7,11 +7,11 @@ from unittest.mock import patch
 
 import pytest
 
+from src.apps.clis.__main__ import QuantCLI
 from src.configs.settings import Settings
 from src.contracts.domains.quote import QuoteRaw
 from src.contracts.enums.trading import DataQualityState
 from src.repositories.quote import QuoteRepository
-from src.runtime.cli import QuantCLI
 
 
 def _test_settings(tmp_path: Path) -> Settings:
@@ -52,7 +52,7 @@ def test_cli_exposes_only_five_core_commands() -> None:
 
 def test_cli_default_invokes_serve(tmp_path: Path) -> None:
     settings = _test_settings(tmp_path)
-    with patch("src.runtime.cli.uvicorn.run") as mock_uvicorn:
+    with patch("src.apps.clis.__main__.uvicorn.run") as mock_uvicorn:
         code = QuantCLI.run([], settings=settings)
     assert code == 0
     mock_uvicorn.assert_called_once_with(

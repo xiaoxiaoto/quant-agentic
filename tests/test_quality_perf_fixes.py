@@ -11,6 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from main import app
+from src.apps.https.dependencies import from_request
 from src.configs.settings import Settings
 from src.contracts.domains.account import OrderEvent
 from src.contracts.domains.decision import Decision
@@ -346,7 +347,7 @@ def test_ledger_orders_route_supports_pagination(tmp_path: Path) -> None:
     for i in range(5):
         runtime.ledger.record_buy(client_order_id=f"page_ord_{i}", grams=1.0, price=600.0, fee=0.0)
 
-    app.dependency_overrides[RuntimeDependencies.from_request] = lambda: runtime
+    app.dependency_overrides[from_request] = lambda: runtime
     try:
         with TestClient(app) as client:
             resp = client.get("/api/v1/ledger/orders?offset=1&limit=2")

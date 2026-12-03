@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-import logging
 import math
 from datetime import UTC, datetime
 from typing import Literal
@@ -16,7 +15,10 @@ from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 
 from src.agents.prompts.template import PromptTemplateManager
+from src.commons.logging import LogManager
 from src.contracts.domains.event import NewsEvent
+
+logger = LogManager.get_logger(__name__)
 
 
 class NewsAgentError(RuntimeError):
@@ -32,8 +34,11 @@ class NewsRiskExtraction(BaseModel):
     severity: float = Field(ge=0.0, le=1.0)
     confidence: float = Field(ge=0.0, le=1.0)
     summary: str = Field(min_length=1, max_length=2000)
+    direction: float = Field(default=0.0, ge=-1.0, le=1.0)
+    decay_hours: float = Field(default=24.0, gt=0.0, le=168.0)
 
 
+@LogManager.trace_class
 class _HttpxTransportAdapter(httpx2.AsyncBaseTransport):
     """将 httpx 测试传输层适配为 httpx2 传输接口，避免触发 pydantic-ai 弃用告警。"""
 
@@ -57,6 +62,7 @@ class _HttpxTransportAdapter(httpx2.AsyncBaseTransport):
         )
 
 
+@LogManager.trace_class
 class NewsAgent:
     """新闻分析与风险提取 Agent，调用真实模型并保留来源与发布时间。"""
 
@@ -146,7 +152,7 @@ class NewsAgent:
                 raise NewsAgentError("新闻模型输出未完整结束")
             result = run.output
         except (AgentRunError, UserError, TimeoutError, httpx.HTTPError, httpx2.HTTPError) as exc:
-            logging.getLogger(__name__).warning("新闻模型调用失败：%s", type(exc).__name__)
+            logger.warning("新闻模型调用失败：%s", type(exc).__name__)
             raise NewsAgentError("新闻模型调用或结构化校验失败，请检查服务与配置") from None
 
         identity = json.dumps(news_data, ensure_ascii=False, sort_keys=True).encode()

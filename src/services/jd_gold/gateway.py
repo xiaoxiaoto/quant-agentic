@@ -8,6 +8,7 @@ from pydantic import SecretStr
 
 from src.clients.jd_browser_auth import JDGoldBrowserAuthorizer
 from src.clients.jd_gold import JDGoldClient
+from src.commons.logging import LogManager
 from src.configs.settings import Settings
 from src.contracts.domains.jd_auth import JDGoldAuthState, JDGoldBrowserAuthorizerProtocol
 from src.repositories.jd_gold_auth import JDGoldAuthRepository
@@ -16,7 +17,10 @@ from src.services.jd_gold.auth import JDGoldAuthService
 from src.services.jd_gold.market import JDGoldMarketService
 from src.services.jd_gold.trade import JDGoldTradeService
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class JDGoldGateway:
     """聚合京东黄金授权、行情、交易及分析方案的统一网关门面。"""
 

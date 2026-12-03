@@ -14,10 +14,14 @@ from datetime import UTC, datetime
 from math import isfinite
 from threading import Lock
 
+from src.commons.logging import LogManager
 from src.contracts.domains.quote import QuoteRaw
 from src.contracts.enums.trading import DataQualityState
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class DataQualityGuard:
     """实时报价质量门禁与状态跟踪器。"""
 

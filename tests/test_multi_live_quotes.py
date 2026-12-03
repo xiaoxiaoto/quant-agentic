@@ -11,6 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from main import app
+from src.apps.https.dependencies import from_request
 from src.clients.jd_gold import JDGoldClient
 from src.contracts.domains.reference_quote import ReferenceProductCatalog
 from src.contracts.enums.trading import DataQualityState
@@ -127,7 +128,7 @@ def test_multi_product_routes_and_unknown_symbol(tmp_path: Path) -> None:
     runtime = runtime_for(tmp_path)
     http = httpx.AsyncClient(transport=httpx.MockTransport(market_response))
     runtime.live_quotes.client = JDGoldClient(http)
-    app.dependency_overrides[RuntimeDependencies.from_request] = lambda: runtime
+    app.dependency_overrides[from_request] = lambda: runtime
     try:
         with TestClient(app) as client:
             products = client.get("/api/v1/quotes/live/products").json()

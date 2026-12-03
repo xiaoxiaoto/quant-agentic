@@ -12,6 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from main import app
+from src.apps.https.dependencies import from_request
 from src.clients.jd_gold import JDGoldError
 from src.configs.settings import Settings
 from src.contracts.domains.feature import FeatureSet, ModelPrediction
@@ -38,7 +39,7 @@ def isolated_runtime(tmp_path: Path) -> Iterator[RuntimeDependencies]:
             jd_proactive_auth_enabled=False,
         )
     )
-    app.dependency_overrides[RuntimeDependencies.from_request] = lambda: runtime
+    app.dependency_overrides[from_request] = lambda: runtime
     try:
         yield runtime
     finally:
@@ -143,7 +144,7 @@ def test_backtest_route_quotes_file_errors_sanitize_paths_and_handle_oserror(
     locked_file = resolved_data_dir / "locked_quotes.jsonl"
     locked_file.write_text("", encoding="utf-8")
     with (
-        caplog.at_level(logging.WARNING, logger="src.routers.v1.backtest"),
+        caplog.at_level(logging.WARNING, logger="src.apps.https.v1.backtest"),
         patch.object(
             isolated_runtime.backtest,
             "_load_quotes_from_file",
@@ -441,7 +442,7 @@ def test_kronos_research_routes_and_scope_guards(
         assert client.post("/api/v1/kronos/train", json={}).status_code == 503
     secret_path = str(isolated_runtime.settings.resolved_data_dir / "kronos_experiments" / "secret_weights.bin")
     with (
-        caplog.at_level(logging.WARNING, logger="src.routers.v1.kronos"),
+        caplog.at_level(logging.WARNING, logger="src.apps.https.v1.kronos"),
         patch.object(
             isolated_runtime.kronos_pipeline,
             "export_model",
@@ -572,7 +573,7 @@ def test_kronos_forecast_route_path_guard_and_error_mapping(
     # OSError -> 500 统一脱敏，不泄露宿主机路径与底层错误信息
     secret_path = str(isolated_runtime.settings.resolved_data_dir / "models" / "kronos" / "secret.bin")
     with (
-        caplog.at_level(logging.WARNING, logger="src.routers.v1.kronos"),
+        caplog.at_level(logging.WARNING, logger="src.apps.https.v1.kronos"),
         patch.object(
             isolated_runtime.kronos_pipeline,
             "forecast_klines",
@@ -592,3 +593,160 @@ def test_kronos_forecast_route_path_guard_and_error_mapping(
         secret_path not in record.getMessage() and "Permission denied" not in record.getMessage()
         for record in caplog.records
     )
+
+
+def test_fusion_pipeline_defaults_and_research_guards(
+    isolated_runtime: RuntimeDependencies,
+) -> None:
+    """覆盖默认参数无配置、命中配置、作用域不匹配、锁冲突与研究模式拒绝自动晋升。"""
+    from src.contracts.enums.trading import HoldingPeriod
+    from src.contracts.schemas.fusion import (
+        AblationMetricRow,
+        FullPipelineExperimentRequest,
+        FullPipelineHoldoutResult,
+        FullPipelineSearchReport,
+        FullPipelineSnapshotEvidence,
+    )
+    from src.services.prediction.full_pipeline_experiment import FullPipelineExperimentService
+
+    # 1. 无配置时返回内置默认值
+    resp_empty = client.get(
+        "/api/v1/models/fusion/pipeline/defaults",
+        params={"instrument_id": "CZBANK_GOLD", "kline_interval": "day"},
+    )
+    assert resp_empty.status_code == 200
+    body_empty = resp_empty.json()
+    assert body_empty["source"] == "builtin_default"
+    assert body_empty["preset_report"] is None
+    assert body_empty["defaults"]["horizons"] == ["1d", "1w"]
+
+    # 2. 注入已验收的 SGE_AU9999 推荐报告后，匹配作用域返回 preset_report，不匹配作用域回退内置默认
+    as_of = datetime(2026, 11, 26, 7, 30, tzinfo=UTC)
+    recommended_req = FullPipelineExperimentRequest(
+        evaluation_mode="research",
+        instrument_id="SGE_AU9999",
+        kline_product="SGE-Au99.99",
+        kline_interval="day",
+        kline_source="sge_daily",
+        as_of=as_of,
+        horizons=[HoldingPeriod.D1, HoldingPeriod.D3, HoldingPeriod.W1],
+        num_boost_round=120,
+        learning_rate=0.03,
+        proposed_position_pct=0.40,
+        max_gold_exposure_pct=0.45,
+        cooldown_seconds=259200.0,
+    )
+    e11_row = AblationMetricRow(
+        experiment_code="E11",
+        name="完整主流程",
+        backend="full_pipeline",
+        total_net_return_pct=4.5,
+        sharpe_ratio=1.5,
+        max_drawdown_pct=1.2,
+        win_rate=0.75,
+        trade_count=5,
+        fee_drag_pct=0.5,
+    )
+    preset_report = FullPipelineSearchReport(
+        run_id="fsearch_20261203_000000_test1234",
+        status="recommended",
+        instrument_id="SGE_AU9999",
+        kline_product="SGE-Au99.99",
+        kline_interval="day",
+        kline_source="sge_daily",
+        as_of=as_of,
+        data_evidence=FullPipelineSnapshotEvidence(
+            instrument_id="SGE_AU9999",
+            kline_product="SGE-Au99.99",
+            kline_interval="day",
+            kline_source="sge_daily",
+            as_of=as_of,
+            total_bars=500,
+            data_hash="a" * 64,
+            product_config_version="SGE_AU9999:abc123",
+            buy_fee_rate=0.0,
+            sell_fee_rate=0.0008,
+            spread_pct=0.002,
+        ),
+        baseline_params=recommended_req,
+        selected_candidate_id="cand_01",
+        recommended_params=recommended_req,
+        holdout=FullPipelineHoldoutResult(
+            fit_end=350,
+            test_start=355,
+            test_end=500,
+            candidate_id="cand_01",
+            candidate_ablations=[e11_row],
+            baseline_e11=e11_row.model_copy(update={"total_net_return_pct": 2.0}),
+            passed=True,
+        ),
+        executed_at=as_of,
+    )
+    from src.repositories.market_bar import MarketBarRepository
+
+    isolated_runtime.full_pipeline_experiment = FullPipelineExperimentService(
+        market_bars=MarketBarRepository(isolated_runtime.settings.database_path),
+        products=isolated_runtime.products,
+        fusion_training=isolated_runtime.fusion_training,
+        model_registry_repo=isolated_runtime.model_registry_repo,
+        model_registry_service=isolated_runtime.model_registry,
+        evaluator=isolated_runtime.full_pipeline_evaluator,
+        preset_reports={("SGE_AU9999", "SGE-Au99.99", "day"): preset_report},
+    )
+
+    resp_hit = client.get(
+        "/api/v1/models/fusion/pipeline/defaults",
+        params={"instrument_id": "SGE_AU9999", "kline_product": "SGE-Au99.99", "kline_interval": "day"},
+    )
+    assert resp_hit.status_code == 200
+    body_hit = resp_hit.json()
+    assert body_hit["source"] == "preset_report"
+    assert body_hit["preset_report"]["run_id"] == "fsearch_20261203_000000_test1234"
+    assert body_hit["defaults"]["num_boost_round"] == 120
+    assert body_hit["defaults"]["evaluation_mode"] == "research"
+
+    # 作用域不匹配（m60）应回退内置默认
+    resp_miss = client.get(
+        "/api/v1/models/fusion/pipeline/defaults",
+        params={"instrument_id": "SGE_AU9999", "kline_interval": "m60"},
+    )
+    assert resp_miss.status_code == 200
+    assert resp_miss.json()["source"] == "builtin_default"
+
+    # 3. research 模式拒绝 auto_promote=true（422），超大有限 cooldown_seconds 返回 422
+    resp_bad = client.post(
+        "/api/v1/models/fusion/pipeline",
+        json={
+            "evaluation_mode": "research",
+            "instrument_id": "SGE_AU9999",
+            "kline_interval": "day",
+            "kline_source": "sge_daily",
+            "as_of": "2026-11-26T07:30:00Z",
+            "auto_promote": True,
+        },
+    )
+    assert resp_bad.status_code == 422
+
+    resp_huge_cooldown = client.post(
+        "/api/v1/models/fusion/pipeline",
+        json={
+            "instrument_id": "SGE_AU9999",
+            "kline_interval": "day",
+            "cooldown_seconds": 1e20,
+        },
+    )
+    assert resp_huge_cooldown.status_code == 422
+
+    # 4. 训练锁冲突返回 409
+    with isolated_runtime.training_lock:
+        resp_locked = client.post(
+            "/api/v1/models/fusion/pipeline",
+            json={
+                "evaluation_mode": "research",
+                "instrument_id": "SGE_AU9999",
+                "kline_interval": "day",
+                "kline_source": "sge_daily",
+                "as_of": "2026-11-26T07:30:00Z",
+            },
+        )
+        assert resp_locked.status_code == 409

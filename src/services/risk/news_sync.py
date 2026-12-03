@@ -5,7 +5,6 @@
 
 import asyncio
 import hashlib
-import logging
 from collections.abc import Mapping
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -17,6 +16,7 @@ from pydantic import JsonValue
 
 from src.agents.news import NewsAgent, NewsAgentError
 from src.clients.jd_gold import JDGoldError
+from src.commons.logging import LogManager
 from src.contracts.domains.jd_collection import JDNewsArticle
 from src.contracts.exceptions import StorageError
 from src.contracts.schemas.model import NewsSyncReport
@@ -25,7 +25,10 @@ from src.repositories.jd_collection import JDCollectionRepository
 from src.services.jd_gold.gateway import JDGoldGateway
 from src.services.risk.news_risk import NewsRiskEngine
 
+logger = LogManager.get_logger(__name__)
 
+
+@LogManager.trace_class
 class NewsSyncService:
     """京东快讯至新闻风险引擎的异步同步与轮询编排服务。"""
 
@@ -165,7 +168,6 @@ class NewsSyncService:
         return f"jd_flash_{digest}"
 
     async def _poll(self) -> None:
-        logger = logging.getLogger(__name__)
         while True:
             try:
                 poll_report = await self.sync_once(all_channels=True, extract=False)
@@ -233,7 +235,7 @@ class NewsSyncService:
                 new_page.append(item)
             if len(items) < size or reached_checkpoint:
                 if checkpoint is not None and head and not reached_checkpoint:
-                    logging.getLogger(__name__).warning("京东快讯上游窗口内未找到上次进度，可能存在采集缺口")
+                    logger.warning("京东快讯上游窗口内未找到上次进度，可能存在采集缺口")
                 await SQLiteDatabase.run_shielded_write(
                     self._repository.save_articles, new_page, checkpoint=head or None
                 )
@@ -250,7 +252,7 @@ class NewsSyncService:
 
         # 扫满单轮页数上限仍未命中旧进度时，推进 checkpoint 至最新头部并清理游标，防止下轮饥饿实时快讯
         if head:
-            logging.getLogger(__name__).warning("京东快讯达到单轮分页上限，推进最新进度以保障实时采集")
+            logger.warning("京东快讯达到单轮分页上限，推进最新进度以保障实时采集")
             await SQLiteDatabase.run_shielded_write(self._repository.save_articles, [], checkpoint=head)
         return articles
 
@@ -270,11 +272,10 @@ class NewsSyncService:
             return articles
         except (JDGoldError, ValueError, OverflowError, OSError, StorageError) as exc:
             self._errors[channel] = exc.code if isinstance(exc, JDGoldError) else str(exc)
-            logging.getLogger(__name__).warning("京东资讯 %s 采集失败（%s）", channel, self._errors[channel])
+            logger.warning("京东资讯 %s 采集失败（%s）", channel, self._errors[channel])
             return []
 
     async def _extract_risk(self, articles: list[JDNewsArticle], size: int) -> tuple[int, int, int, list[str]]:
-        logger = logging.getLogger(__name__)
         ingested = skipped = failed = 0
         flags: list[str] = []
         if self._news_agent is None:
@@ -347,7 +348,7 @@ class NewsSyncService:
                     }
                 )
         except Exception:
-            logging.getLogger(__name__).exception("京东资讯风险积压处理失败")
+            logger.exception("京东资讯风险积压处理失败")
 
     def list_articles(self, *, limit: int, channel: str | None = None, query: str | None = None) -> list[JDNewsArticle]:
         """读取已落库的资讯，供页面请求使用。"""

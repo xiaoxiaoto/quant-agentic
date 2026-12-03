@@ -5,6 +5,10 @@ class StorageError(RuntimeError):
     """持久化存储读写失败时抛出的统一领域异常。"""
 
 
+class ActiveTrainingJobConflictError(RuntimeError):
+    """单并发研究训练任务已存在活跃任务时抛出的冲突异常。"""
+
+
 class QlibUnavailableError(RuntimeError):
     """未安装可选依赖 pyqlib 或 Qlib 运行时初始化失败时抛出的领域异常。"""
 
