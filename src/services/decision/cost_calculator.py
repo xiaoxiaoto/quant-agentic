@@ -11,6 +11,7 @@
 """
 
 import math
+from decimal import ROUND_HALF_UP, Decimal
 
 from src.commons.logging import LogManager
 from src.contracts.domains.product import FeeRule
@@ -27,6 +28,69 @@ class CostCalculator:
 
     def __init__(self, fee_rule: FeeRule | None = None) -> None:
         self._fee = fee_rule or FeeRule()
+
+    @staticmethod
+    def round_cash(value: float) -> float:
+        """按人民币分（2 位小数，四舍五入）量化金额。"""
+        return float(Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+    @staticmethod
+    def round_gold(value: float) -> float:
+        """按积存金克重（4 位小数，四舍五入）量化克重。"""
+        return float(Decimal(str(value)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
+
+    @staticmethod
+    def round_price(value: float) -> float:
+        """按银行报价精度（4 位小数，四舍五入）量化单价。"""
+        return float(Decimal(str(value)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
+
+    def entry_cash_out_exact(self, quantity_g: float, filled_price: float) -> tuple[float, float]:
+        """按账本逐笔舍入口径返回买入总现金流出与实付买入手续费（CNY）。"""
+        g_dec = Decimal(str(quantity_g))
+        p_dec = Decimal(str(filled_price))
+        f_rate = Decimal(str(self._fee.buy_fee_rate))
+        gross = (g_dec * p_dec).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        fee = (g_dec * p_dec * f_rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        return float(gross + fee), float(fee)
+
+    def exit_cash_in_exact(self, quantity_g: float, filled_price: float) -> tuple[float, float]:
+        """按账本逐笔舍入口径返回卖出净收入与实付卖出手续费（CNY）。"""
+        g_dec = Decimal(str(quantity_g))
+        p_dec = Decimal(str(filled_price))
+        f_rate = Decimal(str(self._fee.sell_fee_rate))
+        gross = (g_dec * p_dec).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        fee = (g_dec * p_dec * f_rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        return float(gross - fee), float(fee)
+
+    def net_realizable_equity(
+        self,
+        cash_available: float,
+        cash_frozen: float,
+        gold_total_g: float,
+        bid_price: float,
+    ) -> float:
+        """按统一净变现权益口径核算账户资产（可用现金 + 冻结现金 + 持仓即时卖出净收入）。"""
+        cash_part = Decimal(str(cash_available)) + Decimal(str(cash_frozen))
+        if gold_total_g <= 0.0:
+            return float(cash_part.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+        exit_net, _ = self.exit_cash_in_exact(gold_total_g, bid_price)
+        return float((cash_part + Decimal(str(exit_net))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+    def round_trip_to_hold_return(
+        self,
+        expected_net_return: float,
+        ask_price: float,
+        bid_price: float,
+    ) -> float:
+        """将已含往返费率的预测净收益折算为持仓继续持有相对立即卖出的净比值变化，避免重复扣费。"""
+        if bid_price <= 0.0 or ask_price <= 0.0:
+            return expected_net_return
+        immediate_unit_net = bid_price * (1.0 - self._fee.sell_fee_rate)
+        entry_unit_out = ask_price * (1.0 + self._fee.buy_fee_rate)
+        if immediate_unit_net <= 0.0:
+            return expected_net_return
+        cost_factor = entry_unit_out / immediate_unit_net
+        return (1.0 + expected_net_return) * cost_factor - 1.0
 
     # ── 开仓与平仓现金流 ──────────────────────────────────────────
 

@@ -6,6 +6,17 @@
 再按严重级别从高到低逐一修复审查发现的问题，最后输出结构化修复概要。
 
 Args 支持用 review 和 worker 分别配置 agent、model 和 reasoning_effort。
+支持的 Coding Agent 与推理强度：
+- codex：model 可选 gpt-6.2-sol、gpt-6.2-astra、gpt-6.1-terra、gpt-6.1-sol、gpt-6-astra、
+  gpt-6-sol、gpt-6-luna、gpt-5.6-sol、gpt-5.6-terra、gpt-5.6-luna、gpt-reserve、codex-auto-review；
+  reasoning_effort 可选 none、minimal、low、medium、high、xhigh、max、ultra。
+- antigravity（别名 agy）：model 可选 gemini-4-neon、gemini-4-carbon、gemini-4-hydrogen、
+  claude-opus-5-5、claude-sonnet-5-5；
+  reasoning_effort 可选 low、medium、high、xhigh、max。
+- omp：model 可用 provider/model（如 gemini/gemini-4-neon、openai-codex/gpt-6.2-sol、
+  openai-codex/gpt-6.1-terra、antigravity-cli/gemini-4-hydrogen、antigravity-cli/claude-opus-5-5、
+  taocheche/tencent-tokenhub-deepseek-v4-flash-0731）或模糊模型名；
+  reasoning_effort 可选 off、minimal、low、medium、high、xhigh、max、auto。
 """
 
 import asyncio
@@ -20,8 +31,59 @@ WORKSPACE_ROOT = Path(WORKSPACES[0]).resolve() if WORKSPACES else Path.cwd().res
 TASK_DIR_NAME = ".workflow-tasks"
 TASK_ID_PATTERN = r"[a-zA-Z0-9_-]{1,100}"
 EFFORTS = {
-    "codex": {"none", "minimal", "low", "medium", "high", "xhigh", "max"},
+    "codex": {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"},
     "antigravity": {"low", "medium", "high", "xhigh", "max"},
+    "omp": {"off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"},
+}
+AVAILABLE_MODELS = {
+    "codex": (
+        "gpt-6.2-sol",
+        "gpt-6.2-astra",
+        "gpt-6.1-terra",
+        "gpt-6.1-sol",
+        "gpt-6-astra",
+        "gpt-6-sol",
+        "gpt-6-luna",
+        "gpt-5.6-sol",
+        "gpt-5.6-terra",
+        "gpt-5.6-luna",
+        "gpt-reserve",
+        "codex-auto-review",
+    ),
+    "antigravity": (
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+    ),
+    "omp": (
+        "gemini/gemini-4-neon",
+        "openai-codex/gpt-6.2-sol",
+        "openai-codex/gpt-6.2-astra",
+        "openai-codex/gpt-6.1-sol",
+        "openai-codex/gpt-6.1-terra",
+        "openai-codex/gpt-6-sol",
+        "openai-codex/gpt-6-astra",
+        "openai-codex/gpt-6-luna",
+        "openai-codex/gpt-5.6-sol",
+        "openai-codex/gpt-5.6-terra",
+        "openai-codex/gpt-5.6-luna",
+        "openai-codex/gpt-daybreak-blue-latest",
+        "antigravity-cli/gemini-4-neon",
+        "antigravity-cli/gemini-4-hydrogen",
+        "antigravity-cli/gemini-4-carbon",
+        "antigravity-cli/gemini-4-argon",
+        "antigravity-cli/gemini-3.8-flash",
+        "antigravity-cli/claude-opus-5-5",
+        "antigravity-cli/claude-sonnet-5-5",
+        "taocheche/tencent-tokenhub-deepseek-v4-flash-0731",
+    ),
+}
+DEFAULT_MODELS = {
+    "codex": {"review": "gpt-6.2-sol", "worker": "gpt-6.2-sol"},
+    "antigravity": {"review": "gemini-4-neon", "worker": "gemini-4-hydrogen"},
+    "omp": {"review": "gemini/gemini-4-neon", "worker": "openai-codex/gpt-6.1-terra"},
 }
 DEFAULT_AGENTS = {"review": "antigravity", "worker": "antigravity"}
 DEFAULT_EFFORTS = {"review": "medium", "worker": "low"}
@@ -270,10 +332,8 @@ class RoleConfig:
         if engine == "agy":
             engine = "antigravity"
         if not isinstance(engine, str) or engine not in EFFORTS:
-            raise ValueError(f"{role}.agent 可选 codex 或 antigravity")
-        default_model = (
-            "gpt-6.2-sol" if engine == "codex" else ("gemini-4-hydrogen" if role == "worker" else "gemini-4-neon")
-        )
+            raise ValueError(f"{role}.agent 可选 {', '.join(sorted(EFFORTS))}")
+        default_model = DEFAULT_MODELS[engine][role]
         model = config.get("model", default_model)
         if not isinstance(model, str) or not model.strip():
             raise ValueError(f"{role}.model 必须是非空字符串")
@@ -285,6 +345,13 @@ class RoleConfig:
             variant = re.search(r"-(low|medium|high|xhigh|max)$", model)
             if variant:
                 variant_effort = variant[1]
+        elif engine == "omp":
+            variant = re.search(r":(off|minimal|low|medium|high|xhigh|max|auto)$", model)
+            if variant:
+                variant_effort = variant[1]
+                model = model[: variant.start()]
+                if not model:
+                    raise ValueError(f"{role}.model 必须包含模型名称")
         effort = config.get("reasoning_effort", variant_effort or DEFAULT_EFFORTS[role])
         if not isinstance(effort, str) or effort not in EFFORTS[engine]:
             raise ValueError(f"{role}.reasoning_effort 可选 {', '.join(sorted(EFFORTS[engine]))}")
@@ -479,6 +546,113 @@ class RoleSession:
             raise RuntimeError(f"Antigravity 未完成结构化回复\n{reason[-2500:]}")
         return envelope["structured_output"]
 
+    @staticmethod
+    def _extract_json_object(text):
+        """从模型最终文本中提取结构化 JSON 对象。"""
+        stripped = text.strip()
+        if not stripped:
+            return None
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+        for match in reversed(list(re.finditer(r"```(?:json)?\s*([\s\S]*?)```", stripped))):
+            try:
+                parsed = json.loads(match.group(1).strip())
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                continue
+        decoder = json.JSONDecoder()
+        for index, char in enumerate(stripped):
+            if char != "{":
+                continue
+            try:
+                parsed, _ = decoder.raw_decode(stripped, index)
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                continue
+        return None
+
+    async def _run_omp(self, prompt, schema_file):
+        schema_text = schema_file.read_text(encoding="utf-8")
+        structured_prompt = (
+            f"{prompt}\n\n"
+            "## 输出格式要求（严格遵守）\n"
+            "你的最终回复必须且只能是一个合法的 JSON 对象（不要包含任何解释文字或 Markdown 代码块包裹），"
+            f"严格符合以下 JSON Schema：\n```json\n{schema_text}\n```"
+        )
+        session_dir = self._workspace / TASK_DIR_NAME / ".omp-sessions"
+        session_dir.mkdir(parents=True, exist_ok=True)
+        command = [
+            self._binary,
+            "-p",
+            "--mode",
+            "json",
+            "--cwd",
+            str(self._workspace),
+            "--session-dir",
+            str(session_dir),
+            "--model",
+            self._config["model"],
+            "--thinking",
+            self._config["reasoning_effort"],
+            "--no-title",
+            "--auto-approve",
+        ]
+        if self._writable:
+            command.extend(["--approval-mode", "yolo"])
+        else:
+            command.extend(["--no-tools", "--tools", "read,grep,glob"])
+        if self._session_id:
+            command.extend(["--resume", self._session_id])
+        message_args = []
+        if not self._session_id and self._images:
+            message_args.extend(f"@{image}" for image in self._images)
+        message_args.append(structured_prompt)
+        code, stdout, stderr = await self._run_process([*command, "--", *message_args], self._workspace)
+        last_assistant = None
+        for line in stdout.splitlines():
+            if not line.startswith("{"):
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            event_type = event.get("type")
+            if event_type == "session" and event.get("id"):
+                self._session_id = event["id"]
+            elif event_type == "agent_end":
+                for message in reversed(event.get("messages", [])):
+                    if isinstance(message, dict) and message.get("role") == "assistant":
+                        last_assistant = message
+                        break
+            elif event_type in {"turn_end", "message_end"}:
+                message = event.get("message")
+                if isinstance(message, dict) and message.get("role") == "assistant":
+                    last_assistant = message
+        if code:
+            raise RuntimeError(f"OMP 退出码 {code}\n{(stderr or stdout)[-2500:]}")
+        if not self._session_id:
+            raise RuntimeError("OMP 未返回会话 ID")
+        if not isinstance(last_assistant, dict):
+            raise RuntimeError(f"OMP 未返回助手回复\n{(stderr or stdout)[-2500:]}")
+        if last_assistant.get("stopReason") == "error" or last_assistant.get("errorMessage"):
+            error_msg = last_assistant.get("errorMessage") or "未知错误"
+            raise RuntimeError(f"OMP 运行失败\n{str(error_msg)[-2500:]}")
+        text_parts = [
+            block.get("text", "")
+            for block in last_assistant.get("content", [])
+            if isinstance(block, dict) and block.get("type") == "text"
+        ]
+        parsed = self._extract_json_object("\n".join(text_parts))
+        if not isinstance(parsed, dict):
+            raise RuntimeError(f"OMP 未返回符合 Schema 的 JSON 对象\n{''.join(text_parts)[-2500:]}")
+        return parsed
+
     @property
     def session_id(self):
         return self._session_id
@@ -495,11 +669,17 @@ class RoleSession:
         sandbox=None,
         session_id=None,
     ):
-        executable = "codex" if config["agent"] == "codex" else "agy"
+        executables = {"codex": "codex", "antigravity": "agy", "omp": "omp"}
+        executable = executables[config["agent"]]
         binary = shutil.which(executable)
-        if not binary and executable == "codex":
-            fallback = Path.home() / ".codex/packages/standalone/current/bin/codex"
-            if fallback.is_file():
+        if not binary:
+            fallbacks = {
+                "codex": Path.home() / ".codex/packages/standalone/current/bin/codex",
+                "agy": Path.home() / ".local/bin/agy",
+                "omp": Path.home() / ".local/bin/omp",
+            }
+            fallback = fallbacks.get(executable)
+            if fallback and fallback.is_file():
                 binary = str(fallback)
         if not binary:
             raise RuntimeError(f"找不到 {executable}，请确认已安装且在 PATH 中")
@@ -518,6 +698,8 @@ class RoleSession:
         """执行一次结构化调用，并按角色保留会话 ID。"""
         if self._config["agent"] == "codex":
             result = await self._run_codex(prompt, schema_file, result_file)
+        elif self._config["agent"] == "omp":
+            result = await self._run_omp(prompt, schema_file)
         else:
             result = await self._run_antigravity(prompt, schema_file)
         if not isinstance(result, dict):

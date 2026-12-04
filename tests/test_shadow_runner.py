@@ -259,3 +259,69 @@ def test_shadow_runner_delayed_execution_defers_settlement_and_freezes_resources
     assert report.trades[0].timestamp == quotes[2].received_at
     assert report.max_drawdown_pct == 0.0
     assert report.final_equity == 10000.0
+
+
+def test_shadow_runner_skips_mapped_horizons_and_rechecks_execution() -> None:
+    """验证回放排除期限回退映射并仅在独立期限上评估，同时按净变现权益记账。"""
+    from unittest.mock import MagicMock
+
+    from src.contracts.domains.feature import FeatureSet, ModelPrediction
+    from src.contracts.enums.trading import HoldingPeriod
+    from src.services.decision.decision_engine import DecisionEngine
+    from src.services.execution.rfq_execution import RFQExecutionEngine
+
+    predictor = MagicMock()
+    predictor.get_model_info.return_value = {
+        "horizons": ["1d", "1w"],
+        "mapped_horizons": {"1d": "1w"},
+    }
+    captured_pred_keys: list[tuple[HoldingPeriod, ...]] = []
+
+    def _predict(feats: FeatureSet, horizon: HoldingPeriod) -> ModelPrediction:
+        del feats
+        return ModelPrediction(
+            model_version="stub_lgbm",
+            horizon=horizon,
+            expected_net_return=0.015,
+            net_return_lcb=0.008,
+            win_probability=0.75,
+            uncertainty=0.002,
+            is_calibrated=True,
+        )
+
+    predictor.predict.side_effect = _predict
+    decision = DecisionEngine(fee_rule=FeeRule(buy_fee_rate=0.0, sell_fee_rate=0.004))
+    orig_eval = decision.evaluate_decision
+
+    def _spy_eval(**kwargs: object) -> object:
+        preds = kwargs["predictions"]
+        assert isinstance(preds, dict)
+        captured_pred_keys.append(tuple(sorted(preds.keys(), key=lambda h: h.value)))
+        return orig_eval(**kwargs)  # type: ignore[arg-type]
+
+    decision.evaluate_decision = _spy_eval  # type: ignore[method-assign]
+    base_t = datetime(2026, 3, 2, 10, 0, tzinfo=UTC)
+    quotes = [
+        QuoteRaw(
+            quote_id=f"qs_{i}",
+            source_id="src",
+            bid_price=600.0 + i,
+            ask_price=600.2 + i,
+            quote_at=base_t + timedelta(hours=i),
+            received_at=base_t + timedelta(hours=i),
+            is_tradable=True,
+        )
+        for i in range(10)
+    ]
+    fee = FeeRule(buy_fee_rate=0.0, sell_fee_rate=0.004)
+    report = ShadowRunner(
+        initial_cash=20000.0,
+        predictor=predictor,
+        decision_engine=decision,
+        rfq_engine=RFQExecutionEngine(fee_rule=fee, prog_delay_drift_rate=0.0),
+        fee_rule=fee,
+    ).run_shadow_simulation(quotes, trade_grams_per_order=2.0)
+
+    assert captured_pred_keys
+    assert all(keys == (HoldingPeriod.W1,) for keys in captured_pred_keys)
+    assert report.total_trades >= 1

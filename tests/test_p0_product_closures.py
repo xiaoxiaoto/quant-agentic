@@ -171,9 +171,11 @@ def test_basis_reference_linkage_in_paper_and_live(tmp_path: Path) -> None:
     runtime.features.extract_features = spy_extract  # type: ignore[method-assign]
 
     runtime.paper.step_local(product_code="GOLD_ACCUMULATION", as_of=now + timedelta(seconds=1))
+    assert captured_refs == [800.0, 800.0]
+    captured_refs.clear()
     runtime.live.evaluate_once(product_code="GOLD_ACCUMULATION", as_of=now + timedelta(seconds=1))
 
-    assert captured_refs == [800.0, 800.0]
+    assert captured_refs == [800.0]
 
 
 def test_jd_news_flash_sync_pipeline_and_deduplication(tmp_path: Path) -> None:

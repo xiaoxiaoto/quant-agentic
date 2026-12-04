@@ -58,6 +58,21 @@ class DecisionEngine:
         """将输入时间统一归一化为 UTC 时区感知时间，无时区时间默认按 UTC 解释。"""
         return dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
+    @property
+    def calendar(self) -> SessionCalendar:
+        """返回决策引擎使用的交易时段日历。"""
+        return self._calendar
+
+    @property
+    def edge_threshold(self) -> float:
+        """返回开仓净收益门槛阈值。"""
+        return self._edge_th
+
+    @property
+    def exit_threshold(self) -> float:
+        """返回持仓退出净收益比较阈值。"""
+        return self._exit_th
+
     def for_backtest(
         self,
         *,
@@ -175,12 +190,21 @@ class DecisionEngine:
                 target_inv = account.gold_total_g + delta_g
                 metric_tag = "LCB" if self._use_lcb_gate else "EXPECTED"
                 reasons.append(f"EDGE_EXCEEDS_THRESHOLD_{metric_tag}_{entry_metric:.4f}")
-        elif account.gold_available_g > 0 and primary_pred.expected_net_return < self._exit_th:
-            # 退出条件：持有持仓且预期显著恶化时触发平仓
-            action = DecisionAction.SELL
-            delta_g = -account.gold_available_g
-            target_inv = account.gold_total_g + delta_g
-            reasons.append(f"EXIT_DUE_TO_NEGATIVE_OUTLOOK_{primary_pred.expected_net_return:.4f}")
+        elif account.gold_available_g > 0:
+            # 退出条件：比较同数量继续持有的预计净变现与立即卖出净收入，避免对已入场头寸重复扣减买入手续费与点差
+            hold_vs_sell_return = self._calculator.round_trip_to_hold_return(
+                primary_pred.expected_net_return,
+                quote.ask_price,
+                quote.bid_price,
+            )
+            if hold_vs_sell_return < self._exit_th:
+                action = DecisionAction.SELL
+                delta_g = -account.gold_available_g
+                target_inv = account.gold_total_g + delta_g
+                reasons.append(f"EXIT_DUE_TO_NEGATIVE_HOLD_OUTLOOK_{hold_vs_sell_return:.4f}")
+            else:
+                action = DecisionAction.HOLD
+                reasons.append("NO_SIGNIFICANT_EDGE")
         else:
             action = DecisionAction.HOLD
             reasons.append("NO_SIGNIFICANT_EDGE")

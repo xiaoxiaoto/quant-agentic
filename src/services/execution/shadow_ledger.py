@@ -428,6 +428,19 @@ class ShadowLedger:
             total = self._cash_available + self._cash_frozen + gold_value
             return float(self._round_cash(total))
 
+    def get_net_realizable_equity(self, current_bid_price: float) -> float:
+        """计算当前账户统一净变现权益（可用与冻结现金 + 持仓按当前买价扣除卖出费后的净收入）。"""
+        if not isfinite(current_bid_price) or current_bid_price < 0:
+            raise ValueError("重估价格必须为非负有限数")
+        with self._lock:
+            self.mark_to_market(current_bid_price)
+            bid_dec = Decimal(str(current_bid_price))
+            f_rate = Decimal(str(self._fee_rule.sell_fee_rate))
+            gross = self._round_cash(self._gold_total_g * bid_dec)
+            est_exit_fee = self._round_cash(self._gold_total_g * bid_dec * f_rate)
+            exit_net = gross - est_exit_fee
+            return float(self._round_cash(self._cash_available + self._cash_frozen + exit_net))
+
     def get_order_history(self, *, offset: int = 0, limit: int | None = None) -> list[OrderEvent]:
         """获取所有历史订单流水事件副本，支持分页。"""
         with self._lock:

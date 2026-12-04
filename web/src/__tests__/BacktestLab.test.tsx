@@ -1,4 +1,4 @@
-import { act, cleanup, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BacktestSummary } from "../api/types";
 import { BacktestLab } from "../components/BacktestLab";
@@ -93,6 +93,47 @@ afterEach(() => {
 });
 
 describe("BacktestLab", () => {
+  it("校验起止时区与顺序，并将全部回测参数交给运行入口", () => {
+    const onRunBacktest = vi.fn();
+    render(<BacktestLab busyAction={null} result={null} onRunBacktest={onRunBacktest} view="parameters" />);
+    const start = screen.getByLabelText("开始时间（带时区）");
+    const end = screen.getByLabelText("结束时间（带时区）");
+    const run = screen.getByRole("button", { name: "运行回测" });
+    fireEvent.change(start, { target: { value: "2026-01-02T10:00:00" } });
+    fireEvent.click(run);
+    expect(screen.getByRole("alert").textContent).toContain("须包含时区");
+
+    fireEvent.change(start, { target: { value: "2026-01-02T10:00:00+08:00" } });
+    fireEvent.change(end, { target: { value: "2026-01-02T01:00:00Z" } });
+    fireEvent.click(run);
+    expect(screen.getByRole("alert").textContent).toContain("不得晚于结束时间");
+    expect(onRunBacktest).not.toHaveBeenCalled();
+
+    fireEvent.change(end, { target: { value: "2026-01-02T03:00:00Z" } });
+    fireEvent.change(screen.getByLabelText("行情品种编码"), { target: { value: "CMBC-JCJ" } });
+    fireEvent.change(screen.getByLabelText("离线行情 JSONL 文件"), { target: { value: "quotes/sample.jsonl" } });
+    fireEvent.change(screen.getByLabelText("模型产物目录"), { target: { value: "models/test" } });
+    fireEvent.change(screen.getByLabelText("开仓净收益门槛"), { target: { value: "-0.001" } });
+    fireEvent.click(screen.getByLabelText("允许跨标的或跨来源"));
+    fireEvent.click(screen.getByLabelText("启用收益置信下界闸门"));
+    fireEvent.click(screen.getByLabelText("启用实时新闻风控"));
+    fireEvent.click(run);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(onRunBacktest).toHaveBeenCalledWith({
+      product_code: "CMBC-JCJ",
+      start_time: "2026-01-02T10:00:00+08:00",
+      end_time: "2026-01-02T03:00:00Z",
+      quotes_file: "quotes/sample.jsonl",
+      model_dir: "models/test",
+      initial_cash: 100000,
+      trade_grams: 2,
+      dca_step_interval: 5,
+      edge_threshold: -0.001,
+      allow_cross_source: true,
+      use_lcb_gate: false,
+      apply_news_risk: true,
+    });
+  });
   it("开启柱状图 autoSize 并为容器保留显式高度，避免隐藏状态下 window resize 将宽度置为 0", () => {
     const { unmount } = render(
       <BacktestLab busyAction={null} result={MOCK_RESULT} onRunBacktest={vi.fn()} />

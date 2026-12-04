@@ -36,7 +36,7 @@ def _seed_oscillating_quotes(runtime: RuntimeDependencies, count: int = 160) -> 
     base = datetime(2026, 1, 1, 0, 0, tzinfo=UTC)
     for i in range(count):
         ts = base + timedelta(hours=i)
-        mid = 600.0 + 18.0 * math.sin(i / 6.0) + 0.08 * i
+        mid = 600.0 + 22.0 * math.sin(i / 6.0) + 0.08 * i
         runtime.quotes.save_quote(
             QuoteRaw(
                 quote_id=f"q_train_{i:04d}",
@@ -589,3 +589,47 @@ def test_training_pipeline_uses_injected_default_product_code(tmp_path: Path) ->
         assert body["sample_counts"]["1h"] == len(samples)
     finally:
         app.state.runtime = None
+
+
+def test_training_pipeline_rfq_slippage_delay_calendar_and_stats(tmp_path: Path) -> None:
+    """验证训练样本构建复用 RFQ 延迟/滑点/账本舍入并统计日历与过期剔除原因。"""
+    runtime = _runtime(tmp_path)
+    # 使用覆盖工作日交易时段的小时报价（2026-01-05 周一 01:00 UTC = 09:00 BJT 起）
+    base = datetime(2026, 1, 5, 1, 0, tzinfo=UTC)
+    for i in range(40):
+        ts = base + timedelta(hours=i)
+        mid = 605.0 + 10.0 * math.sin(i / 2.0)
+        runtime.quotes.save_quote(
+            QuoteRaw(
+                quote_id=f"q_rfq_{i:04d}",
+                source_id="bank_hist",
+                product_code="GOLD_ACCUMULATION",
+                bid_price=round(mid - 0.2, 4),
+                ask_price=round(mid + 0.2, 4),
+                quote_at=ts,
+                received_at=ts,
+                available_at=ts,
+                is_tradable=i != 15,
+                quality_state=DataQualityState.NORMAL,
+            )
+        )
+
+    samples, source_mode, _ = runtime.training_pipeline.build_samples(
+        product_code="GOLD_ACCUMULATION",
+        horizons=[HoldingPeriod.H1],
+        execution_delay_seconds=0.0,
+        standard_trade_grams=2.0,
+        enforce_session_calendar=True,
+    )
+    assert source_mode == "quotes"
+    assert len(samples) > 0
+    stats = runtime.training_pipeline.last_sample_build_stats
+    assert stats["standard_trade_grams"] == 2.0
+    assert stats["enforce_session_calendar"] is True
+    rejected = stats["rejected_by_reason"]
+    assert isinstance(rejected, dict)
+    assert rejected.get("ENTRY_QUOTE_NOT_TRADABLE", 0) >= 1
+    for item in samples:
+        assert item.label_end_at > item.features.as_of
+        assert runtime.calendar.is_trading_time(item.features.as_of)
+        assert runtime.calendar.is_trading_time(item.label_end_at)

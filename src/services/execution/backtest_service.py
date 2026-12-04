@@ -360,6 +360,7 @@ class BacktestService:
             apply_news_risk=False if apply_news_risk is None else apply_news_risk,
         )
 
+        basis_series = self._training_pipeline.get_basis_series() if self._training_pipeline is not None else None
         runner = ShadowRunner(
             initial_cash=initial_cash,
             feature_engine=feature_engine,
@@ -369,6 +370,7 @@ class BacktestService:
             rfq_engine=RFQExecutionEngine(fee_rule=self._fee_rule),
             fee_rule=self._fee_rule,
             execution_delay_seconds=self._execution_delay_seconds,
+            basis_series=basis_series,
         )
         shadow_report = runner.run_shadow_simulation(
             quotes=quotes,

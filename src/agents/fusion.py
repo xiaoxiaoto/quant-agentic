@@ -159,6 +159,31 @@ class FusionModelAgent:
     def _to_utc(dt: datetime) -> datetime:
         return dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
+    def _validate_inference_time(
+        self,
+        horizon: HoldingPeriod,
+        as_of: datetime | None,
+        *,
+        strict_calibration_gate: bool | None,
+    ) -> None:
+        """严格推理路径下校验预测时刻晚于对应期限的校准标签成熟边界。"""
+        enforce = (
+            strict_calibration_gate
+            if strict_calibration_gate is not None
+            else self._manifest.get("calibrated_until_source") == "label_maturity"
+        )
+        if not enforce or as_of is None:
+            return
+        if as_of.utcoffset() is None:
+            raise ValueError("推理时间必须携带时区信息")
+        _, _, entry = self._models[horizon]
+        raw_cal = entry.get("calibrated_until") or self._manifest.get("calibrated_until")
+        if not raw_cal:
+            return
+        cal_until = self._to_utc(datetime.fromisoformat(str(raw_cal)))
+        if self._to_utc(as_of) <= cal_until:
+            raise ValueError("推理时间必须晚于模型校准标签结束时间")
+
     @classmethod
     def train_and_export(
         cls,
@@ -223,8 +248,12 @@ class FusionModelAgent:
                         f"（剩余 {len(keep_indices)} 条）"
                     )
                 x_train, y_train = x[keep_indices], y[keep_indices]
+                horizon_trained_until = max(cls._to_utc(label_available_times[idx]) for idx in keep_indices)
+                horizon_cal_until = max(cls._to_utc(t) for t in label_available_times[split_idx:])
             else:
                 x_train, y_train = x[:split_idx], y[:split_idx]
+                horizon_trained_until = None
+                horizon_cal_until = None
             x_cal, y_cal = x[split_idx:], y[split_idx:]
             x_train_drop = cls._apply_feature_group_dropout(
                 x_train, feat_list, dropout_rate=group_dropout_rate, seed=seed
@@ -305,9 +334,25 @@ class FusionModelAgent:
                 "purged_train_samples": int(purged_count),
                 "cal_samples": int(len(y_cal)),
                 "confidence_level": confidence_level,
+                "trained_until": horizon_trained_until.isoformat() if horizon_trained_until else None,
+                "calibrated_until": horizon_cal_until.isoformat() if horizon_cal_until else None,
             }
 
         now_utc = datetime.now(UTC)
+        maturity_boundaries = [
+            datetime.fromisoformat(str(meta["calibrated_until"]))
+            for meta in horizons_meta.values()
+            if meta.get("calibrated_until")
+        ]
+        if maturity_boundaries:
+            resolved_calibrated_until = max(maturity_boundaries)
+            cal_source = "label_maturity"
+        elif calibrated_until is not None:
+            resolved_calibrated_until = cls._to_utc(calibrated_until)
+            cal_source = "explicit"
+        else:
+            resolved_calibrated_until = now_utc
+            cal_source = "wall_clock_fallback"
         manifest: dict[str, Any] = {
             "version": cls._VERSION,
             "family": "fusion_lgb",
@@ -316,8 +361,9 @@ class FusionModelAgent:
             "features": feat_list,
             "parent_model_ids": list(parent_model_ids),
             "group_dropout_rate": group_dropout_rate,
-            "data_cutoff_at": data_cutoff_at.astimezone(UTC).isoformat() if data_cutoff_at else None,
-            "calibrated_until": (calibrated_until or now_utc).astimezone(UTC).isoformat(),
+            "data_cutoff_at": cls._to_utc(data_cutoff_at).isoformat() if data_cutoff_at else None,
+            "calibrated_until": resolved_calibrated_until.isoformat(),
+            "calibrated_until_source": cal_source,
             "horizons": horizons_meta,
         }
         if extra_metadata:
@@ -341,10 +387,14 @@ class FusionModelAgent:
         self,
         factors: Mapping[str, float | None],
         horizon: HoldingPeriod,
+        *,
+        as_of: datetime | None = None,
+        strict_calibration_gate: bool | None = None,
     ) -> ModelPrediction:
         """基于统一因子字典执行融合净收益推理，自动容错缺失底座特征。"""
         if horizon not in self._models:
             raise ValueError(f"融合模型未训练 {horizon.value} 持有期")
+        self._validate_inference_time(horizon, as_of, strict_calibration_gate=strict_calibration_gate)
         reg, clf, entry = self._models[horizon]
         vec = self._vectorize(factors)
         lgb_threads = 1 if sys.platform == "darwin" else 2
@@ -382,7 +432,13 @@ class FusionModelAgent:
         """直接消费 FactorSnapshot 执行融合推理。"""
         return self.predict_from_factors(snapshot.factors, snapshot.horizon)
 
-    def predict(self, features: FeatureSet, horizon: HoldingPeriod) -> ModelPrediction:
+    def predict(
+        self,
+        features: FeatureSet,
+        horizon: HoldingPeriod,
+        *,
+        strict_calibration_gate: bool | None = None,
+    ) -> ModelPrediction:
         """实现 NetReturnModelProtocol：优先读取与融合实验共享构建的 fusion_factors，缺失底座因子按 NaN 降级。"""
         factors: dict[str, float | None] = {}
         for name in FeatureSet.model_fields:
@@ -393,7 +449,12 @@ class FusionModelAgent:
         if features.fusion_factors:
             for key, val in features.fusion_factors.items():
                 factors[key] = None if val is None else float(val)
-        return self.predict_from_factors(factors, horizon)
+        return self.predict_from_factors(
+            factors,
+            horizon,
+            as_of=features.as_of,
+            strict_calibration_gate=strict_calibration_gate,
+        )
 
     def get_model_info(self) -> dict[str, Any]:
         """返回融合模型元信息、底座血缘与校准摘要。"""

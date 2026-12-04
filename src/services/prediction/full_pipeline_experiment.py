@@ -572,36 +572,41 @@ class FullPipelineExperimentService:
                 )
             )
 
-        # Stage A (续): 构建严格扣费净收益标签，分别记录因子可用时刻与标签成熟时刻
+        # Stage A (续): 与研究模式共用开盘价口径构建扣费净收益标签，对已验证来源强制开盘白名单
+        strict_open_time = bars[0].source in FullPipelineEvaluator._VERIFIED_OPEN_TIME_SOURCES
         feature_names = sorted(base_feats[train_start_idx].keys())
-        samples_by_horizon: dict[HoldingPeriod, tuple[list[list[float]], list[float]]] = {}
-        timestamps_by_horizon: dict[HoldingPeriod, tuple[list[datetime], list[datetime]]] = {}
+        fit_cutoff_avail = FullPipelineEvaluator.bar_available_at_utc(bars[split_idx - 1])
+        np_samples_by_horizon, timestamps_by_horizon, _label_rejections = (
+            FullPipelineEvaluator.build_open_aligned_horizon_samples(
+                bars=bars,
+                base_feats=base_feats,
+                feature_names=feature_names,
+                horizons=request.horizons,
+                kline_interval=request.kline_interval,
+                spread_pct=request.spread_pct,
+                cost_calc=cost_calc,
+                train_start_idx=train_start_idx,
+                fit_end=split_idx,
+                fit_cutoff_avail=fit_cutoff_avail,
+                min_samples=12,
+                strict_min_samples=False,
+                strict_open_time=strict_open_time,
+            )
+        )
+        samples_by_horizon: dict[HoldingPeriod, tuple[list[list[float]], list[float]]] = {
+            horizon: (x_arr.tolist(), y_arr.tolist()) for horizon, (x_arr, y_arr) in np_samples_by_horizon.items()
+        }
         oof_snapshots: list[FactorSnapshot] = []
-        half_spread = request.spread_pct / 2.0
-
-        for horizon in request.horizons:
+        for horizon, (x_list, y_list) in samples_by_horizon.items():
+            sample_times, label_avail_times = timestamps_by_horizon[horizon]
             step = FullPipelineEvaluator.horizon_steps(horizon, request.kline_interval)
-            x_list: list[list[float]] = []
-            y_list: list[float] = []
-            sample_times: list[datetime] = []
-            label_avail_times: list[datetime] = []
-            for idx in range(train_start_idx, split_idx - step):
-                entry_avail = FullPipelineEvaluator.bar_available_at_utc(bars[idx])
-                exit_avail = FullPipelineEvaluator.bar_available_at_utc(bars[idx + step])
-                entry_ask = bars[idx].close_price * (1.0 + half_spread)
-                exit_bid = bars[idx + step].close_price * (1.0 - half_spread)
-                net_ret = cost_calc.net_return(entry_ask=entry_ask, exit_bid=exit_bid)
-                row_vals = [
-                    float("nan") if base_feats[idx][name] is None else float(base_feats[idx][name] or 0.0)
-                    for name in feature_names
-                ]
-                x_list.append(row_vals)
-                y_list.append(net_ret)
-                sample_times.append(entry_avail)
-                label_avail_times.append(exit_avail)
-                bar_ts = FullPipelineEvaluator.bar_time_utc(bars[idx])
+            for idx_offset, (net_ret, entry_avail, exit_avail) in enumerate(
+                zip(y_list, sample_times, label_avail_times, strict=True)
+            ):
+                src_idx = min(split_idx - step - 1, train_start_idx + idx_offset)
+                bar_ts = FullPipelineEvaluator.bar_time_utc(bars[src_idx])
                 clean_factors: dict[str, float | None] = {
-                    k: (None if v is None else float(v)) for k, v in base_feats[idx].items()
+                    k: (None if v is None else float(v)) for k, v in base_feats[src_idx].items()
                 }
                 oof_snapshots.append(
                     FactorSnapshot(
@@ -613,13 +618,10 @@ class FullPipelineExperimentService:
                         model_version=run_id,
                         is_oof=True,
                         factors=clean_factors,
-                        label_net_return=round(net_ret, 6),
+                        label_net_return=round(float(net_ret), 6),
                         label_available_at=exit_avail,
                     )
                 )
-            if len(y_list) >= 12:
-                samples_by_horizon[horizon] = (x_list, y_list)
-                timestamps_by_horizon[horizon] = (sample_times, label_avail_times)
 
         if not samples_by_horizon:
             raise ValueError("有效训练样本不足（每个持有期至少需要 12 条已到期扣费净收益样本）")
@@ -657,7 +659,13 @@ class FullPipelineExperimentService:
         for key in list(degraded_input.keys()):
             if key.startswith("timesfm_"):
                 degraded_input[key] = None
-        degraded_pred = fusion_agent.predict_from_factors(degraded_input, primary_h)
+        test_start_avail = FullPipelineEvaluator.bar_available_at_utc(bars[test_start])
+        degraded_pred = fusion_agent.predict_from_factors(
+            degraded_input,
+            primary_h,
+            as_of=test_start_avail,
+            strict_calibration_gate=True,
+        )
         degradation_ok = (
             math.isfinite(degraded_pred.expected_net_return) and "DEGRADED_TIMESFM" in degraded_pred.feature_importance
         )
@@ -678,7 +686,15 @@ class FullPipelineExperimentService:
         effective_horizons = list(samples_by_horizon.keys())
         effective_req = request.model_copy(update={"kline_product": kline_product, "horizons": effective_horizons})
         predictions_by_offset: list[dict[HoldingPeriod, ModelPrediction]] = [
-            {h: fusion_agent.predict_from_factors(base_feats[test_start + offset], h) for h in effective_horizons}
+            {
+                h: fusion_agent.predict_from_factors(
+                    base_feats[test_start + offset],
+                    h,
+                    as_of=FullPipelineEvaluator.bar_available_at_utc(bars[test_start + offset]),
+                    strict_calibration_gate=True,
+                )
+                for h in effective_horizons
+            }
             for offset in range(test_len)
         ]
         ablation_rows = FullPipelineEvaluator.evaluate_ablation_signals(
@@ -690,7 +706,7 @@ class FullPipelineExperimentService:
             fee_rule=fee_rule,
             test_start=test_start,
             test_end=len(bars),
-            strict_open_time=False,
+            strict_open_time=strict_open_time,
         )
         for row in ablation_rows:
             self._registry_repo.record_experiment(
@@ -738,7 +754,7 @@ class FullPipelineExperimentService:
                 )
             )
 
-        data_hash = FullPipelineEvaluator.compute_bars_hash(bars)
+        data_hash = FullPipelineEvaluator.compute_bars_hash(bars, include_exec_open_time=strict_open_time)
         factor_coverage = FullPipelineEvaluator.compute_factor_coverage(base_feats[test_start:])
         return FullPipelineExperimentReport(
             run_id=run_id,
@@ -746,9 +762,11 @@ class FullPipelineExperimentService:
             instrument_id=request.instrument_id,
             kline_product=kline_product,
             kline_interval=request.kline_interval,
-            kline_source=request.kline_source,
+            kline_source=request.kline_source or (bars[0].source if bars else None),
             as_of=request.as_of,
             data_hash=data_hash,
+            buy_fee_rate=fee_rule.buy_fee_rate,
+            sell_fee_rate=fee_rule.sell_fee_rate,
             total_bars=len(bars),
             train_bars=split_idx,
             test_bars=test_len,

@@ -56,12 +56,12 @@ class FullPipelineSearchService:
         (120, 0.03),
         (80, 0.06),
     )
-    _LAMBDA_DOWNSIDE_VALUES: ClassVar[tuple[float, ...]] = (0.5, 1.0)
-    _LAMBDA_UNCERTAINTY_VALUES: ClassVar[tuple[float, ...]] = (0.5, 1.0)
-    _ENTRY_THRESHOLD_VALUES: ClassVar[tuple[float, ...]] = (0.0, 0.001)
-    _EXIT_THRESHOLD_VALUES: ClassVar[tuple[float, ...]] = (-0.0025, -0.004)
+    _LAMBDA_DOWNSIDE_VALUES: ClassVar[tuple[float, ...]] = (0.0, 0.1, 0.25, 0.5)
+    _LAMBDA_UNCERTAINTY_VALUES: ClassVar[tuple[float, ...]] = (0.0, 0.1, 0.25, 0.5)
+    _ENTRY_THRESHOLD_VALUES: ClassVar[tuple[float, ...]] = (0.0, 0.0005, 0.001)
+    _EXIT_THRESHOLD_VALUES: ClassVar[tuple[float, ...]] = (-0.001, -0.0025, -0.004)
     _HMM_SWITCH_VALUES: ClassVar[tuple[float, ...]] = (0.35, 0.50)
-    _HMM_PENALTY_VALUES: ClassVar[tuple[float, ...]] = (0.002, 0.001)
+    _HMM_PENALTY_VALUES: ClassVar[tuple[float, ...]] = (0.0, 0.0005, 0.001, 0.002)
     _COOLDOWN_VALUES: ClassVar[tuple[float, ...]] = (0.0, 86400.0, 259200.0)
     _POSITION_VALUES: ClassVar[tuple[float, ...]] = (0.25, 0.40, 0.50)
     _EXPOSURE_VALUES: ClassVar[tuple[float, ...]] = (0.45, 0.60)
@@ -683,6 +683,8 @@ class FullPipelineSearchService:
         # 阶段 3：多周期仲裁与进出场信号参数
         anchor_3 = _current_anchor()
         stage3_proposals: list[FullPipelineExperimentRequest] = [
+            anchor_3.model_copy(update={"lambda_downside": 0.0, "lambda_uncertainty": 0.0, "hmm_entry_penalty": 0.0}),
+            anchor_3.model_copy(update={"lambda_downside": 0.1, "lambda_uncertainty": 0.1, "hmm_entry_penalty": 0.0}),
             *(anchor_3.model_copy(update={"lambda_downside": val}) for val in self._LAMBDA_DOWNSIDE_VALUES),
             *(anchor_3.model_copy(update={"lambda_uncertainty": val}) for val in self._LAMBDA_UNCERTAINTY_VALUES),
             *(anchor_3.model_copy(update={"entry_threshold": val}) for val in self._ENTRY_THRESHOLD_VALUES),
@@ -690,10 +692,10 @@ class FullPipelineSearchService:
         ]
         if anchor_3.enable_hmm:
             stage3_proposals.extend(
-                anchor_3.model_copy(update={"hmm_switch_prob_threshold": val}) for val in self._HMM_SWITCH_VALUES
+                anchor_3.model_copy(update={"hmm_entry_penalty": val}) for val in self._HMM_PENALTY_VALUES
             )
             stage3_proposals.extend(
-                anchor_3.model_copy(update={"hmm_entry_penalty": val}) for val in self._HMM_PENALTY_VALUES
+                anchor_3.model_copy(update={"hmm_switch_prob_threshold": val}) for val in self._HMM_SWITCH_VALUES
             )
         _eval_batch("stage3_arbitration_signal", stage3_proposals)
 

@@ -21,6 +21,7 @@ wheels/
 
 # Local data lake / storage
 data/
+.workflow-tasks/
 
 # Web frontend
 web/node_modules/

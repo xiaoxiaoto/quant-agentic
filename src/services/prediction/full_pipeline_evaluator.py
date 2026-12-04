@@ -169,43 +169,20 @@ class FullPipelineEvaluator:
 
         feature_names = sorted(base_feats[train_start_idx].keys())
         cost_calc = CostCalculator(fee_rule)
-        half_spread = request.spread_pct / 2.0
         fit_cutoff_avail = cls.bar_available_at_utc(window_bars[fit_end - 1])
-        samples_by_horizon: dict[HoldingPeriod, tuple[NDArray[np.float64], NDArray[np.float64]]] = {}
-        timestamps_by_horizon: dict[HoldingPeriod, tuple[list[datetime], list[datetime]]] = {}
-
-        for horizon in request.horizons:
-            step = cls.horizon_steps(horizon, request.kline_interval)
-            x_list: list[list[float]] = []
-            y_list: list[float] = []
-            sample_times: list[datetime] = []
-            label_avail_times: list[datetime] = []
-            for idx in range(train_start_idx, fit_end - step):
-                entry_avail = cls.bar_available_at_utc(window_bars[idx])
-                exit_avail = cls.bar_available_at_utc(window_bars[idx + step])
-                if exit_avail > fit_cutoff_avail:
-                    continue
-                entry_ask = window_bars[idx].close_price * (1.0 + half_spread)
-                exit_bid = window_bars[idx + step].close_price * (1.0 - half_spread)
-                net_ret = cost_calc.net_return(entry_ask=entry_ask, exit_bid=exit_bid)
-                row_vals = [
-                    float("nan") if base_feats[idx][name] is None else float(base_feats[idx][name] or 0.0)
-                    for name in feature_names
-                ]
-                x_list.append(row_vals)
-                y_list.append(net_ret)
-                sample_times.append(entry_avail)
-                label_avail_times.append(exit_avail)
-            if len(y_list) < 12:
-                raise ValueError(
-                    f"持有期 {horizon.value} 在训练折 [0, {fit_end}) 内的有效成熟样本"
-                    f"仅 {len(y_list)} 条（至少需要 12 条）"
-                )
-            samples_by_horizon[horizon] = (
-                np.asarray(x_list, dtype=np.float64),
-                np.asarray(y_list, dtype=np.float64),
-            )
-            timestamps_by_horizon[horizon] = (sample_times, label_avail_times)
+        samples_by_horizon, timestamps_by_horizon, _ = cls.build_open_aligned_horizon_samples(
+            bars=window_bars,
+            base_feats=base_feats,
+            feature_names=feature_names,
+            horizons=request.horizons,
+            kline_interval=request.kline_interval,
+            spread_pct=request.spread_pct,
+            cost_calc=cost_calc,
+            train_start_idx=train_start_idx,
+            fit_end=fit_end,
+            fit_cutoff_avail=fit_cutoff_avail,
+            min_samples=12,
+        )
 
         with tempfile.TemporaryDirectory(prefix="fusion_eval_") as tmp_dir:
             artifact_dir, _ = FusionModelAgent.train_and_export(
@@ -228,7 +205,13 @@ class FullPipelineEvaluator:
             for key in list(degraded_input.keys()):
                 if key.startswith("timesfm_"):
                     degraded_input[key] = None
-            degraded_pred = fusion_agent.predict_from_factors(degraded_input, primary_h)
+            test_start_avail = cls.bar_available_at_utc(window_bars[test_start])
+            degraded_pred = fusion_agent.predict_from_factors(
+                degraded_input,
+                primary_h,
+                as_of=test_start_avail,
+                strict_calibration_gate=True,
+            )
             degradation_ok = (
                 math.isfinite(degraded_pred.expected_net_return)
                 and "DEGRADED_TIMESFM" in degraded_pred.feature_importance
@@ -236,7 +219,18 @@ class FullPipelineEvaluator:
             predictions_by_offset: list[dict[HoldingPeriod, ModelPrediction]] = []
             for idx in range(test_start, test_end):
                 feats = base_feats[idx]
-                predictions_by_offset.append({h: fusion_agent.predict_from_factors(feats, h) for h in request.horizons})
+                pred_as_of = cls.bar_available_at_utc(window_bars[idx])
+                predictions_by_offset.append(
+                    {
+                        h: fusion_agent.predict_from_factors(
+                            feats,
+                            h,
+                            as_of=pred_as_of,
+                            strict_calibration_gate=True,
+                        )
+                        for h in request.horizons
+                    }
+                )
 
         coverage = cls.compute_factor_coverage(base_feats[test_start:test_end])
         return FoldPredictionCacheEntry(
@@ -246,6 +240,99 @@ class FullPipelineEvaluator:
             degradation_ok=degradation_ok,
             factor_coverage=coverage,
         )
+
+    @classmethod
+    def build_open_aligned_horizon_samples(
+        cls,
+        *,
+        bars: Sequence[KLineBar],
+        base_feats: Sequence[dict[str, float | None]],
+        feature_names: Sequence[str],
+        horizons: Sequence[HoldingPeriod],
+        kline_interval: str,
+        spread_pct: float,
+        cost_calc: CostCalculator,
+        train_start_idx: int,
+        fit_end: int,
+        fit_cutoff_avail: datetime,
+        min_samples: int = 12,
+        strict_min_samples: bool = True,
+        strict_open_time: bool = True,
+    ) -> tuple[
+        dict[HoldingPeriod, tuple[NDArray[np.float64], NDArray[np.float64]]],
+        dict[HoldingPeriod, tuple[list[datetime], list[datetime]]],
+        dict[str, int],
+    ]:
+        """按严格晚于信号可见时刻的下一可执行开盘价构建对齐标签，并记录剔除统计。"""
+        half_spread = spread_pct / 2.0
+        trade_dates = cls.observed_trade_dates(bars[:fit_end])
+        samples_by_horizon: dict[HoldingPeriod, tuple[NDArray[np.float64], NDArray[np.float64]]] = {}
+        timestamps_by_horizon: dict[HoldingPeriod, tuple[list[datetime], list[datetime]]] = {}
+        rejections: dict[str, int] = {}
+
+        for horizon in horizons:
+            step = cls.horizon_steps(horizon, kline_interval)
+            x_list: list[list[float]] = []
+            y_list: list[float] = []
+            sample_times: list[datetime] = []
+            label_avail_times: list[datetime] = []
+            for idx in range(train_start_idx, fit_end - step):
+                sig_avail = cls.bar_available_at_utc(bars[idx])
+                entry_idx = cls.find_next_executable_bar(
+                    bars,
+                    idx,
+                    sig_avail,
+                    end_idx=fit_end,
+                    strict_open_time=strict_open_time,
+                    observed_trade_dates=trade_dates,
+                )
+                if entry_idx is None:
+                    rejections["NO_EXECUTABLE_ENTRY_BAR"] = rejections.get("NO_EXECUTABLE_ENTRY_BAR", 0) + 1
+                    continue
+                exit_idx = entry_idx + step
+                if exit_idx >= fit_end:
+                    rejections["EXIT_BEYOND_FIT_CUTOFF"] = rejections.get("EXIT_BEYOND_FIT_CUTOFF", 0) + 1
+                    continue
+                exit_open_ts = (
+                    cls.bar_executable_open_time_utc(bars[exit_idx], observed_trade_dates=trade_dates)
+                    if strict_open_time
+                    else cls.bar_time_utc(bars[exit_idx])
+                )
+                exit_bar_avail = cls.bar_available_at_utc(bars[exit_idx])
+                label_mature_at = max(exit_open_ts, exit_bar_avail)
+                if label_mature_at > fit_cutoff_avail:
+                    rejections["LABEL_IMMATURE_AT_FIT_CUTOFF"] = rejections.get("LABEL_IMMATURE_AT_FIT_CUTOFF", 0) + 1
+                    continue
+                entry_ask = bars[entry_idx].open_price * (1.0 + half_spread)
+                exit_bid = bars[exit_idx].open_price * (1.0 - half_spread)
+                if entry_ask <= 0.0 or exit_bid <= 0.0:
+                    rejections["INVALID_PROXY_OPEN_PRICE"] = rejections.get("INVALID_PROXY_OPEN_PRICE", 0) + 1
+                    continue
+                net_ret = cost_calc.net_return(entry_ask=entry_ask, exit_bid=exit_bid)
+                if not math.isfinite(net_ret) or net_ret <= -1.0:
+                    rejections["INVALID_NET_RETURN"] = rejections.get("INVALID_NET_RETURN", 0) + 1
+                    continue
+                row_vals = [
+                    float("nan") if base_feats[idx][name] is None else float(base_feats[idx][name] or 0.0)
+                    for name in feature_names
+                ]
+                x_list.append(row_vals)
+                y_list.append(net_ret)
+                sample_times.append(sig_avail)
+                label_avail_times.append(label_mature_at)
+            if len(y_list) < min_samples:
+                if strict_min_samples:
+                    raise ValueError(
+                        f"持有期 {horizon.value} 在训练折 [0, {fit_end}) 内的有效成熟样本"
+                        f"仅 {len(y_list)} 条（至少需要 {min_samples} 条）"
+                    )
+                continue
+            samples_by_horizon[horizon] = (
+                np.asarray(x_list, dtype=np.float64),
+                np.asarray(y_list, dtype=np.float64),
+            )
+            timestamps_by_horizon[horizon] = (sample_times, label_avail_times)
+        return samples_by_horizon, timestamps_by_horizon, rejections
 
     @classmethod
     def resolve_kline_product(cls, instrument_id: str, kline_product: str | None) -> str:
@@ -670,7 +757,7 @@ class FullPipelineEvaluator:
         # 期末按最后收盘买价估值（若持仓则计入退出费用）
         last_bar = bars[window_end - 1]
         last_bid = last_bar.close_price * (1.0 - half_spread)
-        final_equity = cash + grams * last_bid * (1.0 - fee_rule.sell_fee_rate)
+        final_equity = cost_calc.net_realizable_equity(cash, 0.0, grams, last_bid)
         if not equity_curve:
             equity_curve = [final_equity]
         else:
@@ -725,6 +812,8 @@ class FullPipelineEvaluator:
         sig_e09: list[int] = []
         sig_e11: list[int] = []
 
+        cost_calc = CostCalculator(fee_rule)
+        half_spread = request.spread_pct / 2.0
         for offset in range(test_len):
             idx = test_start + offset
             f = base_feats[idx]
@@ -735,20 +824,24 @@ class FullPipelineEvaluator:
             sig_e01.append(1 if ret_3d > round_trip_cost else (-1 if ret_1d < -0.004 else 0))
 
             preds = predictions_by_offset[offset]
+            ref_close = bars[idx].close_price
+            ref_ask = ref_close * (1.0 + half_spread)
+            ref_bid = ref_close * (1.0 - half_spread)
             # E06 保持固定默认仲裁与开平仓阈值作为对照
             _, best_pred_e06, score_e06 = multi_window.arbitrate_candidates(
                 preds,
                 lambda_downside=0.5,
                 lambda_uncertainty=0.5,
             )
+            e06_hold_ret = cost_calc.round_trip_to_hold_return(best_pred_e06.expected_net_return, ref_ask, ref_bid)
             if best_pred_e06.expected_net_return > 0.0 and score_e06 > 0.0:
                 sig_e06.append(1)
-            elif best_pred_e06.expected_net_return < -0.003:
+            elif e06_hold_ret < -0.003:
                 sig_e06.append(-1)
             else:
                 sig_e06.append(0)
 
-            # 仅 E09 与 E11 共用可调仲裁与信号参数
+            # 仅 E09 与 E11 共用可调仲裁与信号参数，平仓比较持仓净值变化避免重复扣费
             _, best_pred_tuned, score_tuned = multi_window.arbitrate_candidates(
                 preds,
                 lambda_downside=request.lambda_downside,
@@ -760,10 +853,11 @@ class FullPipelineEvaluator:
                 if st.switch_prob > request.hmm_switch_prob_threshold or st.dominant_state == request.hmm_n_states - 1:
                     hmm_penalty = request.hmm_entry_penalty
             effective_entry = request.entry_threshold + hmm_penalty
+            tuned_hold_ret = cost_calc.round_trip_to_hold_return(best_pred_tuned.expected_net_return, ref_ask, ref_bid)
             sig_hmm = (
                 1
                 if (best_pred_tuned.expected_net_return > effective_entry and score_tuned > effective_entry)
-                else (-1 if best_pred_tuned.expected_net_return < request.exit_threshold else 0)
+                else (-1 if tuned_hold_ret < request.exit_threshold else 0)
             )
             sig_e09.append(sig_hmm)
             sig_e11.append(sig_hmm)
@@ -932,11 +1026,22 @@ class FullPipelineEvaluator:
             raise ValueError(f"验证窗口长度不足：仅 {test_end - test_start} 根 K 线（至少需要 2 根）")
 
         resolved_fee = fee_rule
+        product_cfg = self._products.get_product_config(request.instrument_id)
         if resolved_fee is None:
-            product_cfg = self._products.get_product_config(request.instrument_id)
             resolved_fee = product_cfg.fee_rule if product_cfg is not None else FeeRule()
 
+        snapshot_hash = self.compute_bars_hash(bars[:test_end], include_exec_open_time=False)
+        exec_policy = self.execution_time_policy_for(
+            request.kline_source or (bars[0].source if bars else ""),
+            request.kline_interval,
+        )
         cache_key = (
+            snapshot_hash,
+            request.instrument_id,
+            round(resolved_fee.buy_fee_rate, 8),
+            round(resolved_fee.sell_fee_rate, 8),
+            exec_policy,
+            "open_to_open_v2",
             fit_end,
             test_start,
             test_end,

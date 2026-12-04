@@ -50,6 +50,7 @@ from src.repositories.runtime_state import RuntimeStateRepository
 from src.repositories.timesfm_experiment import TimesFMExperimentRepository
 from src.services.decision.decision_engine import DecisionEngine
 from src.services.decision.position_state_machine import PositionStateMachine
+from src.services.decision.strategy_evaluation import StrategyEvaluationService
 from src.services.execution.backtest_service import BacktestService
 from src.services.execution.execution_adapter import ExecutionAdapter
 from src.services.execution.live_trading import LiveTradingService
@@ -230,6 +231,7 @@ class RuntimeDependencies:
             news_engine=self.news,
             hmm_agent=self.hmm,
         )
+        self.rfq = RFQExecutionEngine(fee_rule=fee_rule)
         self.training_pipeline = TrainingPipelineService(
             quotes=self.quotes,
             feature_engine=self.features,
@@ -237,6 +239,8 @@ class RuntimeDependencies:
             fee_rule=fee_rule,
             basis_reference_product=settings.basis_reference_product,
             default_product_code=settings.default_product_code,
+            calendar=self.calendar,
+            rfq_engine=self.rfq,
         )
         qlib_exporter = QlibDatasetBuilder(
             quotes=self.quotes,
@@ -383,7 +387,13 @@ class RuntimeDependencies:
             default_spread_pct=settings.live_reference_spread_pct,
         )
         self.reconciliation = ReconciliationService()
-        self.rfq = RFQExecutionEngine(fee_rule=fee_rule)
+        self.strategy_eval = StrategyEvaluationService(
+            feature_engine=self.features,
+            predictor=self.predictor,
+            decision_engine=self.decision,
+            risk_engine=self.risk,
+            portfolio_max_gold_exposure_pct=settings.portfolio_max_gold_exposure_pct,
+        )
         self.execution = ExecutionAdapter(ledger=self.ledger, is_live_enabled=False, state_store=self.state_store)
         self.paper_execution = ExecutionAdapter(
             ledger=self.paper_ledger,
@@ -421,6 +431,8 @@ class RuntimeDependencies:
             timesfm_enabled=settings.timesfm_enabled,
             timesfm_context_length=self.timesfm.context_length,
             portfolio_max_gold_exposure_pct=settings.portfolio_max_gold_exposure_pct,
+            state_store=self.state_store,
+            strategy_eval=self.strategy_eval,
         )
         self.live = LiveTradingService(
             quotes=self.quotes,

@@ -348,6 +348,11 @@ describe("ModelRegistryPanel", () => {
       expect(onNotify).toHaveBeenCalledWith("ok", expect.stringContaining("已回滚 CZBANK_GOLD"));
     });
 
+    const promoteCall = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/models/promote"));
+    const rollbackCall = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/models/rollback"));
+    expect(JSON.parse(String(promoteCall?.[1]?.body))).toEqual({ model_id: "fusion_czbank_v1" });
+    expect(JSON.parse(String(rollbackCall?.[1]?.body))).toEqual({ family: "fusion_lgb", instrument_id: "CZBANK_GOLD" });
+
     fireEvent.click(screen.getByRole("button", { name: "运行全流程实验" }));
     expect(await screen.findByText("完整主流程（融合 + HMM + 状态机 + 组合风控）")).toBeTruthy();
     expect(screen.getByText("+2.45%")).toBeTruthy();
@@ -361,10 +366,10 @@ describe("ModelRegistryPanel", () => {
     expect(await screen.findByText("内置默认研究参数")).toBeTruthy();
     expect(screen.getByLabelText("达标自动晋升 Champion")).toBeTruthy();
 
-    // 切换至 SGE_AU9999，自动预填推荐研究参数并隐藏自动晋升
+    // 切换至 SGE_AU9999，自动预填推荐研究参数并禁用自动晋升
     fireEvent.change(screen.getByLabelText("全流程实验标的"), { target: { value: "SGE_AU9999" } });
     expect(await screen.findByText("已配置验收推荐参数（严格研究模式）")).toBeTruthy();
-    expect(screen.queryByLabelText("达标自动晋升 Champion")).toBeNull();
+    expect((screen.getByLabelText("达标自动晋升 Champion") as HTMLInputElement).disabled).toBe(true);
     expect((screen.getByLabelText("融合迭代轮数") as HTMLInputElement).value).toBe("120");
     expect((screen.getByLabelText("冷却时长") as HTMLInputElement).value).toBe("259200");
 
@@ -372,6 +377,18 @@ describe("ModelRegistryPanel", () => {
     fireEvent.change(screen.getByLabelText("融合迭代轮数"), { target: { value: "40" } });
     fireEvent.change(screen.getByLabelText("下行惩罚系数"), { target: { value: "1.5" } });
     fireEvent.change(screen.getByLabelText("HMM 开仓惩罚"), { target: { value: "0.003" } });
+    fireEvent.change(screen.getByLabelText("模拟双边点差比例"), { target: { value: "0.0035" } });
+    fireEvent.change(screen.getByLabelText("因子组置空比例"), { target: { value: "0.22" } });
+    fireEvent.change(screen.getByLabelText("其他黄金敞口（元）"), { target: { value: "100" } });
+
+    const cutoff = screen.getByLabelText("快照截止时间（带时区）") as HTMLInputElement;
+    const presetCutoff = cutoff.value;
+    fireEvent.change(cutoff, { target: { value: "2026-01-01T00:00:00" } });
+    fireEvent.click(screen.getByRole("button", { name: "运行全流程实验" }));
+    expect(onNotify).toHaveBeenCalledWith("error", expect.stringContaining("须包含时区"));
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
+
+    fireEvent.change(cutoff, { target: { value: presetCutoff } });
     fireEvent.click(screen.getByRole("button", { name: "运行全流程实验" }));
     await waitFor(() => {
       const postCall = fetchMock.mock.calls.find(
@@ -387,6 +404,10 @@ describe("ModelRegistryPanel", () => {
       expect(sent.hmm_entry_penalty).toBe(0.003);
       expect(sent.cooldown_seconds).toBe(259200);
       expect(sent.auto_promote).toBe(false);
+      expect(sent.spread_pct).toBe(0.0035);
+      expect(sent.group_dropout_rate).toBe(0.22);
+      expect(sent.other_instruments_exposure_cny).toBe(100);
+      expect(sent.seed).toBe(42);
     });
     expect(await screen.findByText(/λ₁=1\.5/)).toBeTruthy();
     expect(screen.getByText(/hmmPenalty=0\.003/)).toBeTruthy();

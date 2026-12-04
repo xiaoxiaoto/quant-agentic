@@ -47,6 +47,25 @@ class ExecutionAdapter:
             self._kill_switch_active = saved_kill
             for inst in self._state_store.load_batch_instructions():
                 self._batch_instructions[inst.instruction_id] = inst
+        for order in self._ledger.get_order_history():
+            self._orders[order.client_order_id] = order.model_copy(deep=True)
+            if order.bank_order_id is not None:
+                self._id_mapping[order.bank_order_id] = order.client_order_id
+            if (
+                order.state == OrderState.FILLED
+                and order.filled_grams is not None
+                and order.execution_price is not None
+            ):
+                self._fills[order.client_order_id] = RFQFillResult(
+                    fill_id=f"restored_{order.client_order_id}",
+                    request_id=order.client_order_id,
+                    is_filled=True,
+                    filled_grams=order.filled_grams,
+                    filled_price=order.execution_price,
+                    fee_cny=float(order.fee or 0.0),
+                    slippage_cny=0.0,
+                    filled_at=order.bank_event_at or order.received_at,
+                )
 
     def _now(self) -> datetime:
         return datetime.now(UTC)

@@ -761,3 +761,48 @@ def test_registered_mode_preserves_source_compatibility_and_avoids_partial_write
     )
     assert report.evaluation_mode == "registered"
     assert len(report.registered_model_ids) == 2
+
+
+def test_fusion_agent_label_maturity_calibration_gate(tmp_path: Path) -> None:
+    """验证 FusionModelAgent 按标签成熟边界记录 calibrated_until 并严格拦截未越界推理。"""
+    from src.agents.fusion import FusionModelAgent
+
+    rng = np.random.default_rng(7)
+    n = 48
+    x = rng.normal(0.0, 1.0, size=(n, 3))
+    y = 0.01 * x[:, 0] - 0.005 * x[:, 1] + rng.normal(0.0, 0.002, size=n)
+    t0 = datetime(2026, 1, 1, 0, 0, tzinfo=UTC)
+    sample_times = [t0 + timedelta(days=i) for i in range(n)]
+    mature_times = [t0 + timedelta(days=i + 3) for i in range(n)]
+
+    model_dir = tmp_path / "fusion_cal"
+    FusionModelAgent.train_and_export(
+        output_dir=model_dir,
+        instrument_id="SGE_AU9999",
+        feature_names=["f0", "f1", "f2"],
+        samples_by_horizon={HoldingPeriod.D1: (x, y)},
+        sample_timestamps_by_horizon={HoldingPeriod.D1: (sample_times, mature_times)},
+        num_boost_round=10,
+    )
+    loaded = FusionModelAgent(model_dir, verify_checksum=True)
+    assert loaded._manifest.get("calibrated_until_source") == "label_maturity"
+    cal_str = loaded.get_model_info()["calibrated_until"]
+    assert isinstance(cal_str, str)
+    calibrated_until = datetime.fromisoformat(cal_str)
+    assert calibrated_until == mature_times[-1]
+
+    with pytest.raises(ValueError, match="推理时间必须晚于模型校准标签结束时间"):
+        loaded.predict_from_factors(
+            {"f0": 0.5, "f1": -0.2, "f2": 0.1},
+            HoldingPeriod.D1,
+            as_of=calibrated_until,
+            strict_calibration_gate=True,
+        )
+
+    ok_pred = loaded.predict_from_factors(
+        {"f0": 0.5, "f1": -0.2, "f2": 0.1},
+        HoldingPeriod.D1,
+        as_of=calibrated_until + timedelta(seconds=1),
+        strict_calibration_gate=True,
+    )
+    assert np.isfinite(ok_pred.expected_net_return)

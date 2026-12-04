@@ -2,6 +2,8 @@
 
 import os
 from tempfile import TemporaryDirectory
+os.environ["PYDANTIC_ENV_FILE"] = ""
+os.environ["ENV_FILE"] = ""
 
 # 收集阶段会导入应用入口，默认应用使用临时数据目录和离线配置。
 _TEST_DATA_DIR = TemporaryDirectory(prefix="quant-agentic-tests-")

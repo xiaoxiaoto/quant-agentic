@@ -18,7 +18,7 @@ const PAGE_META = {
   markets: { title: "行情", icon: ChartNoAxesCombined },
   news: { title: "资讯", icon: Newspaper },
   portfolio: { title: "账本", icon: Wallet },
-  research: { title: "研究", icon: FlaskConical },
+  research: { title: "研究工作台", icon: FlaskConical },
   accounts: { title: "账号管理", icon: UserRound },
 };
 
@@ -214,8 +214,8 @@ export default function App() {
         onToggleKillSwitch={() => void changeKillSwitch()}
       />
 
-      <main className="workspace-width pt-5 pb-22 md:pt-8 md:pb-12">
-        {activeTab !== "overview" && PageIcon && (
+      <main className={activeTab === "research" ? "workspace-width research-main" : "workspace-width pt-5 pb-22 md:pt-8 md:pb-12"}>
+        {activeTab !== "overview" && activeTab !== "research" && PageIcon && (
           <header className="page-title">
             <span aria-hidden="true"><PageIcon className="size-5 sm:size-6" /></span>
             <h1>{PAGE_META[activeTab].title}</h1>

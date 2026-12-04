@@ -16,11 +16,12 @@ from pydantic import ValidationError
 
 from src.agents.lightgbm import LightGBMAgent, TrainingSample
 from src.commons.logging import LogManager
+from src.contracts.domains.execution import RFQRequest
 from src.contracts.domains.feature import LightGBMTrainingSource
-from src.contracts.domains.product import FeeRule
+from src.contracts.domains.product import FeeRule, TradeRule
 from src.contracts.domains.quote import QuoteRaw
 from src.contracts.domains.reference_quote import ReferenceProductCatalog, ReferenceQuote
-from src.contracts.enums.trading import DataQualityState, HoldingPeriod
+from src.contracts.enums.trading import DataQualityState, HoldingPeriod, TradeDirection
 from src.contracts.schemas.model import (
     LightGBMHyperparams,
     LightGBMSamplesReport,
@@ -35,7 +36,9 @@ from src.contracts.schemas.model import (
 )
 from src.repositories.quote import QuoteRepository
 from src.services.decision.cost_calculator import CostCalculator
+from src.services.execution.rfq_execution import RFQExecutionEngine
 from src.services.market.live_quotes import LiveQuoteCollector
+from src.services.market.session_calendar import SessionCalendar
 from src.services.prediction.feature_engine import FeatureEngine
 
 logger = LogManager.get_logger(__name__)
@@ -64,13 +67,27 @@ class TrainingPipelineService:
         fee_rule: FeeRule | None = None,
         basis_reference_product: str = "SGE-Au99.99",
         default_product_code: str = "GOLD_ACCUMULATION",
+        calendar: SessionCalendar | None = None,
+        rfq_engine: RFQExecutionEngine | None = None,
+        trade_rule: TradeRule | None = None,
+        execution_delay_seconds: float = 0.0,
+        standard_trade_grams: float = 2.0,
+        enforce_session_calendar: bool = False,
     ) -> None:
         self._quotes = quotes
         self._features = feature_engine
         self._live_quotes = live_quotes
-        self._calculator = CostCalculator(fee_rule)
+        self._fee_rule = fee_rule or FeeRule()
+        self._calculator = CostCalculator(self._fee_rule)
         self._basis_reference_product = basis_reference_product
         self._default_product_code = default_product_code
+        self._calendar = calendar or SessionCalendar()
+        self._rfq = rfq_engine or RFQExecutionEngine(fee_rule=self._fee_rule)
+        self._trade_rule = trade_rule or TradeRule()
+        self._execution_delay_seconds = max(0.0, execution_delay_seconds)
+        self._standard_trade_grams = max(self._trade_rule.buy_min_grams, standard_trade_grams)
+        self._enforce_session_calendar = enforce_session_calendar
+        self.last_sample_build_stats: dict[str, object] = {}
 
     @staticmethod
     def _reference_to_quote(reference: ReferenceQuote, *, spread_pct: float) -> QuoteRaw:
@@ -291,6 +308,10 @@ class TrainingPipelineService:
         ]
         return [quote for quote in quotes if end_utc is None or self._pit_time(quote) <= end_utc]
 
+    def get_basis_series(self) -> tuple[list[datetime], list[float]]:
+        """返回按 PIT 时间升序排列的基准参考价序列，供回放和训练对齐使用。"""
+        return self._load_basis_series()
+
     def build_samples(
         self,
         *,
@@ -299,17 +320,44 @@ class TrainingPipelineService:
         spread_pct: float = 0.002,
         horizons: list[HoldingPeriod] | None = None,
         exclude_synthetic: bool = True,
+        enforce_session_calendar: bool | None = None,
+        execution_delay_seconds: float | None = None,
+        standard_trade_grams: float | None = None,
     ) -> tuple[list[TrainingSample], Literal["quotes", "reference"], str]:
-        """按严格 PIT 因果边界生成扣费净收益标签训练样本。"""
+        """按严格 PIT 因果边界与 RFQ 可成交规则生成扣费净收益标签训练样本。"""
         target_horizons = self._normalize_horizons(horizons)
         resolved_product_code = product_code or self._default_product_code
+        use_calendar = self._enforce_session_calendar if enforce_session_calendar is None else enforce_session_calendar
+        delay_s = (
+            self._execution_delay_seconds if execution_delay_seconds is None else max(0.0, execution_delay_seconds)
+        )
+        trade_grams = (
+            self._standard_trade_grams
+            if standard_trade_grams is None
+            else self._calculator.round_gold(max(self._trade_rule.buy_min_grams, standard_trade_grams))
+        )
         series, pit_times, source_mode, effective_code = self._load_source_quotes(
             product_code=resolved_product_code,
             reference_product_code=reference_product_code,
             spread_pct=spread_pct,
             exclude_synthetic=exclude_synthetic,
         )
+        rejections: dict[str, int] = {}
+
+        def _reject(reason: str) -> None:
+            rejections[reason] = rejections.get(reason, 0) + 1
+
         if len(series) < 2:
+            self.last_sample_build_stats = {
+                "product_code": effective_code,
+                "source_mode": source_mode,
+                "raw_series_count": len(series),
+                "accepted_samples": 0,
+                "rejected_by_reason": rejections,
+                "standard_trade_grams": trade_grams,
+                "execution_delay_seconds": delay_s,
+                "enforce_session_calendar": use_calendar,
+            }
             return [], source_mode, effective_code
         basis_times, basis_prices = (
             self._load_basis_series() if self._is_cny_per_g_instrument(effective_code) else ([], [])
@@ -322,32 +370,114 @@ class TrainingPipelineService:
         )
         monotonic_pit = all(pit_times[i] >= pit_times[i - 1] for i in range(1, len(pit_times)))
         stream = self._features.create_stream() if monotonic_pit and hasattr(self._features, "create_stream") else None
+        max_age_td = timedelta(seconds=max(60.0, self._rfq._max_quote_age_s))
+        allow_prior_entry = delay_s == 0.0
 
         for idx, entry_q in enumerate(series):
-            as_of = pit_times[idx]
-            basis_ref = self._lookup_basis_price(basis_times, basis_prices, as_of)
+            signal_visible_at = pit_times[idx]
+            basis_ref = self._lookup_basis_price(basis_times, basis_prices, signal_visible_at)
             exits: dict[HoldingPeriod, tuple[datetime, float]] = {}
 
+            entry_eligible_at = signal_visible_at + timedelta(seconds=delay_s)
+            entry_fill_price: float | None = None
+            entry_fill_fee = 0.0
+            actual_entry_at: datetime | None = None
+            entry_reject_reason: str | None = None
+
+            if not entry_q.is_tradable:
+                entry_reject_reason = "ENTRY_QUOTE_NOT_TRADABLE"
+            elif use_calendar and not self._calendar.is_trading_time(entry_eligible_at):
+                entry_reject_reason = "ENTRY_OUTSIDE_TRADING_SESSION"
+            else:
+                entry_end_idx = bisect.bisect_right(pit_times, entry_eligible_at + max_age_td, lo=idx)
+                entry_candidates = series[idx : max(idx + 1, entry_end_idx)]
+                entry_req = RFQRequest(
+                    request_id=f"lbl_buy_{idx}",
+                    direction=TradeDirection.BUY,
+                    grams=trade_grams,
+                    decision_time=signal_visible_at,
+                    eligible_at=entry_eligible_at,
+                    is_programmatic=True,
+                )
+                entry_fill = self._rfq.simulate_execution(
+                    entry_req,
+                    entry_candidates,
+                    allow_prior_quote=allow_prior_entry,
+                )
+                if not entry_fill.is_filled or entry_fill.filled_price is None:
+                    entry_reject_reason = f"ENTRY_{entry_fill.rejection_reason or 'NOT_FILLED'}"
+                else:
+                    actual_entry_at = entry_fill.filled_at or entry_eligible_at
+                    if use_calendar and not self._calendar.is_trading_time(actual_entry_at):
+                        entry_reject_reason = "ENTRY_FILL_OUTSIDE_TRADING_SESSION"
+                    else:
+                        entry_fill_price = entry_fill.filled_price
+                        entry_fill_fee = entry_fill.fee_cny
+
+            if entry_reject_reason is not None or entry_fill_price is None or actual_entry_at is None:
+                if entry_reject_reason is not None:
+                    _reject(entry_reject_reason)
+                if stream is not None:
+                    stream.push_and_extract(
+                        entry_q,
+                        as_of=signal_visible_at,
+                        horizons=(),
+                        intl_ref_cny=basis_ref,
+                    )
+                continue
+
+            entry_cash_out = self._calculator.round_cash(trade_grams * entry_fill_price) + entry_fill_fee
             for horizon in target_horizons:
                 horizon_hours = self._HORIZON_HOURS[horizon]
-                target_end = as_of + timedelta(hours=horizon_hours)
-                max_exit_at = target_end + timedelta(hours=max(72, horizon_hours))
-                exit_idx = bisect.bisect_left(pit_times, target_end, lo=idx + 1)
-                if exit_idx >= len(series):
+                planned_exit_at = actual_entry_at + timedelta(hours=horizon_hours)
+                max_exit_at = planned_exit_at + timedelta(hours=max(72, horizon_hours))
+                exit_start_idx = bisect.bisect_left(pit_times, planned_exit_at, lo=idx + 1)
+                if exit_start_idx >= len(series):
+                    _reject(f"EXIT_IMMATURE_{horizon.value}")
                     continue
-                exit_pit = pit_times[exit_idx]
-                if exit_pit > max_exit_at:
+                if pit_times[exit_start_idx] > max_exit_at:
+                    _reject(f"EXIT_GAP_EXCEEDED_{horizon.value}")
                     continue
-                exit_q = series[exit_idx]
-                net_ret = self._calculator.net_return(entry_ask=entry_q.ask_price, exit_bid=exit_q.bid_price)
+                exit_end_idx = bisect.bisect_right(
+                    pit_times,
+                    min(max_exit_at, pit_times[exit_start_idx] + max_age_td),
+                    lo=exit_start_idx,
+                )
+                exit_candidates = series[exit_start_idx : max(exit_start_idx + 1, exit_end_idx)]
+                exit_req = RFQRequest(
+                    request_id=f"lbl_sell_{idx}_{horizon.value}",
+                    direction=TradeDirection.SELL,
+                    grams=trade_grams,
+                    decision_time=actual_entry_at,
+                    eligible_at=planned_exit_at,
+                    is_programmatic=True,
+                )
+                exit_fill = self._rfq.simulate_execution(
+                    exit_req,
+                    exit_candidates,
+                    allow_prior_quote=False,
+                )
+                if not exit_fill.is_filled or exit_fill.filled_price is None:
+                    _reject(f"EXIT_{exit_fill.rejection_reason or 'NOT_FILLED'}_{horizon.value}")
+                    continue
+                actual_exit_at = exit_fill.filled_at or pit_times[exit_start_idx]
+                if use_calendar and not self._calendar.is_trading_time(actual_exit_at):
+                    _reject(f"EXIT_OUTSIDE_TRADING_SESSION_{horizon.value}")
+                    continue
+                if (actual_exit_at - signal_visible_at).total_seconds() < horizon_hours * 3600:
+                    _reject(f"EXIT_BEFORE_HORIZON_{horizon.value}")
+                    continue
+                exit_cash_in = self._calculator.round_cash(trade_grams * exit_fill.filled_price) - exit_fill.fee_cny
+                net_ret = (exit_cash_in / entry_cash_out) - 1.0 if entry_cash_out > 0 else -1.0
                 if not math.isfinite(net_ret) or net_ret <= -1.0:
+                    _reject(f"INVALID_NET_RETURN_{horizon.value}")
                     continue
-                exits[horizon] = (exit_pit, net_ret)
+                exits[horizon] = (actual_exit_at, net_ret)
 
             if stream is not None:
                 feats_by_horizon = stream.push_and_extract(
                     entry_q,
-                    as_of=as_of,
+                    as_of=signal_visible_at,
                     horizons=tuple(exits.keys()),
                     intl_ref_cny=basis_ref,
                 )
@@ -357,7 +487,7 @@ class TrainingPipelineService:
                     horizon: self._features.extract_features(
                         history,
                         intl_ref_cny=basis_ref,
-                        as_of=as_of,
+                        as_of=signal_visible_at,
                         horizon=horizon,
                     )
                     for horizon in exits
@@ -365,19 +495,29 @@ class TrainingPipelineService:
             else:
                 continue
 
-            for horizon, (exit_pit, net_ret) in exits.items():
+            for horizon, (actual_exit_at, net_ret) in exits.items():
                 # 特征与标签统一锚定至 PIT 可用时刻，防止延迟到达报价破坏因果边界
-                features = feats_by_horizon[horizon].model_copy(update={"as_of": as_of})
+                features = feats_by_horizon[horizon].model_copy(update={"as_of": signal_visible_at})
                 samples.append(
                     TrainingSample(
                         features=features,
                         horizon=horizon,
                         net_return=round(net_ret, 8),
-                        label_end_at=exit_pit,
+                        label_end_at=actual_exit_at,
                         source=source,
                     )
                 )
 
+        self.last_sample_build_stats = {
+            "product_code": effective_code,
+            "source_mode": source_mode,
+            "raw_series_count": len(series),
+            "accepted_samples": len(samples),
+            "rejected_by_reason": rejections,
+            "standard_trade_grams": trade_grams,
+            "execution_delay_seconds": delay_s,
+            "enforce_session_calendar": use_calendar,
+        }
         return samples, source_mode, effective_code
 
     @staticmethod

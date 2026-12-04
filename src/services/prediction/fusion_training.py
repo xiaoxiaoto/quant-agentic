@@ -83,6 +83,7 @@ class FusionTrainingService:
         out_dir = self._next_model_dir("hmm", model_id)
         agent = HMMRegimeAgent(n_states=n_states, seed=seed).fit(observations)
         checksum = agent.save(out_dir, metadata={"model_id": model_id, "instrument_id": clean_instrument})
+        resolved_cutoff = data_cutoff_at or now
         entry = ModelRegistryEntry(
             model_id=model_id,
             family="hmm",
@@ -90,8 +91,8 @@ class FusionTrainingService:
             artifact_dir=str(out_dir),
             checksum_sha256=checksum,
             parent_model_ids=[],
-            data_cutoff_at=data_cutoff_at or now,
-            calibrated_until=now,
+            data_cutoff_at=resolved_cutoff,
+            calibrated_until=resolved_cutoff,
             metrics={"n_states": n_states, "train_samples": len(observations)},
             stage=ModelStage.CANDIDATE,
             created_at=now,
@@ -133,6 +134,7 @@ class FusionTrainingService:
             h: (np.asarray(x, dtype=np.float64), np.asarray(y, dtype=np.float64))
             for h, (x, y) in samples_by_horizon.items()
         }
+        resolved_cutoff = data_cutoff_at or now
         artifact_dir, checksum = FusionModelAgent.train_and_export(
             output_dir=out_dir,
             instrument_id=clean_instrument,
@@ -145,11 +147,13 @@ class FusionTrainingService:
             num_boost_round=num_boost_round,
             learning_rate=learning_rate,
             seed=seed,
-            data_cutoff_at=data_cutoff_at or now,
-            calibrated_until=now,
+            data_cutoff_at=resolved_cutoff,
+            calibrated_until=None if sample_timestamps_by_horizon is not None else now,
             extra_metadata={"run_id": model_id},
         )
         agent = FusionModelAgent(artifact_dir, verify_checksum=True)
+        raw_cal_until = agent.get_model_info().get("calibrated_until")
+        effective_cal_until = datetime.fromisoformat(str(raw_cal_until)) if raw_cal_until else now
         metrics: dict[str, float | int | str | bool | None] = {
             "horizons": ",".join(h.value for h in np_samples),
             "feature_count": len(feature_names),
@@ -162,8 +166,8 @@ class FusionTrainingService:
             artifact_dir=str(artifact_dir),
             checksum_sha256=checksum,
             parent_model_ids=list(parent_model_ids),
-            data_cutoff_at=data_cutoff_at or now,
-            calibrated_until=now,
+            data_cutoff_at=resolved_cutoff,
+            calibrated_until=effective_cal_until,
             metrics=metrics,
             stage=ModelStage.CANDIDATE,
             created_at=now,

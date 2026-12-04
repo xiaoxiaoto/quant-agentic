@@ -4,6 +4,7 @@
 核算净值曲线、最大回撤、交易成本与夏普比率。
 """
 
+import bisect
 import math
 import uuid
 from collections import deque
@@ -13,15 +14,18 @@ from datetime import UTC, datetime, timedelta
 from src.commons.logging import LogManager
 from src.contracts.domains.account import AccountSnapshot
 from src.contracts.domains.benchmark import BacktestTradeRecord, ShadowRunReport
+from src.contracts.domains.decision import Decision
 from src.contracts.domains.execution import RFQRequest
-from src.contracts.domains.feature import ModelPrediction
+from src.contracts.domains.feature import FeatureSet
 from src.contracts.domains.product import FeeRule
 from src.contracts.domains.quote import QuoteRaw
 from src.contracts.enums.trading import DataQualityState, DecisionAction, HoldingPeriod, RiskState, TradeDirection
 from src.services.decision.cost_calculator import CostCalculator
 from src.services.decision.decision_engine import DecisionEngine
+from src.services.decision.strategy_evaluation import StrategyEvaluationService
 from src.services.execution.rfq_execution import RFQExecutionEngine
 from src.services.execution.shadow_ledger import ShadowLedger
+from src.services.market.session_calendar import SessionCalendar
 from src.services.prediction.feature_engine import FeatureEngine, ModelContextUnavailableError
 from src.services.prediction.predictor import ModelPredictor
 from src.services.risk.risk_engine import RiskEngine
@@ -53,6 +57,10 @@ class ShadowRunner:
         rfq_engine: RFQExecutionEngine | None = None,
         fee_rule: FeeRule | None = None,
         execution_delay_seconds: float = 0.0,
+        *,
+        strategy_eval: StrategyEvaluationService | None = None,
+        basis_series: tuple[list[datetime], list[float]] | None = None,
+        portfolio_max_gold_exposure_pct: float = 0.60,
     ) -> None:
         if not math.isfinite(initial_cash) or initial_cash <= 0:
             raise ValueError("初始资金必须为正且有限")
@@ -67,6 +75,16 @@ class ShadowRunner:
         self._risk = risk_engine or RiskEngine(fee_rule=self._fee_rule)
         self._rfq = rfq_engine or RFQExecutionEngine(fee_rule=self._fee_rule)
         self._execution_delay_seconds = execution_delay_seconds
+        self._portfolio_max_gold_exposure_pct = portfolio_max_gold_exposure_pct
+        self._strategy_eval = strategy_eval or StrategyEvaluationService(
+            feature_engine=self._features,
+            predictor=self._predictor,
+            decision_engine=self._decision,
+            risk_engine=self._risk,
+            portfolio_max_gold_exposure_pct=portfolio_max_gold_exposure_pct,
+        )
+        self._basis_times: list[datetime] = basis_series[0] if basis_series is not None else []
+        self._basis_prices: list[float] = basis_series[1] if basis_series is not None else []
 
     def _now(self) -> datetime:
         return datetime.now(UTC)
@@ -92,6 +110,14 @@ class ShadowRunner:
             }
         )
 
+    def _lookup_basis_ref(self, as_of: datetime) -> float | None:
+        """按 PIT 时点查找不晚于当前决策时刻的最新基准参考价。"""
+        if not self._basis_times:
+            return None
+        as_of_utc = as_of.astimezone(UTC) if as_of.tzinfo is not None else as_of.replace(tzinfo=UTC)
+        idx = bisect.bisect_right(self._basis_times, as_of_utc) - 1
+        return self._basis_prices[idx] if idx >= 0 else None
+
     def _execute_order(
         self,
         *,
@@ -100,11 +126,56 @@ class ShadowRunner:
         quote: QuoteRaw,
         current_time: datetime,
         ledger: ShadowLedger,
-    ) -> tuple[bool, float, int, int, BacktestTradeRecord | None]:
-        """在当前可见报价上执行单笔 RFQ 撮合并写入影子账本。"""
+        risk_state: RiskState = RiskState.NORMAL,
+    ) -> tuple[bool, float, int, int, BacktestTradeRecord | None, RiskState]:
+        """在当前可见报价上重新校验会话、风控与报价资格后执行单笔 RFQ 撮合并写入影子账本。"""
+        calendar = getattr(self._decision, "calendar", None)
+        if isinstance(calendar, SessionCalendar) and not calendar.is_trading_time(current_time):
+            return False, 0.0, 0, 0, None, risk_state
+
+        snap = ledger.take_snapshot(current_time)
+        is_buy = request.direction == TradeDirection.BUY
+        action = DecisionAction.BUY if is_buy else DecisionAction.SELL
+        delta_g = request.grams if is_buy else -request.grams
+        exec_decision = Decision(
+            decision_id=f"exec_{request.request_id}",
+            decision_at=current_time,
+            action=action,
+            delta_g=delta_g,
+            target_inventory_g=max(0.0, snap.gold_total_g + delta_g),
+            horizon_primary=HoldingPeriod.W1,
+        )
+        daily_pnl, weekly_pnl = (
+            ledger.compute_period_pnl(current_time, quote.bid_price)
+            if math.isfinite(quote.bid_price) and quote.bid_price > 0
+            else (None, None)
+        )
+        checked_dec, next_risk_state, _ = self._risk.check_decision(
+            decision=exec_decision,
+            account=snap,
+            current_ask_price=quote.ask_price,
+            current_bid_price=quote.bid_price,
+            risk_state=risk_state,
+            daily_pnl=daily_pnl,
+            weekly_pnl=weekly_pnl,
+        )
+        if checked_dec.action != action:
+            return False, 0.0, 0, 0, None, next_risk_state
+        if is_buy:
+            current_gold_val = snap.gold_total_g * quote.bid_price
+            total_equity = snap.cash_available + snap.cash_frozen + current_gold_val
+            ok_exp, _, _ = self._risk.check_portfolio_exposure(
+                instrument_exposures_cny={quote.product_code: current_gold_val},
+                proposed_delta_cny=abs(checked_dec.delta_g) * quote.ask_price,
+                total_equity_cny=total_equity,
+                max_gold_exposure_pct=self._portfolio_max_gold_exposure_pct,
+            )
+            if not ok_exp:
+                return False, 0.0, 0, 0, None, next_risk_state
+
         fill = self._rfq.simulate_execution(request, candidate_quotes=[quote])
         if not fill.is_filled or fill.filled_price is None:
-            return False, 0.0, 0, 0, None
+            return False, 0.0, 0, 0, None, next_risk_state
 
         fill_ts = fill.filled_at or current_time
         previous_pnl = ledger.take_snapshot().realized_pnl
@@ -120,7 +191,7 @@ class ShadowRunner:
             )
         except ValueError:
             # 滑点或可用持仓限制导致记账失败时按拒单处理。
-            return False, 0.0, 0, 0, None
+            return False, 0.0, 0, 0, None, next_risk_state
         if request.direction == TradeDirection.BUY:
             return (
                 True,
@@ -134,6 +205,7 @@ class ShadowRunner:
                     grams=round(fill.filled_grams, 4),
                     fee=round(fill.fee_cny, 4),
                 ),
+                next_risk_state,
             )
 
         current_snap = ledger.take_snapshot(current_time)
@@ -151,6 +223,7 @@ class ShadowRunner:
                 fee=round(fill.fee_cny, 4),
                 realized_pnl=round(trade_pnl, 4),
             ),
+            next_risk_state,
         )
 
     @staticmethod
@@ -233,12 +306,13 @@ class ShadowRunner:
             # 先结算已到达可成交时点的延迟挂单，消除前视时间穿越并保持账本时间戳单调
             while pending_orders and pending_orders[0].request.eligible_at <= current_time:
                 pending = pending_orders.popleft()
-                filled, fee_cny, closed_delta, won_delta, record = self._execute_order(
+                filled, fee_cny, closed_delta, won_delta, record, risk_state = self._execute_order(
                     order_index=pending.order_index,
                     request=pending.request,
                     quote=curr_q,
                     current_time=current_time,
                     ledger=ledger,
+                    risk_state=risk_state,
                 )
                 if filled and record is not None:
                     trades_count += 1
@@ -248,58 +322,43 @@ class ShadowRunner:
                     trade_records.append(record)
 
             # 上下文不足只预热并弃权；真实推理失败不得继续生成交易建议。
-            preds: dict[HoldingPeriod, ModelPrediction] = {}
+            basis_ref = self._lookup_basis_ref(current_time)
+            features_by_horizon: dict[HoldingPeriod, FeatureSet] = {}
             try:
-                if feature_stream is not None:
-                    feats_by_horizon = feature_stream.push_and_extract(
-                        curr_q,
-                        as_of=current_time,
-                        horizons=(HoldingPeriod.W1, HoldingPeriod.D1),
-                    )
-                    feats = feats_by_horizon[HoldingPeriod.W1]
-                    day_feats = feats_by_horizon[HoldingPeriod.D1]
-                else:
+                features_by_horizon = self._strategy_eval.extract_features_for_horizons(
+                    quote=curr_q,
+                    history=None if feature_stream is not None else history_window + [curr_q],
+                    feature_stream=feature_stream,
+                    as_of=current_time,
+                    basis_ref_cny=basis_ref,
+                )
+                if feature_stream is None:
                     history_window.append(curr_q)
-                    feats = self._features.extract_features(
-                        history_window, as_of=current_time, horizon=HoldingPeriod.W1
-                    )
-                    day_feats = self._features.extract_features(
-                        history_window, as_of=current_time, horizon=HoldingPeriod.D1
-                    )
             except ModelContextUnavailableError:
+                if feature_stream is None:
+                    history_window.append(curr_q)
                 warmup_count += 1
-            else:
-                preds = {
-                    HoldingPeriod.W1: self._predictor.predict(feats, horizon=HoldingPeriod.W1),
-                    HoldingPeriod.D1: self._predictor.predict(day_feats, horizon=HoldingPeriod.D1),
-                }
 
-            # 3. 元决策引擎评估（叠加在途挂单冻结，防止延迟期间重复下单）
+            # 3-4. 统一策略评估与独立风控一票否决（叠加在途挂单冻结，防止延迟期间重复下单）
             snap = self._apply_pending_reservations(ledger.take_snapshot(current_time), pending_orders)
-            dec = self._decision.evaluate_decision(
-                quote=curr_q,
-                predictions=preds,
-                account=snap,
-                target_buy_grams=trade_grams_per_order,
-                as_of=current_time,
-                last_signal_at=last_signal_at,
-            )
-
-            # 4. 独立风控一票否决（含日/周回撤状态推进）
             valuation_bid = curr_q.bid_price if is_valid_quote else last_valid_bid
             if valuation_bid is not None:
                 daily_pnl, weekly_pnl = ledger.compute_period_pnl(current_time, valuation_bid)
             else:
                 daily_pnl, weekly_pnl = None, None
-            approved_dec, risk_state, violations = self._risk.check_decision(
-                decision=dec,
+            eval_res = self._strategy_eval.evaluate_from_features(
+                quote=curr_q,
+                features_by_horizon=features_by_horizon,
                 account=snap,
-                current_ask_price=curr_q.ask_price,
-                current_bid_price=curr_q.bid_price,
+                target_buy_grams=trade_grams_per_order,
+                as_of=current_time,
+                last_signal_at=last_signal_at,
                 risk_state=risk_state,
                 daily_pnl=daily_pnl,
                 weekly_pnl=weekly_pnl,
             )
+            approved_dec = eval_res.approved_decision
+            risk_state = eval_res.next_risk_state
 
             # 5. RFQ 成交模型仿真（延迟场景入队待到期结算，零延迟即时撮合）
             if approved_dec.action in (DecisionAction.BUY, DecisionAction.SELL):
@@ -330,12 +389,13 @@ class ShadowRunner:
                         )
                     )
                 else:
-                    filled, fee_cny, closed_delta, won_delta, record = self._execute_order(
+                    filled, fee_cny, closed_delta, won_delta, record, risk_state = self._execute_order(
                         order_index=i,
                         request=req,
                         quote=curr_q,
                         current_time=current_time,
                         ledger=ledger,
+                        risk_state=risk_state,
                     )
                     if filled and record is not None:
                         trades_count += 1
@@ -348,10 +408,11 @@ class ShadowRunner:
             if last_valid_bid is not None:
                 ledger.mark_to_market(last_valid_bid)
                 snapshot = ledger.take_snapshot(current_time)
-                eq = (
-                    snapshot.cash_available
-                    + snapshot.cash_frozen
-                    + self._calculator.exit_cash_in(snapshot.gold_total_g, last_valid_bid)
+                eq = self._calculator.net_realizable_equity(
+                    snapshot.cash_available,
+                    snapshot.cash_frozen,
+                    snapshot.gold_total_g,
+                    last_valid_bid,
                 )
                 equity_curve.append(eq)
 

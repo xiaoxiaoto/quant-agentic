@@ -5,21 +5,30 @@
 - 京东黄金远程模拟盘（PaperEngine.JD）：转发 JDGoldTradeService.execute_sim_*，并强制急停与显式确认门禁。
 """
 
+import hashlib
 import uuid
 from datetime import UTC, datetime, timedelta
+from threading import RLock
 
 from pydantic import JsonValue
 
 from src.commons.logging import LogManager
 from src.contracts.domains.account import OrderEvent
 from src.contracts.domains.execution import PaperStepResult, RFQFillResult, RFQRequest
-from src.contracts.domains.feature import ModelPrediction
 from src.contracts.domains.quote import QuoteRaw
 from src.contracts.domains.reference_quote import ReferenceQuote
 from src.contracts.enums.jd_gold import Bank, HoldingBank, SimAccountType, SimTradeUnit
-from src.contracts.enums.trading import DataQualityState, DecisionAction, HoldingPeriod, TradeDirection
+from src.contracts.enums.trading import (
+    DataQualityState,
+    DecisionAction,
+    OrderState,
+    RiskState,
+    TradeDirection,
+)
 from src.repositories.quote import QuoteRepository
+from src.repositories.runtime_state import RuntimeStateRepository
 from src.services.decision.decision_engine import DecisionEngine
+from src.services.decision.strategy_evaluation import StrategyEvaluationService
 from src.services.execution.execution_adapter import ExecutionAdapter
 from src.services.execution.rfq_execution import RFQExecutionEngine
 from src.services.execution.shadow_ledger import ShadowLedger
@@ -56,6 +65,8 @@ class PaperTradingService:
         timesfm_enabled: bool = False,
         timesfm_context_length: int = 512,
         portfolio_max_gold_exposure_pct: float = 0.60,
+        state_store: RuntimeStateRepository | None = None,
+        strategy_eval: StrategyEvaluationService | None = None,
     ) -> None:
         self._quotes = quotes
         self._ledger = ledger
@@ -74,6 +85,40 @@ class PaperTradingService:
         self._timesfm_enabled = timesfm_enabled
         self._timesfm_context_length = timesfm_context_length
         self._portfolio_max_gold_exposure_pct = portfolio_max_gold_exposure_pct
+        self._state_store = state_store
+        self._paper_scope = "paper"
+        self._step_lock = RLock()
+        self._last_signal_at: datetime | None = (
+            self._state_store.load_last_signal_at(scope=self._paper_scope) if self._state_store is not None else None
+        )
+        self._risk_state: RiskState = (
+            self._state_store.load_control_state(scope=self._paper_scope)[0]
+            if self._state_store is not None
+            else RiskState.NORMAL
+        )
+        self._strategy_eval = strategy_eval or StrategyEvaluationService(
+            feature_engine=feature_engine,
+            predictor=predictor,
+            decision_engine=decision_engine,
+            risk_engine=risk_engine,
+            portfolio_max_gold_exposure_pct=portfolio_max_gold_exposure_pct,
+        )
+
+    @staticmethod
+    def _build_strategy_order_key(
+        *,
+        scope: str,
+        product_code: str,
+        source_id: str,
+        quote_id: str,
+        signal_at: datetime,
+        direction: TradeDirection,
+    ) -> str:
+        """按账本、标的、来源、报价、信号时刻与方向生成稳定幂等委托键。"""
+        ts = signal_at.astimezone(UTC) if signal_at.tzinfo else signal_at.replace(tzinfo=UTC)
+        raw = f"{scope}|{product_code}|{source_id}|{quote_id}|{ts.isoformat()}|{direction.value}"
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+        return f"paper_strat_{digest}"
 
     def _now(self) -> datetime:
         return datetime.now(UTC)
@@ -204,117 +249,189 @@ class PaperTradingService:
         as_of: datetime | None = None,
     ) -> PaperStepResult:
         """执行单步本地影子模拟交易评估、风控核验与 RFQ 撮合。"""
-        now = as_of or self._now()
-        if self._execution.is_kill_switch_active():
-            return PaperStepResult(
-                as_of=now,
-                product_code=product_code,
-                risk_violations=["KILL_SWITCH_ACTIVE"],
-                snapshot=self._ledger.take_snapshot(now),
-                message="人工急停开关已激活，已阻断本地模拟交易执行",
-            )
-
-        target_quote = quote or self._resolve_local_quote(product_code=product_code, as_of=now)
-        if target_quote is None:
-            return PaperStepResult(
-                as_of=now,
-                product_code=product_code,
-                snapshot=self._ledger.take_snapshot(now),
-                message=f"未找到标的 {product_code} 在当前时点可用的 PIT 报价，跳过本次模拟步骤",
-            )
-
-        history = self._load_history_for_quote(target_quote, as_of=now)
-        basis_ref_cny = self._resolve_basis_ref_cny(now)
-        feats = self._features.extract_features(history, intl_ref_cny=basis_ref_cny, as_of=now)
-        if self._timesfm_enabled and feats.timesfm_forecast_return is None:
-            raise RuntimeError("TimesFM 未生成有效特征，请检查模型状态与连续小时行情")
-
-        pred = self._predictor.predict(feats, horizon=HoldingPeriod.W1)
-        preds: dict[HoldingPeriod, ModelPrediction] = {HoldingPeriod.W1: pred}
-
-        snap = self._ledger.take_snapshot(now)
-        raw_dec = self._decision.evaluate_decision(
-            quote=target_quote,
-            predictions=preds,
-            account=snap,
-            target_buy_grams=trade_grams,
-            as_of=now,
-        )
-        daily_pnl, weekly_pnl = self._ledger.compute_period_pnl(now, target_quote.bid_price)
-        approved_dec, _, violations = self._risk.check_decision(
-            decision=raw_dec,
-            account=snap,
-            current_ask_price=target_quote.ask_price,
-            current_bid_price=target_quote.bid_price,
-            daily_pnl=daily_pnl,
-            weekly_pnl=weekly_pnl,
-        )
-        if approved_dec.action == DecisionAction.BUY:
-            current_gold_val = snap.gold_total_g * target_quote.bid_price
-            total_equity = snap.cash_available + current_gold_val
-            proposed_delta_cny = abs(approved_dec.delta_g) * target_quote.ask_price
-            ok_exp, _ratio, exp_violation = self._risk.check_portfolio_exposure(
-                instrument_exposures_cny={target_quote.product_code: current_gold_val},
-                proposed_delta_cny=proposed_delta_cny,
-                total_equity_cny=total_equity,
-                max_gold_exposure_pct=self._portfolio_max_gold_exposure_pct,
-            )
-            if not ok_exp and exp_violation is not None:
-                violations.append(exp_violation)
-                approved_dec = approved_dec.model_copy(
-                    update={
-                        "action": DecisionAction.ABSTAIN,
-                        "delta_g": 0.0,
-                        "target_inventory_g": snap.gold_total_g,
-                        "risk_flags": [*approved_dec.risk_flags, exp_violation],
-                        "reason_codes": [*approved_dec.reason_codes, "VETOED_BY_PORTFOLIO_EXPOSURE_GATE"],
-                    }
+        with self._step_lock:
+            now = as_of or self._now()
+            if self._execution.is_kill_switch_active():
+                return PaperStepResult(
+                    as_of=now,
+                    product_code=product_code,
+                    risk_violations=["KILL_SWITCH_ACTIVE"],
+                    snapshot=self._ledger.take_snapshot(now),
+                    message="人工急停开关已激活，已阻断本地模拟交易执行",
                 )
 
-        order: OrderEvent | None = None
-        fill: RFQFillResult | None = None
-        message = f"评估完成，决策动作：{approved_dec.action.value}"
-
-        if approved_dec.action in (DecisionAction.BUY, DecisionAction.SELL):
-            direction = TradeDirection.BUY if approved_dec.action == DecisionAction.BUY else TradeDirection.SELL
-            client_order_id = f"paper_{uuid.uuid4().hex[:12]}"
-            order = self._execution.submit_order(
-                client_order_id=client_order_id,
-                direction=direction,
-                grams=abs(approved_dec.delta_g),
-            )
-            rfq_req = RFQRequest(
-                request_id=client_order_id,
-                direction=direction,
-                grams=abs(approved_dec.delta_g),
-                decision_time=now,
-                eligible_at=now,
-                is_programmatic=True,
-            )
-            fill = self._rfq.simulate_execution(rfq_req, candidate_quotes=[target_quote], allow_prior_quote=True)
-            order = self._execution.process_fill(client_order_id=client_order_id, fill_result=fill)
-            if fill.is_filled:
-                self._ledger.mark_to_market(target_quote.bid_price)
-                message = (
-                    f"本地模拟成交：{direction.value} {fill.filled_grams}g @ {fill.filled_price}，"
-                    f"手续费 {fill.fee_cny} 元"
+            target_quote = quote or self._resolve_local_quote(product_code=product_code, as_of=now)
+            if target_quote is None:
+                return PaperStepResult(
+                    as_of=now,
+                    product_code=product_code,
+                    snapshot=self._ledger.take_snapshot(now),
+                    message=f"未找到标的 {product_code} 在当前时点可用的 PIT 报价，跳过本次模拟步骤",
                 )
-            else:
-                message = f"本地模拟未成交：{fill.rejection_reason or 'UNKNOWN'}"
 
-        return PaperStepResult(
-            as_of=now,
-            product_code=target_quote.product_code,
-            quote_id=target_quote.quote_id,
-            prediction=pred,
-            raw_decision=raw_dec,
-            approved_decision=approved_dec,
-            risk_violations=violations,
-            order=order,
-            fill=fill,
-            snapshot=self._ledger.take_snapshot(now),
-            message=message,
-        )
+            history = self._load_history_for_quote(target_quote, as_of=now)
+            basis_ref_cny = self._resolve_basis_ref_cny(now)
+            features_by_horizon = self._strategy_eval.extract_features_for_horizons(
+                quote=target_quote,
+                history=history,
+                as_of=now,
+                basis_ref_cny=basis_ref_cny,
+            )
+            if self._timesfm_enabled and any(fs.timesfm_forecast_return is None for fs in features_by_horizon.values()):
+                raise RuntimeError("TimesFM 未生成有效特征，请检查模型状态与连续小时行情")
+
+            if self._state_store is not None:
+                self._risk_state, _ = self._state_store.load_control_state(scope=self._paper_scope)
+                stored_sig = self._state_store.load_last_signal_at(scope=self._paper_scope)
+                if stored_sig is not None:
+                    self._last_signal_at = stored_sig
+
+            snap = self._ledger.take_snapshot(now)
+            daily_pnl, weekly_pnl = self._ledger.compute_period_pnl(now, target_quote.bid_price)
+            eval_res = self._strategy_eval.evaluate_from_features(
+                quote=target_quote,
+                features_by_horizon=features_by_horizon,
+                account=snap,
+                target_buy_grams=trade_grams,
+                as_of=now,
+                last_signal_at=self._last_signal_at,
+                risk_state=self._risk_state,
+                daily_pnl=daily_pnl,
+                weekly_pnl=weekly_pnl,
+                apply_portfolio_exposure_gate=True,
+            )
+            pred = eval_res.primary_prediction
+            raw_dec = eval_res.raw_decision
+            approved_dec = eval_res.approved_decision
+            violations = list(eval_res.risk_violations)
+            prev_risk_state = self._risk_state
+            self._risk_state = eval_res.next_risk_state
+
+            order: OrderEvent | None = None
+            fill: RFQFillResult | None = None
+            message = f"评估完成，决策动作：{approved_dec.action.value}"
+
+            if approved_dec.action in (DecisionAction.BUY, DecisionAction.SELL):
+                direction = TradeDirection.BUY if approved_dec.action == DecisionAction.BUY else TradeDirection.SELL
+                client_order_id = self._build_strategy_order_key(
+                    scope=self._paper_scope,
+                    product_code=target_quote.product_code,
+                    source_id=target_quote.source_id,
+                    quote_id=target_quote.quote_id,
+                    signal_at=now,
+                    direction=direction,
+                )
+                existing_order = self._execution.query_order(client_order_id)
+                if existing_order is not None and existing_order.state == OrderState.FILLED:
+                    order = existing_order
+                    fill = RFQFillResult(
+                        fill_id=f"fill_idem_{existing_order.client_order_id}",
+                        request_id=existing_order.client_order_id,
+                        is_filled=True,
+                        filled_grams=float(existing_order.filled_grams or 0.0),
+                        filled_price=float(existing_order.execution_price or 0.0),
+                        fee_cny=float(existing_order.fee or 0.0),
+                        filled_at=existing_order.bank_event_at or existing_order.received_at,
+                        slippage_cny=0.0,
+                    )
+                    message = (
+                        f"本地模拟幂等复用：{direction.value} {fill.filled_grams}g @ {fill.filled_price}，"
+                        f"手续费 {fill.fee_cny} 元"
+                    )
+                elif existing_order is not None and existing_order.state in (
+                    OrderState.REJECTED,
+                    OrderState.CANCELED,
+                ):
+                    order = existing_order
+                    fill = RFQFillResult(
+                        fill_id=f"fill_idem_rej_{existing_order.client_order_id}",
+                        request_id=existing_order.client_order_id,
+                        is_filled=False,
+                        rejection_reason=f"IDEMPOTENT_{existing_order.state.value}",
+                    )
+                    message = f"本地模拟幂等复用终态拒单：{existing_order.state.value}"
+                else:
+                    if self._execution.is_kill_switch_active():
+                        if self._state_store is not None and self._risk_state != prev_risk_state:
+                            self._state_store.save_control_state(
+                                self._risk_state,
+                                True,
+                                last_signal_at=self._last_signal_at,
+                                scope=self._paper_scope,
+                            )
+                        return PaperStepResult(
+                            as_of=now,
+                            product_code=target_quote.product_code,
+                            quote_id=target_quote.quote_id,
+                            prediction=pred,
+                            raw_decision=raw_dec,
+                            approved_decision=approved_dec,
+                            risk_violations=[*violations, "KILL_SWITCH_ACTIVE"],
+                            snapshot=self._ledger.take_snapshot(now),
+                            message="执行前复核触发人工急停开关，已阻断本地模拟交易执行",
+                        )
+                    self._last_signal_at = now
+                    if existing_order is None:
+                        order = self._execution.submit_order(
+                            client_order_id=client_order_id,
+                            direction=direction,
+                            grams=abs(approved_dec.delta_g),
+                        )
+                    rfq_req = RFQRequest(
+                        request_id=client_order_id,
+                        direction=direction,
+                        grams=abs(approved_dec.delta_g),
+                        decision_time=now,
+                        eligible_at=now,
+                        is_programmatic=True,
+                    )
+                    fill = self._rfq.simulate_execution(
+                        rfq_req,
+                        candidate_quotes=[target_quote],
+                        allow_prior_quote=True,
+                    )
+                    try:
+                        order = self._execution.process_fill(client_order_id=client_order_id, fill_result=fill)
+                    except ValueError as exc:
+                        fill = RFQFillResult(
+                            fill_id=f"fill_rej_{client_order_id}",
+                            request_id=client_order_id,
+                            is_filled=False,
+                            rejection_reason=str(exc),
+                        )
+                        order = self._execution.process_fill(client_order_id=client_order_id, fill_result=fill)
+                    if fill.is_filled:
+                        self._ledger.mark_to_market(target_quote.bid_price)
+                        message = (
+                            f"本地模拟成交：{direction.value} {fill.filled_grams}g @ {fill.filled_price}，"
+                            f"手续费 {fill.fee_cny} 元"
+                        )
+                    else:
+                        message = f"本地模拟未成交：{fill.rejection_reason or 'UNKNOWN'}"
+
+            if self._state_store is not None and (
+                approved_dec.action in (DecisionAction.BUY, DecisionAction.SELL) or self._risk_state != prev_risk_state
+            ):
+                self._state_store.save_control_state(
+                    self._risk_state,
+                    self._execution.is_kill_switch_active(),
+                    last_signal_at=self._last_signal_at,
+                    scope=self._paper_scope,
+                )
+
+            return PaperStepResult(
+                as_of=now,
+                product_code=target_quote.product_code,
+                quote_id=target_quote.quote_id,
+                prediction=pred,
+                raw_decision=raw_dec,
+                approved_decision=approved_dec,
+                risk_violations=violations,
+                order=order,
+                fill=fill,
+                snapshot=self._ledger.take_snapshot(now),
+                message=message,
+            )
 
     def submit_local_order(
         self,

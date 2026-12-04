@@ -216,15 +216,18 @@ class RuntimeStateRepository:
         risk_state: RiskState,
         kill_switch_active: bool,
         last_signal_at: datetime | None,
+        *,
+        scope: str | None = None,
     ) -> None:
-        existing = session.get(ControlStateRecord, self._DEFAULT_SCOPE)
+        target_scope = scope or self._DEFAULT_SCOPE
+        existing = session.get(ControlStateRecord, target_scope)
         effective_last_signal = (
             self._format_utc(last_signal_at)
             if last_signal_at is not None
             else (existing.last_signal_at if existing is not None else None)
         )
         stmt = insert(ControlStateRecord).values(
-            scope=self._DEFAULT_SCOPE,
+            scope=target_scope,
             risk_state=risk_state.value,
             kill_switch_active=kill_switch_active,
             last_signal_at=effective_last_signal,
@@ -363,10 +366,11 @@ class RuntimeStateRepository:
             for instruction in instructions:
                 self._upsert_batch_in_session(session, instruction)
 
-    def load_control_state(self) -> tuple[RiskState, bool]:
+    def load_control_state(self, *, scope: str | None = None) -> tuple[RiskState, bool]:
         """读取风控状态与 Kill-Switch 急停标志。"""
+        target_scope = scope or self._DEFAULT_SCOPE
         with Session(self._engine) as session:
-            row = session.get(ControlStateRecord, self._DEFAULT_SCOPE)
+            row = session.get(ControlStateRecord, target_scope)
         if row is None:
             return RiskState.NORMAL, False
         return RiskState(row.risk_state), bool(row.kill_switch_active)
@@ -377,10 +381,11 @@ class RuntimeStateRepository:
         kill_switch_active: bool,
         *,
         last_signal_at: datetime | None = None,
+        scope: str | None = None,
     ) -> None:
         """持久化风控状态、Kill-Switch 急停标志与可选冷却时间。"""
         with SQLiteDatabase.write_session(self._engine) as session:
-            self._save_control_in_session(session, risk_state, kill_switch_active, last_signal_at)
+            self._save_control_in_session(session, risk_state, kill_switch_active, last_signal_at, scope=scope)
 
     def save_alert_and_control_state(
         self,
@@ -395,26 +400,29 @@ class RuntimeStateRepository:
             self._upsert_alert_in_session(session, alert)
             self._save_control_in_session(session, risk_state, kill_switch_active, last_signal_at)
 
-    def load_last_signal_at(self) -> datetime | None:
+    def load_last_signal_at(self, *, scope: str | None = None) -> datetime | None:
         """读取最近一次交易信号触发时间（用于信号冷却期控制）。"""
+        target_scope = scope or self._DEFAULT_SCOPE
         with Session(self._engine) as session:
-            row = session.get(ControlStateRecord, self._DEFAULT_SCOPE)
+            row = session.get(ControlStateRecord, target_scope)
         return self._parse_utc(row.last_signal_at) if row is not None else None
 
-    def save_kill_switch_state(self, kill_switch_active: bool) -> None:
+    def save_kill_switch_state(self, kill_switch_active: bool, *, scope: str | None = None) -> None:
         """原子更新急停开关状态，保留当前风控状态与最近信号时间。"""
+        target_scope = scope or self._DEFAULT_SCOPE
         with SQLiteDatabase.write_session(self._engine) as session:
-            existing = session.get(ControlStateRecord, self._DEFAULT_SCOPE)
+            existing = session.get(ControlStateRecord, target_scope)
             risk_state = RiskState(existing.risk_state) if existing is not None else RiskState.NORMAL
-            self._save_control_in_session(session, risk_state, kill_switch_active, None)
+            self._save_control_in_session(session, risk_state, kill_switch_active, None, scope=target_scope)
 
-    def save_last_signal_at(self, signal_at: datetime) -> None:
+    def save_last_signal_at(self, signal_at: datetime, *, scope: str | None = None) -> None:
         """更新最近一次交易信号触发时间，保留当前风控与急停状态。"""
+        target_scope = scope or self._DEFAULT_SCOPE
         with SQLiteDatabase.write_session(self._engine) as session:
-            existing = session.get(ControlStateRecord, self._DEFAULT_SCOPE)
+            existing = session.get(ControlStateRecord, target_scope)
             risk_state = RiskState(existing.risk_state) if existing is not None else RiskState.NORMAL
             kill_switch = bool(existing.kill_switch_active) if existing is not None else False
-            self._save_control_in_session(session, risk_state, kill_switch, signal_at)
+            self._save_control_in_session(session, risk_state, kill_switch, signal_at, scope=target_scope)
 
     def load_news_events(self, *, limit: int | None = None, published_since: datetime | None = None) -> list[NewsEvent]:
         """读取持久化的新闻风控事件，可按时间或条数限制范围。"""

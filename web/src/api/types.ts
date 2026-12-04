@@ -199,7 +199,13 @@ export interface GoldUnifiedTrainRequest {
   snapshot_id: string;
   backbone_family: "timesfm" | "kronos";
   horizons: HoldingPeriod[];
+  backbone_checkpoint_sha256?: string;
+  feature_version?: string;
+  label_version?: string;
+  train_ratio?: number;
+  cal_ratio?: number;
   num_boost_round?: number;
+  min_cal_samples?: number;
   seed?: number;
 }
 
@@ -667,6 +673,9 @@ export interface LightGBMTrainReport {
 
 export interface LightGBMBacktestRequest {
   product_code?: string;
+  start_time?: string;
+  end_time?: string;
+  quotes_file?: string;
   allow_cross_source?: boolean;
   initial_cash?: number;
   trade_grams?: number;

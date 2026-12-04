@@ -24,6 +24,10 @@ describe("Code Review 回归测试", () => {
       initial_cash: 100000,
       trade_grams: 2,
       dca_step_interval: 5,
+      allow_cross_source: false,
+      edge_threshold: 0.001,
+      use_lcb_gate: true,
+      apply_news_risk: false,
     });
   });
 
