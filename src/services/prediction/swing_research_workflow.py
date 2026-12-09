@@ -2928,10 +2928,10 @@ class SwingResearchWorkflowService:
             if qualified_trajs:
                 qualified_trajs.sort(
                     key=lambda x: (
-                        -(
-                            float(x["cumulative_realized_net_pnl_cny"])
-                            if x.get("cumulative_realized_net_pnl_cny") is not None
-                            else -1e18
+                        -FullPipelineSearchService.compute_risk_adjusted_rank_score(
+                            cumulative_realized_net_pnl_cny=x.get("cumulative_realized_net_pnl_cny"),
+                            median_e11_return_pct=x.get("median_e11_return_pct"),
+                            worst_fold_max_drawdown_pct=x.get("worst_fold_max_drawdown_pct"),
                         ),
                         float(x["worst_fold_max_drawdown_pct"])
                         if x.get("worst_fold_max_drawdown_pct") is not None
@@ -2960,10 +2960,12 @@ class SwingResearchWorkflowService:
             ranked_modes = sorted(
                 recomputed_mode_winners.keys(),
                 key=lambda mk: (
-                    -(
-                        float(recomputed_mode_winners[mk]["cumulative_realized_net_pnl_cny"])
-                        if recomputed_mode_winners[mk].get("cumulative_realized_net_pnl_cny") is not None
-                        else -1e18
+                    -FullPipelineSearchService.compute_risk_adjusted_rank_score(
+                        cumulative_realized_net_pnl_cny=recomputed_mode_winners[mk].get(
+                            "cumulative_realized_net_pnl_cny"
+                        ),
+                        median_e11_return_pct=recomputed_mode_winners[mk].get("median_e11_return_pct"),
+                        worst_fold_max_drawdown_pct=recomputed_mode_winners[mk].get("worst_fold_max_drawdown_pct"),
                     ),
                     float(recomputed_mode_winners[mk]["worst_fold_max_drawdown_pct"])
                     if recomputed_mode_winners[mk].get("worst_fold_max_drawdown_pct") is not None

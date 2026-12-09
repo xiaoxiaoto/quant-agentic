@@ -146,6 +146,21 @@ class FullPipelineSearchService:
         (600, 64, 48),
         (1500, 180, 96),
     )
+    _DAY_LOOKBACK_CANDIDATES: ClassVar[tuple[tuple[int, int], ...]] = (
+        (180, 90),
+        (120, 60),
+    )
+    _H1_LOOKBACK_CANDIDATES: ClassVar[tuple[tuple[int, int], ...]] = (
+        (3000, 1000),
+        (2000, 600),
+    )
+    _SUBHOUR_LOOKBACK_CANDIDATES: ClassVar[tuple[tuple[int, int], ...]] = (
+        (12000, 4000),
+        (8000, 2500),
+    )
+    _RANK_MDD_PENALTY_WEIGHT: ClassVar[float] = 2.5
+    _RANK_RETURN_MDD_PENALTY_WEIGHT: ClassVar[float] = 0.8
+    _MAX_QUALIFIED_WORST_FOLD_MDD_PCT: ClassVar[float] = 10.0
 
     def __init__(
         self,
@@ -182,42 +197,71 @@ class FullPipelineSearchService:
         )
         enable_bases = bool(request.enable_base_models) and request.base_factor_group != "tabular_only"
         effective_base_group: BaseFactorGroup = request.base_factor_group if enable_bases else "tabular_only"
-        return FullPipelineExperimentRequest(
-            evaluation_mode="research",
-            instrument_id=request.instrument_id,
-            kline_product=kline_product,
-            kline_interval=request.kline_interval,
-            kline_source=request.kline_source,
-            as_of=as_of_utc,
-            horizons=default_horizons,
-            spread_pct=request.spread_pct,
-            enable_hmm=True,
-            hmm_n_states=3,
-            enable_base_models=enable_bases,
-            base_factor_group=effective_base_group,
-            frozen_timesfm_model_id=frozen_models.timesfm.model_id if (enable_bases and frozen_models) else None,
-            frozen_kronos_model_id=frozen_models.kronos.model_id if (enable_bases and frozen_models) else None,
-            base_factor_stride=request.base_factor_stride,
-            kronos_sample_count=request.kronos_sample_count,
-            group_dropout_rate=request.group_dropout_rate,
-            num_boost_round=80,
-            learning_rate=0.03,
-            lambda_downside=0.0,
-            lambda_uncertainty=0.0,
-            entry_threshold=0.0,
-            exit_threshold=-0.004,
-            hmm_switch_prob_threshold=0.35,
-            hmm_entry_penalty=0.0,
-            trailing_stop_vol_scale=request.trailing_stop_vol_scale,
-            max_gold_exposure_pct=0.60,
-            proposed_position_pct=0.50,
-            other_instruments_exposure_cny=request.other_instruments_exposure_cny,
-            cooldown_seconds=86400.0,
-            session_mode=request.session_mode,
-            session_ablation=request.session_ablation,
-            include_basis_factors=request.include_basis_factors,
-            auto_promote=False,
+        base_kwargs: dict[str, Any] = {
+            "evaluation_mode": "research",
+            "instrument_id": request.instrument_id,
+            "kline_product": kline_product,
+            "kline_interval": request.kline_interval,
+            "kline_source": request.kline_source,
+            "as_of": as_of_utc,
+            "horizons": default_horizons,
+            "spread_pct": request.spread_pct,
+            "enable_hmm": True,
+            "hmm_n_states": 3,
+            "enable_base_models": enable_bases,
+            "base_factor_group": effective_base_group,
+            "frozen_timesfm_model_id": frozen_models.timesfm.model_id if (enable_bases and frozen_models) else None,
+            "frozen_kronos_model_id": frozen_models.kronos.model_id if (enable_bases and frozen_models) else None,
+            "base_factor_stride": request.base_factor_stride,
+            "kronos_sample_count": request.kronos_sample_count,
+            "group_dropout_rate": request.group_dropout_rate,
+            "num_boost_round": 80,
+            "learning_rate": 0.03,
+            "lambda_downside": 0.0,
+            "lambda_uncertainty": 0.0,
+            "entry_threshold": 0.0,
+            "exit_threshold": -0.004,
+            "hmm_switch_prob_threshold": 0.35,
+            "hmm_entry_penalty": 0.0,
+            "regime_drawdown_gate_pct": 0.0 if request.intraday_mode else 0.03,
+            "regime_drawdown_force_exit": not request.intraday_mode,
+            "regime_drawdown_reentry_ratio": 0.33,
+            "allow_horizon_rollover": not request.intraday_mode,
+            "trailing_stop_vol_scale": request.trailing_stop_vol_scale,
+            "max_gold_exposure_pct": 0.60,
+            "proposed_position_pct": 0.50,
+            "other_instruments_exposure_cny": request.other_instruments_exposure_cny,
+            "cooldown_seconds": 86400.0,
+            "session_mode": request.session_mode,
+            "session_ablation": request.session_ablation,
+            "include_basis_factors": request.include_basis_factors,
+            "auto_promote": False,
+        }
+        mode_overrides = FullPipelineEvaluator.default_params_for_session_mode(
+            request.session_mode,
+            intraday_mode=request.intraday_mode,
         )
+        if mode_overrides:
+            # 尊重调用方显式指定的 candidate_horizons 与 session_ablation；日线沿用日线默认持有期
+            allowed_h = set(request.candidate_horizons) if request.candidate_horizons else None
+            mode_h = mode_overrides.get("horizons")
+            if request.kline_interval == "day" or (
+                allowed_h is not None and mode_h and not all(h in allowed_h for h in mode_h)
+            ):
+                mode_overrides.pop("horizons", None)
+            if request.session_ablation is not None:
+                mode_overrides.pop("session_ablation", None)
+            base_kwargs.update(mode_overrides)
+        return FullPipelineExperimentRequest(**base_kwargs)
+
+    @classmethod
+    def _swing_lookback_candidates_for_interval(cls, interval: str) -> tuple[tuple[int, int], ...]:
+        """按 K 线周期返回波段训练滚动窗口与样本半衰期候选。"""
+        if interval == "day":
+            return cls._DAY_LOOKBACK_CANDIDATES
+        if interval in {"m60", "h1"}:
+            return cls._H1_LOOKBACK_CANDIDATES
+        return cls._SUBHOUR_LOOKBACK_CANDIDATES
 
     @staticmethod
     def _param_fingerprint(params: FullPipelineExperimentRequest) -> tuple[Any, ...]:
@@ -239,6 +283,8 @@ class FullPipelineSearchService:
             round(params.hmm_entry_penalty, 6) if params.enable_hmm else 0.0,
             round(params.vol_adaptive_threshold_scale, 6),
             round(params.regime_drawdown_gate_pct, 6),
+            params.regime_drawdown_force_exit,
+            round(params.regime_drawdown_reentry_ratio, 4) if params.regime_drawdown_force_exit else 0.0,
             params.trend_ma_gate_days,
             params.include_macro_cross_factors,
             round(params.trailing_stop_vol_mult, 6),
@@ -250,6 +296,7 @@ class FullPipelineSearchService:
             ),
             round(params.cooldown_seconds, 2),
             params.max_holding_days,
+            params.allow_horizon_rollover,
             params.max_holding_minutes,
             round(params.proposed_position_pct, 6),
             round(params.max_gold_exposure_pct, 6),
@@ -907,15 +954,14 @@ class FullPipelineSearchService:
         )
         return all(math.isfinite(v) for v in values)
 
-    @staticmethod
-    def _rank_key(candidate: FullPipelineCandidateResult) -> tuple[float, float, int]:
-        """按三折累计已实现扣费净利润降序（缺省回退中位数收益率）、最差折最大回撤升序、生成顺序升序排序。"""
-        if candidate.cumulative_realized_net_pnl_cny is not None:
-            primary_score = candidate.cumulative_realized_net_pnl_cny
-        elif candidate.median_e11_return_pct is not None:
-            primary_score = candidate.median_e11_return_pct
-        else:
-            primary_score = -1e18
+    @classmethod
+    def _rank_key(cls, candidate: FullPipelineCandidateResult) -> tuple[float, float, int]:
+        """按风险调整后的滚动验证主得分降序、最差折最大回撤升序、生成顺序升序排序。"""
+        primary_score = cls.compute_risk_adjusted_rank_score(
+            cumulative_realized_net_pnl_cny=candidate.cumulative_realized_net_pnl_cny,
+            median_e11_return_pct=candidate.median_e11_return_pct,
+            worst_fold_max_drawdown_pct=candidate.worst_fold_max_drawdown_pct,
+        )
         worst_mdd = candidate.worst_fold_max_drawdown_pct if candidate.worst_fold_max_drawdown_pct is not None else 1e18
         return (-primary_score, worst_mdd, candidate.generation_order)
 
@@ -1072,6 +1118,10 @@ class FullPipelineSearchService:
             disqualification_reason = "；".join(invalid_reasons)
         elif min_trades < 1:
             disqualification_reason = "存在验证折往返交易次数不足 1 笔"
+        elif worst_mdd is not None and worst_mdd > self._MAX_QUALIFIED_WORST_FOLD_MDD_PCT:
+            disqualification_reason = (
+                f"最差验证折最大回撤 {worst_mdd:.2f}% 超过准入上限 {self._MAX_QUALIFIED_WORST_FOLD_MDD_PCT:.2f}%"
+            )
         else:
             qualified = True
 
@@ -2334,6 +2384,24 @@ class FullPipelineSearchService:
         # 留出预占保持 reserved，直到调用方通过 repo.save(final_report) 完成报告原子落盘与回读校验后再标记 completed
         return final_report
 
+    @classmethod
+    def compute_risk_adjusted_rank_score(
+        cls,
+        *,
+        cumulative_realized_net_pnl_cny: float | None,
+        median_e11_return_pct: float | None,
+        worst_fold_max_drawdown_pct: float | None,
+        initial_cash_cny: float = FullPipelineEvaluator.DEFAULT_INITIAL_CASH_CNY,
+    ) -> float:
+        """计算风险调整后的滚动验证排序主得分：在扣费净利润中扣除最差折回撤风险惩罚，抑制单边牛市淘汰防御参数。"""
+        mdd = max(0.0, float(worst_fold_max_drawdown_pct)) if worst_fold_max_drawdown_pct is not None else 0.0
+        if cumulative_realized_net_pnl_cny is not None:
+            mdd_penalty_cny = cls._RANK_MDD_PENALTY_WEIGHT * initial_cash_cny * (mdd / 100.0)
+            return float(cumulative_realized_net_pnl_cny) - mdd_penalty_cny
+        if median_e11_return_pct is not None:
+            return float(median_e11_return_pct) - cls._RANK_RETURN_MDD_PENALTY_WEIGHT * mdd
+        return -1e18
+
     @staticmethod
     def validate_v1_quote_window_coverage(
         *,
@@ -3050,10 +3118,18 @@ class FullPipelineSearchService:
         seen_fingerprints: set[tuple[Any, ...]] = set()
         generation_counter = 0
 
-        def _eval_batch(stage_name: str, proposals: Sequence[FullPipelineExperimentRequest]) -> None:
+        def _eval_batch(
+            stage_name: str,
+            proposals: Sequence[FullPipelineExperimentRequest],
+            *,
+            budget_cap: int | None = None,
+        ) -> None:
             nonlocal generation_counter
+            effective_cap = (
+                min(request.max_candidates, budget_cap) if budget_cap is not None else request.max_candidates
+            )
             for proposal in proposals:
-                if len(evaluated) >= request.max_candidates:
+                if len(evaluated) >= effective_cap:
                     break
                 fp = self._param_fingerprint(proposal)
                 if fp in seen_fingerprints:
@@ -3153,29 +3229,54 @@ class FullPipelineSearchService:
             [anchor_1b.model_copy(update={"horizons": list(h_tuple)}) for h_tuple in horizon_sets],
         )
 
-        # 阶段 2：融合 LightGBM 训练参数
+        # 阶段 2：融合 LightGBM 训练参数与样本滚动窗口/半衰期衰减
         anchor_2 = _current_anchor()
-        _eval_batch(
-            "stage2_fusion_lgb",
-            [
+        stage2_proposals: list[FullPipelineExperimentRequest] = [
+            *(
                 anchor_2.model_copy(update={"num_boost_round": rounds, "learning_rate": lr})
                 for rounds, lr in self._LGB_CANDIDATES
-            ],
-        )
-
-        # 阶段 3：多周期仲裁与进出场信号参数
-        anchor_3 = _current_anchor()
-        stage3_proposals: list[FullPipelineExperimentRequest] = [
-            anchor_3.model_copy(update={"lambda_downside": 0.0, "lambda_uncertainty": 0.0, "hmm_entry_penalty": 0.0}),
-            anchor_3.model_copy(update={"lambda_downside": 0.1, "lambda_uncertainty": 0.1, "hmm_entry_penalty": 0.0}),
-            *(anchor_3.model_copy(update={"lambda_downside": val}) for val in self._LAMBDA_DOWNSIDE_VALUES),
-            *(anchor_3.model_copy(update={"lambda_uncertainty": val}) for val in self._LAMBDA_UNCERTAINTY_VALUES),
-            *(anchor_3.model_copy(update={"entry_threshold": val}) for val in self._ENTRY_THRESHOLD_VALUES),
-            *(anchor_3.model_copy(update={"exit_threshold": val}) for val in self._EXIT_THRESHOLD_VALUES),
+            ),
             *(
-                anchor_3.model_copy(update={"vol_adaptive_threshold_scale": val})
-                for val in self._VOL_ADAPTIVE_SCALE_VALUES
-                if val > 0.0
+                anchor_2.model_copy(update={"training_lookback_bars": lb, "training_half_life_samples": hl})
+                for lb, hl in self._swing_lookback_candidates_for_interval(request.kline_interval)
+            ),
+        ]
+        _eval_batch("stage2_fusion_lgb", stage2_proposals)
+
+        # 阶段 3：多周期仲裁、防御门控与进出场信号参数（为阶段 4 预留固定预算避免止盈止损与仓位被截断）
+        anchor_3 = _current_anchor()
+        stage4_reserve = min(14, max(8, request.max_candidates // 4)) if request.max_candidates >= 16 else 0
+        stage3_cap = max(len(evaluated), request.max_candidates - stage4_reserve)
+        stage3_proposals: list[FullPipelineExperimentRequest] = [
+            anchor_3.model_copy(
+                update={
+                    "regime_drawdown_gate_pct": 0.03,
+                    "regime_drawdown_force_exit": True,
+                    "regime_drawdown_reentry_ratio": 0.33,
+                    "allow_horizon_rollover": True,
+                }
+            ),
+            anchor_3.model_copy(
+                update={
+                    "regime_drawdown_gate_pct": 0.03,
+                    "regime_drawdown_force_exit": True,
+                    "regime_drawdown_reentry_ratio": 0.50,
+                    "allow_horizon_rollover": True,
+                }
+            ),
+            anchor_3.model_copy(
+                update={
+                    "regime_drawdown_gate_pct": 0.04,
+                    "regime_drawdown_force_exit": True,
+                    "regime_drawdown_reentry_ratio": 0.50,
+                    "allow_horizon_rollover": True,
+                }
+            ),
+            anchor_3.model_copy(update={"allow_horizon_rollover": True}),
+            *(
+                anchor_3.model_copy(update={"trend_ma_gate_days": val})
+                for val in self._TREND_MA_GATE_DAYS_VALUES
+                if val > 0
             ),
             *(
                 anchor_3.model_copy(update={"regime_drawdown_gate_pct": val})
@@ -3183,13 +3284,21 @@ class FullPipelineSearchService:
                 if val > 0.0
             ),
             *(
-                anchor_3.model_copy(update={"trend_ma_gate_days": val})
-                for val in self._TREND_MA_GATE_DAYS_VALUES
-                if val > 0
+                anchor_3.model_copy(update={"vol_adaptive_threshold_scale": val})
+                for val in self._VOL_ADAPTIVE_SCALE_VALUES
+                if val > 0.0
             ),
-            anchor_3.model_copy(update={"include_macro_cross_factors": True}),
-            anchor_3.model_copy(update={"trend_ma_gate_days": 25, "include_macro_cross_factors": True}),
+            anchor_3.model_copy(update={"allow_horizon_rollover": True, "trend_ma_gate_days": 25}),
+            anchor_3.model_copy(update={"allow_horizon_rollover": True, "regime_drawdown_gate_pct": 0.04}),
             anchor_3.model_copy(update={"vol_adaptive_threshold_scale": 1.0, "regime_drawdown_gate_pct": 0.04}),
+            anchor_3.model_copy(update={"trend_ma_gate_days": 25, "include_macro_cross_factors": True}),
+            anchor_3.model_copy(update={"include_macro_cross_factors": True}),
+            anchor_3.model_copy(update={"lambda_downside": 0.0, "lambda_uncertainty": 0.0, "hmm_entry_penalty": 0.0}),
+            anchor_3.model_copy(update={"lambda_downside": 0.1, "lambda_uncertainty": 0.1, "hmm_entry_penalty": 0.0}),
+            *(anchor_3.model_copy(update={"lambda_downside": val}) for val in self._LAMBDA_DOWNSIDE_VALUES),
+            *(anchor_3.model_copy(update={"lambda_uncertainty": val}) for val in self._LAMBDA_UNCERTAINTY_VALUES),
+            *(anchor_3.model_copy(update={"entry_threshold": val}) for val in self._ENTRY_THRESHOLD_VALUES),
+            *(anchor_3.model_copy(update={"exit_threshold": val}) for val in self._EXIT_THRESHOLD_VALUES),
             anchor_3.model_copy(update={"entry_threshold": 0.001, "exit_threshold": -0.006}),
         ]
         if anchor_3.enable_hmm:
@@ -3199,7 +3308,7 @@ class FullPipelineSearchService:
             stage3_proposals.extend(
                 anchor_3.model_copy(update={"hmm_switch_prob_threshold": val}) for val in self._HMM_SWITCH_VALUES
             )
-        _eval_batch("stage3_arbitration_signal", stage3_proposals)
+        _eval_batch("stage3_arbitration_signal", stage3_proposals, budget_cap=stage3_cap)
 
         # 阶段 4：持仓冷却、动态止盈止损与组合敞口参数
         anchor_4 = _current_anchor()
@@ -3218,8 +3327,17 @@ class FullPipelineSearchService:
             *(anchor_4.model_copy(update={"trailing_stop_vol_mult": val}) for val in ts_values if val > 0.0),
             *(anchor_4.model_copy(update={"take_profit_vol_mult": val}) for val in tp_values if val > 0.0),
             anchor_4.model_copy(update={"trailing_stop_vol_mult": combo_ts, "take_profit_vol_mult": combo_tp}),
+            anchor_4.model_copy(update={"allow_horizon_rollover": True, "trailing_stop_vol_mult": combo_ts}),
             anchor_4.model_copy(update={"trailing_stop_vol_mult": 2.5, "cooldown_seconds": 259200.0}),
             *(anchor_4.model_copy(update={"cooldown_seconds": val}) for val in self._COOLDOWN_VALUES),
+            *(
+                [
+                    anchor_4.model_copy(update={"proposed_position_pct": 0.65, "max_gold_exposure_pct": 0.75}),
+                    anchor_4.model_copy(update={"proposed_position_pct": 0.80, "max_gold_exposure_pct": 0.85}),
+                ]
+                if (0.0 < anchor_4.regime_drawdown_gate_pct <= 0.035 and anchor_4.regime_drawdown_force_exit)
+                else []
+            ),
             *(anchor_4.model_copy(update={"proposed_position_pct": val}) for val in self._POSITION_VALUES),
             *(anchor_4.model_copy(update={"max_gold_exposure_pct": val}) for val in self._EXPOSURE_VALUES),
             anchor_4.model_copy(update={"proposed_position_pct": 0.40, "max_gold_exposure_pct": 0.45}),

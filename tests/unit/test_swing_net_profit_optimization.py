@@ -595,3 +595,240 @@ def test_swing_search_request_allows_multi_stage_budget_and_new_swing_factors() 
     assert req.max_candidates == 56
     for name in ("vol_regime_ratio_5_20", "rebound_from_low_20", "momentum_persistence_10"):
         assert name in FusionFactorBuilder.SWING_FACTOR_NAMES
+
+
+def test_allow_horizon_rollover_avoids_forced_churn_when_signal_not_selling() -> None:
+    """启用持有期顺延时，到期未触发卖出与亏损熔断应继续持仓而不强制平仓换手。"""
+    t0 = datetime(2026, 6, 1, 0, 0, tzinfo=UTC)
+    bars: list[KLineBar] = []
+    for i in range(12):
+        ts = t0 + timedelta(days=i)
+        px = 600.0 + i * 2.0
+        bars.append(
+            KLineBar(
+                product_code="WG-XAUUSD",
+                interval="day",
+                source="dukascopy_bid",
+                bar_time=ts,
+                trade_date=ts.strftime("%Y-%m-%d"),
+                open_price=px,
+                high_price=px + 1.0,
+                low_price=px - 1.0,
+                close_price=px + 0.5,
+                collected_at=ts,
+                available_at=ts,
+            )
+        )
+    signals = [1] + [0] * (len(bars) - 1)
+    horizons: list[HoldingPeriod | None] = [HoldingPeriod.D1] * len(bars)
+    fee_rule = FeeRule(buy_fee_rate=0.0, sell_fee_rate=0.005)
+
+    fills_strict: list[dict[str, object]] = []
+    FullPipelineEvaluator.simulate_strategy(
+        bars=bars,
+        start_idx=0,
+        signals=signals,
+        fee_rule=fee_rule,
+        spread_pct=0.002,
+        use_state_machine=True,
+        use_portfolio_gate=True,
+        max_gold_exposure_pct=0.60,
+        instrument_id="CZBANK_GOLD",
+        cooldown_seconds=0.0,
+        strict_open_time=False,
+        execution_log=fills_strict,
+        signal_horizons=horizons,
+        allow_horizon_rollover=False,
+    )
+    assert any(f.get("reason") == "MAX_HOLDING_DAYS" for f in fills_strict)
+
+    fills_rollover: list[dict[str, object]] = []
+    FullPipelineEvaluator.simulate_strategy(
+        bars=bars,
+        start_idx=0,
+        signals=signals,
+        fee_rule=fee_rule,
+        spread_pct=0.002,
+        use_state_machine=True,
+        use_portfolio_gate=True,
+        max_gold_exposure_pct=0.60,
+        instrument_id="CZBANK_GOLD",
+        cooldown_seconds=0.0,
+        strict_open_time=False,
+        execution_log=fills_rollover,
+        signal_horizons=horizons,
+        allow_horizon_rollover=True,
+    )
+    assert not any(f.get("reason") == "MAX_HOLDING_DAYS" for f in fills_rollover)
+    assert sum(1 for f in fills_rollover if f.get("action") == "BUY") == 1
+
+
+def test_rank_key_penalizes_excessive_worst_fold_drawdown() -> None:
+    """风险调整排序应在净利略低但最差折回撤显著更低时优先选择防御型候选。"""
+    from src.contracts.schemas.fusion import FullPipelineCandidateResult
+
+    base_params = FullPipelineExperimentRequest(
+        evaluation_mode="research",
+        instrument_id="CZBANK_GOLD",
+        kline_product="WG-XAUUSD",
+        kline_interval="m15",
+        kline_source="dukascopy_bid",
+        as_of=datetime(2026, 10, 19, 14, 0, tzinfo=UTC),
+        horizons=[HoldingPeriod.W1],
+    )
+    unprotected = FullPipelineCandidateResult(
+        candidate_id="cand_unprotected",
+        stage="stage3_arbitration_signal",
+        generation_order=1,
+        params=base_params,
+        qualified=True,
+        cumulative_realized_net_pnl_cny=18000.0,
+        median_e11_return_pct=4.0,
+        worst_fold_max_drawdown_pct=6.5,
+        min_fold_trade_count=3,
+    )
+    defensive = FullPipelineCandidateResult(
+        candidate_id="cand_defensive",
+        stage="stage4_state_portfolio",
+        generation_order=2,
+        params=base_params.model_copy(update={"trend_ma_gate_days": 25, "trailing_stop_vol_mult": 2.5}),
+        qualified=True,
+        cumulative_realized_net_pnl_cny=15500.0,
+        median_e11_return_pct=3.2,
+        worst_fold_max_drawdown_pct=3.0,
+        min_fold_trade_count=3,
+    )
+    winner = FullPipelineSearchService._pick_best_qualified([unprotected, defensive])
+    assert winner is not None
+    assert winner.candidate_id == "cand_defensive"
+
+
+def test_swing_lookback_candidates_and_rollover_fingerprint() -> None:
+    """不同周期应返回匹配的滚动训练窗口与半衰期候选，且 allow_horizon_rollover 计入参数指纹去重。"""
+    assert FullPipelineSearchService._swing_lookback_candidates_for_interval("day") == ((180, 90), (120, 60))
+    assert FullPipelineSearchService._swing_lookback_candidates_for_interval("m60") == ((3000, 1000), (2000, 600))
+    assert FullPipelineSearchService._swing_lookback_candidates_for_interval("m15") == ((12000, 4000), (8000, 2500))
+
+    base_params = FullPipelineExperimentRequest(
+        evaluation_mode="research",
+        instrument_id="CZBANK_GOLD",
+        kline_product="WG-XAUUSD",
+        kline_interval="m15",
+        kline_source="dukascopy_bid",
+        as_of=datetime(2026, 10, 19, 14, 0, tzinfo=UTC),
+        horizons=[HoldingPeriod.W1],
+    )
+    fp_off = FullPipelineSearchService._param_fingerprint(base_params)
+    fp_on = FullPipelineSearchService._param_fingerprint(
+        base_params.model_copy(update={"allow_horizon_rollover": True})
+    )
+    assert fp_off != fp_on
+    fp_dd_exit = FullPipelineSearchService._param_fingerprint(
+        base_params.model_copy(
+            update={
+                "regime_drawdown_gate_pct": 0.03,
+                "regime_drawdown_force_exit": True,
+                "regime_drawdown_reentry_ratio": 0.33,
+            }
+        )
+    )
+    fp_dd_entry_only = FullPipelineSearchService._param_fingerprint(
+        base_params.model_copy(
+            update={
+                "regime_drawdown_gate_pct": 0.03,
+                "regime_drawdown_force_exit": False,
+            }
+        )
+    )
+    assert fp_dd_exit != fp_dd_entry_only
+
+
+def test_swing_baseline_enables_drawdown_hysteresis_and_stronger_penalty() -> None:
+    """波段搜索默认基线应内置回撤回滞主动退出与持有期顺延，且排序风险惩罚权重已提升。"""
+    as_of = datetime(2026, 12, 8, 1, 0, tzinfo=UTC)
+    swing_req = FullPipelineSearchRequest(
+        instrument_id="CZBANK_GOLD",
+        kline_product="WG-XAUUSD",
+        kline_interval="m15",
+        kline_source="dukascopy_bid",
+        as_of=as_of,
+    )
+    swing_base = FullPipelineSearchService._build_baseline_params(swing_req, kline_product="WG-XAUUSD", as_of_utc=as_of)
+    assert swing_base.regime_drawdown_gate_pct == 0.03
+    assert swing_base.regime_drawdown_force_exit is True
+    assert swing_base.regime_drawdown_reentry_ratio == 0.33
+    assert swing_base.allow_horizon_rollover is True
+
+    intraday_req = swing_req.model_copy(update={"intraday_mode": True})
+    intraday_base = FullPipelineSearchService._build_baseline_params(
+        intraday_req, kline_product="WG-XAUUSD", as_of_utc=as_of
+    )
+    assert intraday_base.regime_drawdown_gate_pct == 0.0
+    assert intraday_base.regime_drawdown_force_exit is False
+    assert intraday_base.allow_horizon_rollover is False
+
+    score = FullPipelineSearchService.compute_risk_adjusted_rank_score(
+        cumulative_realized_net_pnl_cny=10000.0,
+        median_e11_return_pct=2.0,
+        worst_fold_max_drawdown_pct=4.0,
+    )
+    assert score == 0.0
+
+
+def test_per_session_mode_default_params_for_all_four_modes() -> None:
+    """四个盘型（asia/europe/us/fused）均应加载各自验证通过的默认参数。"""
+    from src.contracts.enums.trading import SessionFactorAblation, SessionMode
+
+    as_of = datetime(2026, 12, 8, 1, 0, tzinfo=UTC)
+    expected = {
+        SessionMode.ASIA: (
+            [HoldingPeriod.W1, HoldingPeriod.W2],
+            3,
+            0,
+            259200.0,
+            SessionFactorAblation.ASIA_FACTORS,
+        ),
+        SessionMode.EUROPE: (
+            [HoldingPeriod.W1],
+            2,
+            25,
+            86400.0,
+            SessionFactorAblation.SESSION_TAGS,
+        ),
+        SessionMode.US: (
+            [HoldingPeriod.W1],
+            3,
+            0,
+            259200.0,
+            SessionFactorAblation.US_FACTORS,
+        ),
+        SessionMode.FUSED: (
+            [HoldingPeriod.W1],
+            3,
+            0,
+            259200.0,
+            SessionFactorAblation.US_FACTORS,
+        ),
+    }
+    for mode, (exp_h, exp_hmm, exp_ma, exp_cd, exp_abl) in expected.items():
+        req = FullPipelineSearchRequest(
+            instrument_id="CZBANK_GOLD",
+            kline_product="WG-XAUUSD",
+            kline_interval="m15",
+            kline_source="dukascopy_bid",
+            as_of=as_of,
+            candidate_horizons=list(FullPipelineEvaluator.SWING_HORIZON_POOL),
+            session_mode=mode,
+        )
+        base = FullPipelineSearchService._build_baseline_params(req, kline_product="WG-XAUUSD", as_of_utc=as_of)
+        assert base.horizons == exp_h
+        assert base.hmm_n_states == exp_hmm
+        assert base.trend_ma_gate_days == exp_ma
+        assert base.cooldown_seconds == exp_cd
+        assert base.session_ablation == exp_abl
+        assert base.regime_drawdown_gate_pct == 0.03
+        assert base.regime_drawdown_force_exit is True
+        assert base.regime_drawdown_reentry_ratio == 0.33
+        assert base.allow_horizon_rollover is True
+        assert base.proposed_position_pct == 0.80
+        assert base.max_gold_exposure_pct == 0.85

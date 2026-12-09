@@ -100,9 +100,7 @@ class JDSimAutoTrader:
                 pred.net_return_lcb if pred is not None else (app_dec.net_return_lcb if app_dec is not None else None)
             ),
             "win_probability": (
-                pred.win_probability
-                if pred is not None
-                else (app_dec.win_probability if app_dec is not None else None)
+                pred.win_probability if pred is not None else (app_dec.win_probability if app_dec is not None else None)
             ),
             "expected_cost": app_dec.expected_cost if app_dec is not None else None,
             "uncertainty": (

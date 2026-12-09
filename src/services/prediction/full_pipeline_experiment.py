@@ -22,7 +22,7 @@ from src.contracts.domains.feature import FactorSnapshot, HMMRegimeState, ModelP
 from src.contracts.domains.market_bar import KLineBar
 from src.contracts.domains.model_registry import BaseFactorSpec, ExperimentRunEntry, FusionBarFeatureSource
 from src.contracts.domains.product import FeeRule, SessionConfig
-from src.contracts.enums.trading import HoldingPeriod
+from src.contracts.enums.trading import HoldingPeriod, SessionMode
 from src.contracts.schemas.fusion import (
     FullPipelineDefaultsResponse,
     FullPipelineExperimentReport,
@@ -854,12 +854,13 @@ class FullPipelineExperimentService:
         instrument_id: str,
         kline_interval: Literal["day", "m60", "m15"] = "day",
         kline_product: str | None = None,
+        session_mode: SessionMode | None = None,
     ) -> FullPipelineDefaultsResponse:
-        """按标的、品种与周期返回已验收的推荐参数或内置研究默认值。"""
+        """按标的、品种、周期与盘型返回已验收的推荐参数或各盘内置默认参数。"""
         resolved_product = FullPipelineEvaluator.resolve_kline_product(instrument_id, kline_product)
         key = (instrument_id, resolved_product, kline_interval)
         preset = self._preset_reports.get(key)
-        if preset is not None and preset.recommended_params is not None:
+        if preset is not None and preset.recommended_params is not None and session_mode is None:
             defaults = preset.recommended_params.model_copy(
                 update={
                     "evaluation_mode": "research",
@@ -879,13 +880,22 @@ class FullPipelineExperimentService:
             )
 
         default_horizons = [HoldingPeriod.D3] if kline_interval == "day" else [HoldingPeriod.H4, HoldingPeriod.D1]
-        builtin = FullPipelineExperimentRequest(
-            evaluation_mode="registered",
-            instrument_id=instrument_id,
-            kline_product=resolved_product,
-            kline_interval=kline_interval,
-            horizons=default_horizons,
-        )
+        builtin_kwargs: dict[str, Any] = {
+            "evaluation_mode": "registered",
+            "instrument_id": instrument_id,
+            "kline_product": resolved_product,
+            "kline_interval": kline_interval,
+            "horizons": default_horizons,
+            "regime_drawdown_gate_pct": 0.03,
+            "regime_drawdown_force_exit": True,
+            "regime_drawdown_reentry_ratio": 0.33,
+            "allow_horizon_rollover": True,
+            "session_mode": session_mode,
+        }
+        mode_overrides = FullPipelineEvaluator.default_params_for_session_mode(session_mode)
+        if mode_overrides:
+            builtin_kwargs.update(mode_overrides)
+        builtin = FullPipelineExperimentRequest(**builtin_kwargs)
         latest_failed = self._find_latest_non_recommended_report(
             instrument_id=instrument_id,
             kline_product=resolved_product,

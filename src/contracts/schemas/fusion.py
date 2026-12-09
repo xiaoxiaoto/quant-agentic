@@ -422,6 +422,17 @@ class FullPipelineExperimentRequest(BaseModel):
         allow_inf_nan=False,
         description="牛熊拐点因果滚动回撤门控阈值（标的相对近 28 个自然日高点回撤达到该比例时屏蔽新开多仓，0 为禁用）",
     )
+    regime_drawdown_force_exit: bool = Field(
+        default=False,
+        description="触发回撤门控时是否同步对已持仓发出主动平仓信号，并启用回滞解除锁以减少阈值附近来回换手",
+    )
+    regime_drawdown_reentry_ratio: float = Field(
+        default=0.5,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        description="回撤门控回滞解除比例：当滚动回撤回落至 regime_drawdown_gate_pct * 该比例以下时解除锁定",
+    )
     trend_ma_gate_days: int = Field(
         default=0,
         ge=0,
@@ -452,6 +463,10 @@ class FullPipelineExperimentRequest(BaseModel):
         description="E11 状态机平仓冷却时长（秒，上限 365 天）",
     )
     max_holding_days: int | None = Field(default=None, ge=1, le=365, description="E11 最长持仓自然日")
+    allow_horizon_rollover: bool = Field(
+        default=False,
+        description="E11 持仓到达计划持有期时，若未触发卖出信号与亏损熔断则顺延持有期，避免无效换手费损",
+    )
     intraday_mode: bool = Field(default=False, description="是否启用同日平仓日内研究模式（默认关闭）")
     session_mode: SessionMode | None = Field(
         default=None,

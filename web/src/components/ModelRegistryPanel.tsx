@@ -117,6 +117,8 @@ const EXPERIMENT_NUMBERS = [
       { key: "trailing_stop_vol_mult", label: "动态追踪止损倍数", min: 0, max: 20 },
       { key: "take_profit_vol_mult", label: "动态止盈倍数", min: 0, max: 30 },
       { key: "regime_drawdown_gate_pct", label: "滚动回撤门控阈值", min: 0, max: 0.5 },
+      { key: "regime_drawdown_reentry_ratio", label: "回撤回滞解除比例", min: 0, max: 1 },
+      { key: "trend_ma_gate_days", label: "日均线趋势门控（交易日）", min: 0, max: 120, step: 1 },
       { key: "cooldown_seconds", label: "冷却时长（秒）", ariaLabel: "冷却时长", min: 0, max: 31536000 },
     ],
   },
@@ -135,6 +137,65 @@ const STAGE_PATTERNS = {
   factors: /HMM|FactorStore|Strict Fold/i,
   model: /Fusion|Strict Fold/i,
   decision: /消融/,
+};
+
+const SESSION_MODE_DEFAULT_OVERRIDES: Record<SessionMode, Partial<FullPipelineExperimentRequest>> = {
+  asia: {
+    horizons: ["1w", "2w"],
+    enable_hmm: true,
+    hmm_n_states: 3,
+    regime_drawdown_gate_pct: 0.03,
+    regime_drawdown_force_exit: true,
+    regime_drawdown_reentry_ratio: 0.33,
+    allow_horizon_rollover: true,
+    trend_ma_gate_days: 0,
+    cooldown_seconds: 259200,
+    proposed_position_pct: 0.8,
+    max_gold_exposure_pct: 0.85,
+    session_ablation: "asia_factors",
+  },
+  europe: {
+    horizons: ["1w"],
+    enable_hmm: true,
+    hmm_n_states: 2,
+    regime_drawdown_gate_pct: 0.03,
+    regime_drawdown_force_exit: true,
+    regime_drawdown_reentry_ratio: 0.33,
+    allow_horizon_rollover: true,
+    trend_ma_gate_days: 25,
+    cooldown_seconds: 86400,
+    proposed_position_pct: 0.8,
+    max_gold_exposure_pct: 0.85,
+    session_ablation: "session_tags",
+  },
+  us: {
+    horizons: ["1w"],
+    enable_hmm: true,
+    hmm_n_states: 3,
+    regime_drawdown_gate_pct: 0.03,
+    regime_drawdown_force_exit: true,
+    regime_drawdown_reentry_ratio: 0.33,
+    allow_horizon_rollover: true,
+    trend_ma_gate_days: 0,
+    cooldown_seconds: 259200,
+    proposed_position_pct: 0.8,
+    max_gold_exposure_pct: 0.85,
+    session_ablation: "us_factors",
+  },
+  fused: {
+    horizons: ["1w"],
+    enable_hmm: true,
+    hmm_n_states: 3,
+    regime_drawdown_gate_pct: 0.03,
+    regime_drawdown_force_exit: true,
+    regime_drawdown_reentry_ratio: 0.33,
+    allow_horizon_rollover: true,
+    trend_ma_gate_days: 0,
+    cooldown_seconds: 259200,
+    proposed_position_pct: 0.8,
+    max_gold_exposure_pct: 0.85,
+    session_ablation: "us_factors",
+  },
 };
 
 function buildFallbackDefaults(
@@ -170,12 +231,16 @@ function buildFallbackDefaults(
     trailing_stop_vol_mult: 0.0,
     take_profit_vol_mult: 0.0,
     trailing_stop_vol_scale: "bar",
-    regime_drawdown_gate_pct: 0.0,
+    regime_drawdown_gate_pct: 0.03,
+    regime_drawdown_force_exit: true,
+    regime_drawdown_reentry_ratio: 0.33,
+    trend_ma_gate_days: 0,
     max_gold_exposure_pct: 0.6,
     proposed_position_pct: 0.5,
     other_instruments_exposure_cny: 0.0,
     cooldown_seconds: 86400,
     max_holding_days: null,
+    allow_horizon_rollover: true,
     intraday_mode: false,
     session_mode: null,
     session_ablation: null,
@@ -719,12 +784,19 @@ export function ModelRegistryPanel({ onNotify, view = "all" }: ModelRegistryPane
                   <select
                     className="field"
                     value={expForm.session_mode ?? ""}
-                    onChange={(e) =>
-                      setExpForm((prev) => ({
-                        ...prev,
-                        session_mode: (e.target.value || null) as SessionMode | null,
-                      }))
-                    }
+                    onChange={(e) => {
+                      const nextMode = (e.target.value || null) as SessionMode | null;
+                      setExpForm((prev) => {
+                        if (!nextMode || prev.intraday_mode) {
+                          return { ...prev, session_mode: nextMode };
+                        }
+                        const modeDefaults = { ...SESSION_MODE_DEFAULT_OVERRIDES[nextMode] };
+                        if (expInterval === "day") {
+                          delete modeDefaults.horizons;
+                        }
+                        return { ...prev, ...modeDefaults, session_mode: nextMode };
+                      });
+                    }}
                   >
                     {SESSION_MODE_OPTIONS.map((opt) => (
                       <option key={opt.value || "default"} value={opt.value}>
@@ -751,6 +823,26 @@ export function ModelRegistryPanel({ onNotify, view = "all" }: ModelRegistryPane
                       </option>
                     ))}
                   </select>
+                </label>
+                <label className="inline-flex items-center gap-1.5 text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(expForm.regime_drawdown_force_exit)}
+                    onChange={(e) =>
+                      setExpForm((prev) => ({ ...prev, regime_drawdown_force_exit: e.target.checked }))
+                    }
+                  />
+                  回撤门控破位主动退出
+                </label>
+                <label className="inline-flex items-center gap-1.5 text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(expForm.allow_horizon_rollover)}
+                    onChange={(e) =>
+                      setExpForm((prev) => ({ ...prev, allow_horizon_rollover: e.target.checked }))
+                    }
+                  />
+                  持有期到期顺延（不强制换手）
                 </label>
                 <label className="inline-flex items-center gap-1.5 text-slate-300">
                   <input

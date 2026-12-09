@@ -380,7 +380,12 @@ export const api = {
     return request<ExperimentRunEntry[]>(`/api/v1/models/experiments${qs ? `?${qs}` : ""}`, { signal });
   },
   getFullPipelineDefaults: (
-    params: { instrument_id: string; kline_interval: "day" | "m60" | "m15"; kline_product?: string },
+    params: {
+      instrument_id: string;
+      kline_interval: "day" | "m60" | "m15";
+      kline_product?: string;
+      session_mode?: "asia" | "europe" | "us" | "fused" | null;
+    },
     signal?: AbortSignal,
   ) => {
     const query = new URLSearchParams({
@@ -388,6 +393,7 @@ export const api = {
       kline_interval: params.kline_interval,
     });
     if (params.kline_product) query.set("kline_product", params.kline_product);
+    if (params.session_mode) query.set("session_mode", params.session_mode);
     return request<FullPipelineDefaultsResponse>(`/api/v1/models/fusion/pipeline/defaults?${query.toString()}`, {
       signal,
     });

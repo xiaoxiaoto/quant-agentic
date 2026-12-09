@@ -454,11 +454,15 @@ export interface FullPipelineExperimentRequest {
   take_profit_vol_mult?: number;
   trailing_stop_vol_scale?: "bar" | "daily_atr";
   regime_drawdown_gate_pct?: number;
+  regime_drawdown_force_exit?: boolean;
+  regime_drawdown_reentry_ratio?: number;
+  trend_ma_gate_days?: number;
   max_gold_exposure_pct?: number;
   proposed_position_pct?: number;
   other_instruments_exposure_cny?: number;
   cooldown_seconds?: number;
   max_holding_days?: number | null;
+  allow_horizon_rollover?: boolean;
   intraday_mode?: boolean;
   session_mode?: SessionMode | null;
   session_ablation?: SessionFactorAblation | null;

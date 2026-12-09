@@ -174,6 +174,64 @@ class FullPipelineEvaluator:
         (HoldingPeriod.H1,),
         (HoldingPeriod.H4,),
     )
+    SESSION_MODE_DEFAULT_PARAMS: ClassVar[dict[SessionMode, dict[str, Any]]] = {
+        SessionMode.ASIA: {
+            "horizons": [HoldingPeriod.W1, HoldingPeriod.W2],
+            "enable_hmm": True,
+            "hmm_n_states": 3,
+            "regime_drawdown_gate_pct": 0.03,
+            "regime_drawdown_force_exit": True,
+            "regime_drawdown_reentry_ratio": 0.33,
+            "allow_horizon_rollover": True,
+            "trend_ma_gate_days": 0,
+            "cooldown_seconds": 259200.0,
+            "proposed_position_pct": 0.80,
+            "max_gold_exposure_pct": 0.85,
+            "session_ablation": SessionFactorAblation.ASIA_FACTORS,
+        },
+        SessionMode.EUROPE: {
+            "horizons": [HoldingPeriod.W1],
+            "enable_hmm": True,
+            "hmm_n_states": 2,
+            "regime_drawdown_gate_pct": 0.03,
+            "regime_drawdown_force_exit": True,
+            "regime_drawdown_reentry_ratio": 0.33,
+            "allow_horizon_rollover": True,
+            "trend_ma_gate_days": 25,
+            "cooldown_seconds": 86400.0,
+            "proposed_position_pct": 0.80,
+            "max_gold_exposure_pct": 0.85,
+            "session_ablation": SessionFactorAblation.SESSION_TAGS,
+        },
+        SessionMode.US: {
+            "horizons": [HoldingPeriod.W1],
+            "enable_hmm": True,
+            "hmm_n_states": 3,
+            "regime_drawdown_gate_pct": 0.03,
+            "regime_drawdown_force_exit": True,
+            "regime_drawdown_reentry_ratio": 0.33,
+            "allow_horizon_rollover": True,
+            "trend_ma_gate_days": 0,
+            "cooldown_seconds": 259200.0,
+            "proposed_position_pct": 0.80,
+            "max_gold_exposure_pct": 0.85,
+            "session_ablation": SessionFactorAblation.US_FACTORS,
+        },
+        SessionMode.FUSED: {
+            "horizons": [HoldingPeriod.W1],
+            "enable_hmm": True,
+            "hmm_n_states": 3,
+            "regime_drawdown_gate_pct": 0.03,
+            "regime_drawdown_force_exit": True,
+            "regime_drawdown_reentry_ratio": 0.33,
+            "allow_horizon_rollover": True,
+            "trend_ma_gate_days": 0,
+            "cooldown_seconds": 259200.0,
+            "proposed_position_pct": 0.80,
+            "max_gold_exposure_pct": 0.85,
+            "session_ablation": SessionFactorAblation.US_FACTORS,
+        },
+    }
 
     def __init__(
         self,
@@ -1008,6 +1066,24 @@ class FullPipelineEvaluator:
         return samples_by_horizon, timestamps_by_horizon, rejections, indices_by_horizon
 
     @classmethod
+    def default_params_for_session_mode(
+        cls,
+        session_mode: SessionMode | None,
+        *,
+        intraday_mode: bool = False,
+    ) -> dict[str, Any]:
+        """返回各盘型（asia/europe/us/fused）经离线验证的波段默认参数覆盖表。"""
+        if intraday_mode or session_mode is None:
+            return {}
+        raw = cls.SESSION_MODE_DEFAULT_PARAMS.get(session_mode)
+        if raw is None:
+            return {}
+        resolved = dict(raw)
+        if "horizons" in resolved:
+            resolved["horizons"] = list(resolved["horizons"])
+        return resolved
+
+    @classmethod
     def resolve_kline_product(cls, instrument_id: str, kline_product: str | None) -> str:
         """根据标的与显式参数解析实际 K 线品种编码。"""
         if kline_product and kline_product.strip():
@@ -1525,6 +1601,7 @@ class FullPipelineEvaluator:
         take_profit_vol_mult: float = 0.0,
         trailing_stop_vol_scale: Literal["bar", "daily_atr"] = "bar",
         signal_horizons: Sequence[HoldingPeriod | None] | None = None,
+        allow_horizon_rollover: bool = False,
     ) -> tuple[float, float, float, float, int, float, int]:
         """在严格样本外区间按行情可用时刻与下一可执行报价回放策略，返回绩效与风控拦截统计。"""
         initial_cash = cls.DEFAULT_INITIAL_CASH_CNY
@@ -1631,9 +1708,36 @@ class FullPipelineEvaluator:
             expired = expiry is not None and exec_ts >= expiry[0]
             exit_reason = "MODEL_SIGNAL"
             if expiry is not None and expired:
-                pending = (expiry[1], expiry[2], -1)
-                exit_reason = "MAX_HOLDING_DAYS"
-            elif dynamic_exit is not None and idx >= dynamic_exit[0] and grams > 1e-8:
+                loss_breached = (
+                    weekly_loss_trigger_pct is not None
+                    and week_start_equity > 0.0
+                    and (week_start_equity - equity_at_open) / week_start_equity >= weekly_loss_trigger_pct
+                ) or (
+                    daily_loss_trigger_pct is not None
+                    and day_start_equity > 0.0
+                    and (day_start_equity - equity_at_open) / day_start_equity >= daily_loss_trigger_pct
+                )
+                can_rollover = (
+                    allow_horizon_rollover
+                    and holding_period_limit is None
+                    and grams > 1e-8
+                    and not loss_breached
+                    and (pending is None or pending[2] >= 0)
+                    and (dynamic_exit is None or idx < dynamic_exit[0])
+                )
+                if can_rollover:
+                    rollover_td = active_scheduled_td if active_scheduled_td and active_scheduled_td > 0 else 1
+                    active_planned_exit_ts = cls._add_trading_days(exec_ts, rollover_td, calendar=session_calendar)
+                    expiry = (active_planned_exit_ts, idx, exec_ts)
+                else:
+                    pending = (expiry[1], expiry[2], -1)
+                    exit_reason = "MAX_HOLDING_DAYS"
+            if (
+                exit_reason != "MAX_HOLDING_DAYS"
+                and dynamic_exit is not None
+                and idx >= dynamic_exit[0]
+                and grams > 1e-8
+            ):
                 pending = (dynamic_exit[1], dynamic_exit[2], -1)
                 exit_reason = dynamic_exit[3]
             if pending is not None:
@@ -2232,6 +2336,15 @@ class FullPipelineEvaluator:
         rolling_dd_series: list[float] | None = (
             cls._compute_causal_rolling_drawdown_series(bars) if request.regime_drawdown_gate_pct > 0.0 else None
         )
+        in_drawdown_lock = False
+        if rolling_dd_series is not None and request.regime_drawdown_force_exit:
+            reentry_threshold = request.regime_drawdown_gate_pct * request.regime_drawdown_reentry_ratio
+            for pre_idx in range(max(0, test_start - 200), test_start):
+                pre_dd = rolling_dd_series[pre_idx]
+                if pre_dd >= request.regime_drawdown_gate_pct:
+                    in_drawdown_lock = True
+                elif pre_dd <= reentry_threshold:
+                    in_drawdown_lock = False
         daily_sma_series: list[float | None] | None = (
             cls._compute_causal_daily_sma_series(bars, request.trend_ma_gate_days)
             if request.trend_ma_gate_days > 0
@@ -2310,11 +2423,22 @@ class FullPipelineEvaluator:
                         effective_exit = request.exit_threshold / vol_scale
             tuned_hold_ret = cost_calc.round_trip_to_hold_return(best_pred_tuned.expected_net_return, ref_ask, ref_bid)
             sma_val = daily_sma_series[idx] if daily_sma_series is not None else None
-            regime_entry_blocked = (
-                rolling_dd_series is not None and rolling_dd_series[idx] >= request.regime_drawdown_gate_pct
-            ) or (sma_val is not None and ref_close < sma_val)
+            dd_blocked = False
+            if rolling_dd_series is not None:
+                curr_dd = rolling_dd_series[idx]
+                if request.regime_drawdown_force_exit:
+                    if curr_dd >= request.regime_drawdown_gate_pct:
+                        in_drawdown_lock = True
+                    elif curr_dd <= request.regime_drawdown_gate_pct * request.regime_drawdown_reentry_ratio:
+                        in_drawdown_lock = False
+                    dd_blocked = in_drawdown_lock
+                else:
+                    dd_blocked = curr_dd >= request.regime_drawdown_gate_pct
+            regime_entry_blocked = dd_blocked or (sma_val is not None and ref_close < sma_val)
             if is_duplicate_ts:
                 sig_hmm = 0
+            elif request.regime_drawdown_force_exit and dd_blocked:
+                sig_hmm = -1
             elif best_pred_tuned.expected_net_return > effective_entry and score_tuned > effective_entry:
                 sig_hmm = 1 if (entry_allowed and not regime_entry_blocked) else 0
             elif tuned_hold_ret < effective_exit:
@@ -2524,6 +2648,7 @@ class FullPipelineEvaluator:
                 take_profit_vol_mult=request.take_profit_vol_mult if code == "E11" else 0.0,
                 trailing_stop_vol_scale=request.trailing_stop_vol_scale,
                 signal_horizons=sig_e11_horizons if code == "E11" else None,
+                allow_horizon_rollover=request.allow_horizon_rollover if code == "E11" else False,
             )
             open_pos_cnt = int(sink.get("open_positions_at_boundary", 0))
             rows.append(

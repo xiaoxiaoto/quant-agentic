@@ -602,7 +602,22 @@ describe("ModelRegistryPanel", () => {
       expect(sent.trailing_stop_vol_mult).toBe(2.5);
       expect(sent.trailing_stop_vol_scale).toBe("daily_atr");
       expect(sent.max_holding_days).toBe(14);
+      expect(sent.regime_drawdown_gate_pct).toBe(0.03);
+      expect(sent.regime_drawdown_force_exit).toBe(true);
+      expect(sent.regime_drawdown_reentry_ratio).toBe(0.33);
+      expect(sent.allow_horizon_rollover).toBe(true);
+      expect(sent.proposed_position_pct).toBe(0.8);
+      expect(sent.max_gold_exposure_pct).toBe(0.85);
+      expect(sent.cooldown_seconds).toBe(259200);
     });
+
+    // 切换欧盘时应自动加载欧盘专属默认参数（含 25 日均线门控与 2 态 HMM）
+    fireEvent.change(screen.getByLabelText("盘型模式"), { target: { value: "europe" } });
+    expect((screen.getByLabelText("日均线趋势门控（交易日）") as HTMLInputElement).value).toBe("25");
+    expect((screen.getByLabelText("HMM 状态数") as HTMLInputElement).value).toBe("2");
+    expect((screen.getByLabelText("冷却时长") as HTMLInputElement).value).toBe("86400");
+    expect((screen.getByLabelText("回撤门控破位主动退出") as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByLabelText("持有期到期顺延（不强制换手）") as HTMLInputElement).checked).toBe(true);
 
     expect(await screen.findByText(/盘型与分盘执行诊断/)).toBeTruthy();
     expect(screen.getByText("真实银行报价已验证")).toBeTruthy();

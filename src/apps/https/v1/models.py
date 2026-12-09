@@ -16,6 +16,7 @@ from src.commons.logging import LogManager
 from src.contracts.domains.event import MacroCalendarEvent
 from src.contracts.domains.gold_unified import GoldUnifiedTrainRequest, TrainingJobEntry
 from src.contracts.domains.model_registry import ExperimentRunEntry, ModelRegistryEntry
+from src.contracts.enums.trading import SessionMode
 from src.contracts.exceptions import ActiveTrainingJobConflictError, StorageError
 from src.contracts.schemas import (
     LightGBMSamplesReport,
@@ -385,14 +386,16 @@ def get_fusion_pipeline_defaults(
     ] = "CZBANK_GOLD",
     kline_interval: Annotated[Literal["day", "m60", "m15"], Query()] = "day",
     kline_product: Annotated[str | None, Query(max_length=64)] = None,
+    session_mode: Annotated[SessionMode | None, Query()] = None,
 ) -> FullPipelineDefaultsResponse:
-    """按标的与 K 线口径返回全流程实验的推荐默认参数与验收摘要。"""
+    """按标的、K 线口径与盘型返回全流程实验的推荐默认参数与验收摘要。"""
     if ".." in instrument_id:
         raise HTTPException(status_code=422, detail="标的编码不得包含 '..' 路径片段")
     return runtime.full_pipeline_experiment.get_defaults(
         instrument_id=instrument_id,
         kline_interval=kline_interval,
         kline_product=kline_product,
+        session_mode=session_mode,
     )
 
 
