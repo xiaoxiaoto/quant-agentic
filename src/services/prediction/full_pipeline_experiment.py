@@ -1156,6 +1156,8 @@ class FullPipelineExperimentService:
                 spread_pct=request.spread_pct,
                 hmm_model_id=next((pid for pid in parent_ids if pid.startswith("hmm_")), None),
                 base_factors=base_spec,
+                session_mode=request.session_mode,
+                session_ablation=request.session_ablation,
             )
             if snapshot is not None
             else None

@@ -33,7 +33,7 @@ from src.contracts.domains.kronos import KronosActiveAssets
 from src.contracts.domains.model_registry import ModelRegistryEntry
 from src.contracts.domains.product import FeeRule
 from src.contracts.domains.reference_quote import ReferenceQuote
-from src.contracts.enums.trading import HoldingPeriod
+from src.contracts.enums.trading import HoldingPeriod, SessionMode
 from src.contracts.schemas.fusion import FullPipelineSearchReport
 from src.contracts.schemas.jd_auth import JDAuthStatusResponse
 from src.repositories.factor_store import FactorStoreRepository
@@ -56,7 +56,7 @@ from src.services.decision.strategy_evaluation import StrategyEvaluationService
 from src.services.execution.backtest_service import BacktestService
 from src.services.execution.execution_adapter import ExecutionAdapter
 from src.services.execution.jd_sim_runner import JDSimAutoTrader
-from src.services.execution.live_trading import LiveTradingService
+from src.services.execution.live_trading import LiveAuxiliaryStrategy, LiveTradingService
 from src.services.execution.paper_trading import PaperTradingService
 from src.services.execution.reconciliation import ReconciliationService
 from src.services.execution.rfq_execution import RFQExecutionEngine
@@ -483,6 +483,7 @@ class RuntimeDependencies:
             trade_grams=settings.jd_sim_auto_trade_grams or settings.default_trade_grams,
             bank=settings.jd_sim_auto_trade_bank,
         )
+        live_aux_strategies = self._build_live_auxiliary_strategies(settings, fee_rule)
         self.live = LiveTradingService(
             quotes=self.quotes,
             ledger=self.ledger,
@@ -505,6 +506,7 @@ class RuntimeDependencies:
             timesfm_context_length=self.timesfm.context_length,
             portfolio_max_gold_exposure_pct=settings.portfolio_max_gold_exposure_pct,
             strategy_eval=self.strategy_eval,
+            auxiliary_strategies=live_aux_strategies,
         )
         kronos_trainer = KronosTrainer(
             kronos_builder,
@@ -540,6 +542,60 @@ class RuntimeDependencies:
         )
         self._quality_guards_lock = Lock()
         self.quality_guards: OrderedDict[tuple[str, str], DataQualityGuard] = OrderedDict()
+
+    def _build_live_auxiliary_strategies(
+        self,
+        settings: Settings,
+        fee_rule: FeeRule,
+    ) -> list[LiveAuxiliaryStrategy]:
+        """按配置加载并绑定实盘并行评估的辅助策略（单策略加载失败记录告警不阻断主流程）。"""
+        loaded_strategies: list[LiveAuxiliaryStrategy] = []
+        for cfg in settings.live_auxiliary_strategies:
+            try:
+                entry = self.model_registry_repo.get(cfg.model_id)
+                if entry is None or entry.family != "fusion_lgb":
+                    logger.warning(
+                        "跳过实盘辅助策略 %s：注册表未找到 fusion_lgb 模型 %s",
+                        cfg.strategy_id,
+                        cfg.model_id,
+                    )
+                    continue
+                agent = FusionModelAgent(entry.artifact_dir, verify_checksum=True)
+                bound_model = self._bind_fusion_bar_features(agent)
+                aux_predictor = ModelPredictor(fee_rule=fee_rule, model=bound_model)
+                aux_decision = DecisionEngine(
+                    calendar=self.calendar,
+                    fee_rule=fee_rule,
+                    news_engine=self.news,
+                    cooldown_seconds=cfg.cooldown_seconds,
+                    max_spread_pct=settings.spread_anomaly_threshold,
+                    edge_threshold=cfg.entry_threshold,
+                    exit_threshold=cfg.exit_threshold,
+                    use_lcb_gate=cfg.use_lcb_gate,
+                    fusion_risk_weights=(cfg.lambda_downside, cfg.lambda_uncertainty),
+                    allow_position_additions=cfg.allow_position_additions,
+                )
+                aux_eval = StrategyEvaluationService(
+                    feature_engine=self.features,
+                    predictor=aux_predictor,
+                    decision_engine=aux_decision,
+                    risk_engine=self.risk,
+                    portfolio_max_gold_exposure_pct=settings.portfolio_max_gold_exposure_pct,
+                )
+                loaded_strategies.append(
+                    LiveAuxiliaryStrategy(
+                        strategy_id=cfg.strategy_id,
+                        strategy_label=cfg.strategy_label,
+                        strategy_eval=aux_eval,
+                        model_id=entry.model_id,
+                        session_mode=SessionMode(cfg.session_mode) if cfg.session_mode is not None else None,
+                        holdout_verified=cfg.holdout_verified,
+                        verification_note=cfg.verification_note,
+                    )
+                )
+            except Exception as exc:
+                logger.warning("加载实盘辅助策略 %s（model_id=%s）失败：%s", cfg.strategy_id, cfg.model_id, exc)
+        return loaded_strategies
 
     def _load_fusion_pipeline_presets(
         self,

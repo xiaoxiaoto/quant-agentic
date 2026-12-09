@@ -6,6 +6,7 @@
 
 import json
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 from math import isfinite
 from threading import RLock
@@ -16,7 +17,8 @@ from src.clients.jd_gold import JDGoldError
 from src.commons.logging import LogManager
 from src.contracts.domains.account import AccountSnapshot, BankStatementItem, OrderEvent, ReconciliationReport
 from src.contracts.domains.alert import AlertPayload
-from src.contracts.domains.execution import BatchOrderInstruction, LiveStepResult
+from src.contracts.domains.execution import BatchOrderInstruction, LiveStepResult, LiveStrategyResult
+from src.contracts.domains.feature import FeatureSet
 from src.contracts.domains.quote import QuoteRaw
 from src.contracts.domains.reference_quote import ReferenceQuote
 from src.contracts.enums.trading import (
@@ -24,8 +26,10 @@ from src.contracts.enums.trading import (
     AlertState,
     DataQualityState,
     DecisionAction,
+    HoldingPeriod,
     OrderState,
     RiskState,
+    SessionMode,
     TradeDirection,
 )
 from src.repositories.database import SQLiteDatabase
@@ -45,6 +49,19 @@ from src.services.risk.alert_service import AlertService
 from src.services.risk.risk_engine import RiskEngine
 
 logger = LogManager.get_logger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class LiveAuxiliaryStrategy:
+    """实盘并行评估的辅助策略运行期绑定项。"""
+
+    strategy_id: str
+    strategy_label: str
+    strategy_eval: StrategyEvaluationService
+    model_id: str | None = None
+    session_mode: SessionMode | None = None
+    holdout_verified: bool = False
+    verification_note: str = "未通过留出集验收，仅作研究观察参考，严禁直接执行"
 
 
 @LogManager.trace_class
@@ -75,6 +92,7 @@ class LiveTradingService:
         timesfm_context_length: int = 512,
         portfolio_max_gold_exposure_pct: float = 0.60,
         strategy_eval: StrategyEvaluationService | None = None,
+        auxiliary_strategies: Sequence[LiveAuxiliaryStrategy] = (),
     ) -> None:
         self._lock = RLock()
         self._quotes = quotes
@@ -104,6 +122,7 @@ class LiveTradingService:
             risk_engine=risk_engine,
             portfolio_max_gold_exposure_pct=portfolio_max_gold_exposure_pct,
         )
+        self._auxiliary_strategies: tuple[LiveAuxiliaryStrategy, ...] = tuple(auxiliary_strategies)
         self._risk_state: RiskState = RiskState.NORMAL
         self._last_reconciliation: ReconciliationReport | None = None
         self._last_signal_at: datetime | None = None
@@ -464,6 +483,141 @@ class LiveTradingService:
                 break
         return list(by_id.values())
 
+    def _resolve_primary_model_id(self) -> str | None:
+        """从主预测器元信息中解析当前生效的主模型版本标识。"""
+        info = self._predictor.get_model_info()
+        if not isinstance(info, dict):
+            return None
+        raw_id = info.get("model_id") or info.get("version_id") or info.get("model_version")
+        return str(raw_id) if raw_id else None
+
+    def _evaluate_auxiliary_strategy(
+        self,
+        aux: LiveAuxiliaryStrategy,
+        *,
+        target_quote: QuoteRaw,
+        history: Sequence[QuoteRaw],
+        primary_features: Mapping[HoldingPeriod, FeatureSet],
+        basis_ref_cny: float | None,
+        snap: AccountSnapshot,
+        trade_grams: float,
+        as_of: datetime,
+        risk_state: RiskState,
+        daily_pnl: float,
+        weekly_pnl: float,
+        is_reference_estimated: bool,
+        reference_missing_source_time: bool,
+    ) -> LiveStrategyResult:
+        """隔离评估单个辅助策略，未通过留出验收时强制标注并仅允许生成 RESEARCH_ONLY 提醒。"""
+        try:
+            aux_horizons = aux.strategy_eval.resolve_effective_horizons()
+            aux_features: dict[HoldingPeriod, FeatureSet] = {}
+            missing_horizons: list[HoldingPeriod] = []
+            for hp in aux_horizons:
+                if hp in primary_features:
+                    aux_features[hp] = primary_features[hp]
+                else:
+                    missing_horizons.append(hp)
+            if missing_horizons:
+                extracted = aux.strategy_eval.extract_features_for_horizons(
+                    quote=target_quote,
+                    history=history,
+                    as_of=as_of,
+                    basis_ref_cny=basis_ref_cny,
+                    horizons=missing_horizons,
+                    skip_timesfm=True,
+                )
+                aux_features.update(extracted)
+
+            eval_res = aux.strategy_eval.evaluate_from_features(
+                quote=target_quote,
+                features_by_horizon=aux_features,
+                account=snap,
+                target_buy_grams=trade_grams,
+                as_of=as_of,
+                last_signal_at=None,
+                risk_state=risk_state,
+                daily_pnl=daily_pnl,
+                weekly_pnl=weekly_pnl,
+                allow_research_quote=is_reference_estimated,
+            )
+            raw_dec = eval_res.raw_decision
+            approved_dec = eval_res.approved_decision
+            violations = list(eval_res.risk_violations)
+            for dec_item in (raw_dec, approved_dec):
+                if is_reference_estimated and "REFERENCE_ESTIMATED_QUOTE" not in dec_item.risk_flags:
+                    dec_item.risk_flags.append("REFERENCE_ESTIMATED_QUOTE")
+                if reference_missing_source_time and "REFERENCE_SOURCE_TIME_MISSING" not in dec_item.risk_flags:
+                    dec_item.risk_flags.append("REFERENCE_SOURCE_TIME_MISSING")
+                if not aux.holdout_verified and "UNVERIFIED_HOLDOUT_STRATEGY" not in dec_item.risk_flags:
+                    dec_item.risk_flags.append("UNVERIFIED_HOLDOUT_STRATEGY")
+
+            # 未通过留出验收或基于参考价估算时，强制仅生成 RESEARCH_ONLY 提醒，严禁推进主信号冷却
+            force_research = is_reference_estimated or (not aux.holdout_verified)
+            aux_alert: AlertPayload | None = None
+            with self._lock:
+                live_kill_active = self._execution.is_kill_switch_active()
+                live_risk_state = self._risk_state
+                if live_kill_active or live_risk_state == RiskState.HALT_RECONCILE:
+                    if live_kill_active and "KILL_SWITCH_ACTIVE" not in violations:
+                        violations.append("KILL_SWITCH_ACTIVE")
+                    if live_risk_state == RiskState.HALT_RECONCILE and "HALT_RECONCILE_ACTIVE" not in violations:
+                        violations.append("HALT_RECONCILE_ACTIVE")
+                    approved_dec = approved_dec.model_copy(
+                        update={"action": DecisionAction.HOLD, "delta_g": 0.0, "target_inventory_g": snap.gold_total_g}
+                    )
+                else:
+                    aux_alert = self._alerts.create_alert(
+                        decision=approved_dec,
+                        quote=target_quote,
+                        account=snap,
+                        is_reference_estimated=is_reference_estimated,
+                        category=(AlertCategory.RESEARCH_ONLY if force_research else AlertCategory.LIVE_EXECUTABLE),
+                    )
+
+            tags: list[str] = []
+            if is_reference_estimated:
+                tags.append("参考价估算辅助")
+            if not aux.holdout_verified:
+                tags.append("未通过留出验收·仅观察参考")
+            prefix = f"【{' / '.join(tags)}】" if tags else ""
+            if aux_alert is not None:
+                msg = (
+                    f"{prefix}{aux.strategy_label}生成提醒 {aux_alert.alert_id}："
+                    f"{aux_alert.action.value} {aux_alert.suggested_grams}g，保本价 {aux_alert.break_even_price}"
+                )
+            else:
+                msg = f"{prefix}{aux.strategy_label}评估完成，当前建议：{approved_dec.action.value}"
+
+            return LiveStrategyResult(
+                strategy_id=aux.strategy_id,
+                strategy_label=aux.strategy_label,
+                session_mode=aux.session_mode,
+                model_id=aux.model_id,
+                is_primary=False,
+                holdout_verified=aux.holdout_verified,
+                verification_note=aux.verification_note,
+                prediction=eval_res.primary_prediction,
+                raw_decision=raw_dec,
+                approved_decision=approved_dec,
+                risk_violations=violations,
+                alert=aux_alert,
+                message=msg,
+            )
+        except Exception as exc:
+            logger.exception("辅助策略实盘并行评估失败 strategy_id=%s", aux.strategy_id)
+            return LiveStrategyResult(
+                strategy_id=aux.strategy_id,
+                strategy_label=aux.strategy_label,
+                session_mode=aux.session_mode,
+                model_id=aux.model_id,
+                is_primary=False,
+                holdout_verified=aux.holdout_verified,
+                verification_note=aux.verification_note,
+                risk_violations=["AUXILIARY_STRATEGY_ERROR"],
+                message=f"{aux.strategy_label}评估异常（已隔离不阻断主流程）：{exc}",
+            )
+
     def evaluate_once(
         self,
         *,
@@ -560,13 +714,20 @@ class LiveTradingService:
             else self._load_history_for_quote(target_quote, as_of=now)
         )
         basis_ref_cny = self._resolve_basis_ref_cny(now)
+        model_info = self._predictor.get_model_info() or {}
+        uses_bar_fusion = model_info.get("backend") == "fusion" and model_info.get("bar_feature_source") is not None
         features_by_horizon = self._strategy_eval.extract_features_for_horizons(
             quote=target_quote,
             history=history,
             as_of=now,
             basis_ref_cny=basis_ref_cny,
+            skip_timesfm=uses_bar_fusion,
         )
-        if self._timesfm_enabled and any(f.timesfm_forecast_return is None for f in features_by_horizon.values()):
+        if (
+            self._timesfm_enabled
+            and not uses_bar_fusion
+            and any(f.timesfm_forecast_return is None for f in features_by_horizon.values())
+        ):
             raise RuntimeError("TimesFM 未生成有效特征，请检查模型状态与连续小时行情")
 
         snap = self._ledger.take_snapshot(now)
@@ -661,12 +822,52 @@ class LiveTradingService:
                     self._persist_control()
         prefix = "【参考价估算辅助】" if is_reference_estimated else ""
         if alert is not None:
-            message = (
+            primary_message = (
                 f"{prefix}已生成实盘合规提醒 {alert.alert_id}：{alert.action.value} {alert.suggested_grams}g，"
                 f"保本价 {alert.break_even_price}（请人工核实官方实时双边报价后再操作）"
             )
         else:
-            message = f"{prefix}实盘评估完成，当前建议：{approved_dec.action.value}，未生成交易提醒"
+            primary_message = f"{prefix}实盘评估完成，当前建议：{approved_dec.action.value}，未生成交易提醒"
+
+        primary_result = LiveStrategyResult(
+            strategy_id="primary_fusion",
+            strategy_label="主融合模型",
+            session_mode=None,
+            model_id=self._resolve_primary_model_id(),
+            is_primary=True,
+            holdout_verified=True,
+            verification_note="当前主预测器" + ("（参考价估算模式）" if is_reference_estimated else ""),
+            prediction=pred,
+            raw_decision=raw_dec,
+            approved_decision=approved_dec,
+            risk_violations=violations,
+            alert=alert,
+            message=primary_message,
+        )
+        strategy_results: list[LiveStrategyResult] = [primary_result]
+        for aux in self._auxiliary_strategies:
+            strategy_results.append(
+                self._evaluate_auxiliary_strategy(
+                    aux,
+                    target_quote=target_quote,
+                    history=history,
+                    primary_features=features_by_horizon,
+                    basis_ref_cny=basis_ref_cny,
+                    snap=snap,
+                    trade_grams=trade_grams,
+                    as_of=now,
+                    risk_state=current_risk_state,
+                    daily_pnl=daily_pnl,
+                    weekly_pnl=weekly_pnl,
+                    is_reference_estimated=is_reference_estimated,
+                    reference_missing_source_time=reference_missing_source_time,
+                )
+            )
+
+        if len(strategy_results) > 1:
+            message = f"{primary_message}（本次并行产出 {len(strategy_results)} 套策略结果）"
+        else:
+            message = primary_message
 
         return LiveStepResult(
             as_of=now,
@@ -679,6 +880,7 @@ class LiveTradingService:
             approved_decision=approved_dec,
             risk_violations=violations,
             alert=alert,
+            strategy_results=strategy_results,
             reference_quote=ref_quote,
             is_reference_estimated=is_reference_estimated,
             snapshot=self._ledger.take_snapshot(now),
@@ -1069,6 +1271,17 @@ class LiveTradingService:
             "is_trading_session": self._calendar.is_trading_time(now),
             "total_alerts": len(alerts),
             "pending_alerts": pending_alerts,
+            "auxiliary_strategy_count": len(self._auxiliary_strategies),
+            "auxiliary_strategies": [
+                {
+                    "strategy_id": aux.strategy_id,
+                    "strategy_label": aux.strategy_label,
+                    "model_id": aux.model_id,
+                    "session_mode": aux.session_mode.value if aux.session_mode is not None else None,
+                    "holdout_verified": aux.holdout_verified,
+                }
+                for aux in self._auxiliary_strategies
+            ],
             "jd_logged_in": token_valid,
             "jd_token_expired": token_expired,
             "jd_usable_seconds": usable_seconds,

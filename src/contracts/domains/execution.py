@@ -12,7 +12,7 @@ from src.contracts.domains.alert import AlertPayload
 from src.contracts.domains.decision import Decision
 from src.contracts.domains.feature import ModelPrediction
 from src.contracts.domains.reference_quote import ReferenceQuote
-from src.contracts.enums.trading import RiskState, TradeDirection
+from src.contracts.enums.trading import RiskState, SessionMode, TradeDirection
 
 
 class RFQRequest(BaseModel):
@@ -154,6 +154,63 @@ class PaperStepResult(BaseModel):
     )
 
 
+class LiveStrategyResult(BaseModel):
+    """实盘并行评估中单个策略/盘型的独立评估与提醒结果。"""
+
+    strategy_id: str = Field(
+        min_length=1,
+        description="策略唯一标识（例如 primary_fusion、swing_1208_asia）",
+    )
+    strategy_label: str = Field(
+        min_length=1,
+        description="策略中文展示名称",
+    )
+    session_mode: SessionMode | None = Field(
+        default=None,
+        description="关联盘型模式（主融合模型或非分盘策略为空）",
+    )
+    model_id: str | None = Field(
+        default=None,
+        description="本次评估实际使用的模型版本标识",
+    )
+    is_primary: bool = Field(
+        default=False,
+        description="是否为主融合策略结果",
+    )
+    holdout_verified: bool = Field(
+        default=True,
+        description="该策略是否已通过留出集正式验收（未通过时强制仅作研究参考提醒）",
+    )
+    verification_note: str = Field(
+        default="",
+        description="验收与风控风险提示说明",
+    )
+    prediction: ModelPrediction | None = Field(
+        default=None,
+        description="该策略本次主周期模型预测输出",
+    )
+    raw_decision: Decision | None = Field(
+        default=None,
+        description="该策略元决策引擎原始建议",
+    )
+    approved_decision: Decision | None = Field(
+        default=None,
+        description="该策略经独立风控核验后的最终决策",
+    )
+    risk_violations: list[str] = Field(
+        default_factory=list,
+        description="该策略触发的风控违规或阻断项列表",
+    )
+    alert: AlertPayload | None = Field(
+        default=None,
+        description="该策略生成的合规交易提醒（未通过留出验收或参考价估算时强制为 RESEARCH_ONLY）",
+    )
+    message: str = Field(
+        default="",
+        description="该策略本次评估摘要说明",
+    )
+
+
 class LiveStepResult(BaseModel):
     """单步实盘辅助评估与合规提醒结果。"""
 
@@ -177,23 +234,27 @@ class LiveStepResult(BaseModel):
     )
     prediction: ModelPrediction | None = Field(
         default=None,
-        description="本次模型预测输出",
+        description="本次主策略模型预测输出（向后兼容字段）",
     )
     raw_decision: Decision | None = Field(
         default=None,
-        description="元决策引擎原始建议",
+        description="主策略元决策引擎原始建议（向后兼容字段）",
     )
     approved_decision: Decision | None = Field(
         default=None,
-        description="独立风控核验后的最终决策",
+        description="主策略经独立风控核验后的最终决策（向后兼容字段）",
     )
     risk_violations: list[str] = Field(
         default_factory=list,
-        description="触发的风控违规或阻断项列表",
+        description="主策略触发的风控违规或阻断项列表（向后兼容字段）",
     )
     alert: AlertPayload | None = Field(
         default=None,
-        description="生成的对外合规交易提醒（观望或弃权时为空）",
+        description="主策略生成的对外合规交易提醒（观望或弃权时为空，向后兼容字段）",
+    )
+    strategy_results: list[LiveStrategyResult] = Field(
+        default_factory=list,
+        description="并行评估的全部策略结果列表（含主融合与已接入的辅助盘型策略）",
     )
     reference_quote: ReferenceQuote | None = Field(
         default=None,

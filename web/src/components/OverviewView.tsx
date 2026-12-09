@@ -76,12 +76,22 @@ const RISK_REASONS: Record<string, string> = {
   POSITION_STATE_BLOCKS_ENTRY_LONG: "已有持仓禁止重复开仓",
   POSITION_STATE_BLOCKS_ENTRY_COOLDOWN: "平仓冷却期限制",
   POSITION_STATE_BLOCKS_ENTRY_HALTED: "持仓状态机熔断",
+  UNVERIFIED_HOLDOUT_STRATEGY: "未通过留出验收（仅观察）",
+  AUXILIARY_STRATEGY_ERROR: "辅助策略评估异常",
+};
+
+const ACTION_LABELS: Record<string, string> = {
+  BUY: "买入",
+  SELL: "卖出",
+  HOLD: "观望",
+  ABSTAIN: "弃权",
 };
 
 function LatestEvaluation({ evaluation }: { evaluation: Evaluation | null }) {
   if (!evaluation) return <p className="text-sm text-slate-400">尚未运行评估。</p>;
+  const strategies = "result" in evaluation ? (evaluation.result.strategy_results ?? []) : [];
   return (
-    <div className="space-y-1 text-sm">
+    <div className="space-y-2 text-sm">
       <p className="break-words">
         {"error" in evaluation
           ? <span className="text-rose-200">评估失败 · {evaluation.error}</span>
@@ -90,11 +100,63 @@ function LatestEvaluation({ evaluation }: { evaluation: Evaluation | null }) {
       <div className="flex flex-wrap gap-x-2 text-xs text-slate-400">
         <time dateTime={evaluation.at}>{formatBeijingTime(evaluation.at)} 北京时间</time>
         {"result" in evaluation && <span>{evaluation.result.product_code}</span>}
+        {"result" in evaluation && evaluation.result.is_reference_estimated && (
+          <span className="text-amber-300">参考价估算辅助</span>
+        )}
       </div>
       {"result" in evaluation && evaluation.result.risk_violations.length > 0 && (
         <p className="break-words text-xs text-rose-200">
           风控原因 · {evaluation.result.risk_violations.map((reason) => RISK_REASONS[reason] ?? reason).join("、")}
         </p>
+      )}
+      {strategies.length > 0 && (
+        <div className="mt-2 space-y-1.5 border-t border-white/10 pt-2">
+          <p className="text-xs font-medium text-slate-300">并行策略结果（{strategies.length} 套）</p>
+          <div className="grid gap-1.5 sm:grid-cols-2">
+            {strategies.map((item) => {
+              const action = item.approved_decision?.action ?? "—";
+              const actionLabel = ACTION_LABELS[action] ?? action;
+              const lcb = item.prediction?.net_return_lcb;
+              const expRet = item.prediction?.expected_net_return;
+              return (
+                <div
+                  key={item.strategy_id}
+                  className="rounded-lg border border-white/10 bg-white/[0.03] px-2.5 py-2 text-xs"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-1">
+                    <span className="font-medium text-slate-100">{item.strategy_label}</span>
+                    <span
+                      className={
+                        action === "BUY"
+                          ? "rounded bg-emerald-500/20 px-1.5 py-0.5 font-medium text-emerald-200"
+                          : action === "SELL"
+                            ? "rounded bg-rose-500/20 px-1.5 py-0.5 font-medium text-rose-200"
+                            : "rounded bg-white/10 px-1.5 py-0.5 text-slate-200"
+                      }
+                    >
+                      {actionLabel}
+                    </span>
+                  </div>
+                  <div className="mt-1 flex flex-wrap gap-x-2 gap-y-0.5 text-[11px] text-slate-400">
+                    {item.prediction && (
+                      <span>
+                        周期 {item.prediction.horizon} · 预期 {(expRet! * 100).toFixed(2)}% · LCB {(lcb! * 100).toFixed(2)}%
+                      </span>
+                    )}
+                    {!item.holdout_verified && (
+                      <span className="text-amber-300">未通过留出验收·仅观察</span>
+                    )}
+                    {item.alert && (
+                      <span className="text-sky-300">
+                        提醒 {item.alert.category === "RESEARCH_ONLY" ? "研究参考" : "可执行"}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
       )}
     </div>
   );
@@ -316,6 +378,74 @@ export function OverviewView({
                   <dd className="mt-1 font-medium text-slate-100 tabular-nums">{jdSimAutoStatus.interval_seconds}s</dd>
                 </div>
               </dl>
+              {jdSimAutoStatus.last_quant_summary && (
+                <div className="mt-3 space-y-2 rounded-lg border border-white/10 bg-white/[0.03] p-2.5 text-xs">
+                  <p className="font-medium text-slate-100">{jdSimAutoStatus.last_quant_summary.conclusion}</p>
+                  <dl className="grid grid-cols-3 gap-x-2 gap-y-1.5 text-[11px]">
+                    <div>
+                      <dt className="text-slate-400">主周期 / 动作</dt>
+                      <dd className="mt-0.5 text-slate-100 tabular-nums">
+                        {jdSimAutoStatus.last_quant_summary.horizon ?? "—"} ·{" "}
+                        {jdSimAutoStatus.last_quant_summary.approved_action
+                          ? (ACTION_LABELS[jdSimAutoStatus.last_quant_summary.approved_action] ?? jdSimAutoStatus.last_quant_summary.approved_action)
+                          : "—"}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-slate-400">期望净收益</dt>
+                      <dd className="mt-0.5 text-slate-100 tabular-nums">
+                        {jdSimAutoStatus.last_quant_summary.expected_net_return != null
+                          ? `${(jdSimAutoStatus.last_quant_summary.expected_net_return * 100).toFixed(2)}%`
+                          : "—"}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-slate-400">置信下界 LCB</dt>
+                      <dd className="mt-0.5 text-slate-100 tabular-nums">
+                        {jdSimAutoStatus.last_quant_summary.net_return_lcb != null
+                          ? `${(jdSimAutoStatus.last_quant_summary.net_return_lcb * 100).toFixed(2)}%`
+                          : "—"}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-slate-400">预估胜率</dt>
+                      <dd className="mt-0.5 text-slate-100 tabular-nums">
+                        {jdSimAutoStatus.last_quant_summary.win_probability != null
+                          ? `${(jdSimAutoStatus.last_quant_summary.win_probability * 100).toFixed(1)}%`
+                          : "—"}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-slate-400">往返成本</dt>
+                      <dd className="mt-0.5 text-slate-100 tabular-nums">
+                        {jdSimAutoStatus.last_quant_summary.expected_cost != null
+                          ? `${(jdSimAutoStatus.last_quant_summary.expected_cost * 100).toFixed(2)}%`
+                          : "—"}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-slate-400">不确定性</dt>
+                      <dd className="mt-0.5 text-slate-100 tabular-nums">
+                        {jdSimAutoStatus.last_quant_summary.uncertainty != null
+                          ? `${(jdSimAutoStatus.last_quant_summary.uncertainty * 100).toFixed(2)}%`
+                          : "—"}
+                      </dd>
+                    </div>
+                  </dl>
+                  {(jdSimAutoStatus.last_quant_summary.reason_codes.length > 0 ||
+                    jdSimAutoStatus.last_quant_summary.risk_flags.length > 0) && (
+                    <p className="break-words text-[11px] text-slate-400">
+                      {jdSimAutoStatus.last_quant_summary.reason_codes.length > 0 &&
+                        `依据：${jdSimAutoStatus.last_quant_summary.reason_codes.join("、")}`}
+                      {jdSimAutoStatus.last_quant_summary.reason_codes.length > 0 &&
+                        jdSimAutoStatus.last_quant_summary.risk_flags.length > 0 &&
+                        " ｜ "}
+                      {jdSimAutoStatus.last_quant_summary.risk_flags.length > 0 &&
+                        `风控标签：${jdSimAutoStatus.last_quant_summary.risk_flags.join("、")}`}
+                    </p>
+                  )}
+                </div>
+              )}
               {jdSimAutoStatus.last_message && (
                 <p className="mt-2.5 text-xs leading-relaxed text-slate-300">{jdSimAutoStatus.last_message}</p>
               )}

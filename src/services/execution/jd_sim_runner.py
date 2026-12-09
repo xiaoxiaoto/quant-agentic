@@ -40,6 +40,69 @@ class JDSimAutoTrader:
         self._last_status: str = "idle"
         self._last_message: str | None = None
         self._last_error: str | None = None
+        self._last_result: PaperStepResult | None = None
+
+    def _build_quant_summary(self) -> dict[str, object] | None:
+        """从最近一次评估结果提取详细量化指标与最终交易结论。"""
+        result = self._last_result
+        if result is None:
+            return None
+        pred = result.prediction
+        raw_dec = result.raw_decision
+        app_dec = result.approved_decision
+        action_labels = {
+            DecisionAction.BUY: "买入",
+            DecisionAction.SELL: "卖出",
+            DecisionAction.HOLD: "观望持有",
+            DecisionAction.ABSTAIN: "弃权不操作",
+        }
+
+        if app_dec is not None:
+            action_cn = action_labels.get(app_dec.action, app_dec.action.value)
+            if app_dec.action in (DecisionAction.BUY, DecisionAction.SELL):
+                exec_tag = "已自动下单" if self._last_status == "traded" else "未触发自动下单"
+                conclusion = f"最终结论：{action_cn} {abs(app_dec.delta_g):.4g}g（{app_dec.action.value}），{exec_tag}"
+            elif result.risk_violations:
+                conclusion = f"最终结论：{action_cn}（{app_dec.action.value}），受风控拦截未下单"
+            else:
+                conclusion = f"最终结论：{action_cn}（{app_dec.action.value}），暂不下单"
+        elif result.risk_violations:
+            conclusion = f"最终结论：前置阻断（{', '.join(result.risk_violations)}），未进入交易"
+        else:
+            conclusion = f"最终结论：{result.message or '暂无可执行交易信号'}"
+
+        return {
+            "conclusion": conclusion,
+            "raw_action": raw_dec.action.value if raw_dec is not None else None,
+            "approved_action": app_dec.action.value if app_dec is not None else None,
+            "delta_g": app_dec.delta_g if app_dec is not None else 0.0,
+            "horizon": (
+                pred.horizon.value
+                if pred is not None
+                else (app_dec.horizon_primary.value if app_dec is not None else None)
+            ),
+            "expected_net_return": (
+                pred.expected_net_return
+                if pred is not None
+                else (app_dec.expected_net_return if app_dec is not None else None)
+            ),
+            "net_return_lcb": (
+                pred.net_return_lcb if pred is not None else (app_dec.net_return_lcb if app_dec is not None else None)
+            ),
+            "win_probability": (
+                pred.win_probability
+                if pred is not None
+                else (app_dec.win_probability if app_dec is not None else None)
+            ),
+            "expected_cost": app_dec.expected_cost if app_dec is not None else None,
+            "uncertainty": (
+                pred.uncertainty if pred is not None else (app_dec.uncertainty if app_dec is not None else None)
+            ),
+            "reason_codes": list(app_dec.reason_codes) if app_dec is not None else [],
+            "risk_flags": list(app_dec.risk_flags) if app_dec is not None else [],
+            "risk_violations": list(result.risk_violations),
+            "quote_id": result.quote_id,
+        }
 
     async def _poll(self) -> None:
         """后台常驻循环：按固定间隔执行单步评估并在异常时降级重试。"""
@@ -80,6 +143,7 @@ class JDSimAutoTrader:
             return None
 
         self._last_error = None
+        self._last_result = result
         self._last_message = result.message
         if "JD_AUTH_REQUIRED" in result.risk_violations:
             self._last_status = "auth_required"
@@ -111,6 +175,7 @@ class JDSimAutoTrader:
             "last_status": self._last_status,
             "last_message": self._last_message,
             "last_error": self._last_error,
+            "last_quant_summary": self._build_quant_summary(),
         }
 
     async def start(self) -> None:

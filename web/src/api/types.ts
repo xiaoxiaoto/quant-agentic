@@ -131,6 +131,41 @@ export interface AlertPayload {
   user_executed_at: string | null;
 }
 
+export interface LiveStrategyPrediction {
+  horizon: string;
+  expected_net_return: number;
+  net_return_lcb: number;
+  win_probability: number;
+  uncertainty: number;
+}
+
+export interface LiveStrategyDecision {
+  decision_id: string;
+  action: "BUY" | "SELL" | "HOLD" | "ABSTAIN" | string;
+  delta_g: number;
+  horizon_primary: string;
+  expected_net_return: number | null;
+  net_return_lcb: number | null;
+  risk_flags: string[];
+  reason_codes: string[];
+}
+
+export interface LiveStrategyResult {
+  strategy_id: string;
+  strategy_label: string;
+  session_mode: "asia" | "europe" | "us" | "fused" | null;
+  model_id: string | null;
+  is_primary: boolean;
+  holdout_verified: boolean;
+  verification_note: string;
+  prediction: LiveStrategyPrediction | null;
+  raw_decision: LiveStrategyDecision | null;
+  approved_decision: LiveStrategyDecision | null;
+  risk_violations: string[];
+  alert: AlertPayload | null;
+  message: string;
+}
+
 export interface LiveStepResult {
   as_of: string;
   product_code: string;
@@ -139,6 +174,7 @@ export interface LiveStepResult {
   kill_switch_active: boolean;
   risk_violations: string[];
   alert: AlertPayload | null;
+  strategy_results?: LiveStrategyResult[];
   reference_quote: ReferenceQuote | null;
   is_reference_estimated?: boolean;
   snapshot: AccountSnapshot;
@@ -146,6 +182,23 @@ export interface LiveStepResult {
 }
 
 export type Evaluation = { at: string; result: LiveStepResult } | { at: string; error: string };
+
+export interface JDSimQuantSummary {
+  conclusion: string;
+  raw_action: string | null;
+  approved_action: string | null;
+  delta_g: number;
+  horizon: string | null;
+  expected_net_return: number | null;
+  net_return_lcb: number | null;
+  win_probability: number | null;
+  expected_cost: number | null;
+  uncertainty: number | null;
+  reason_codes: string[];
+  risk_flags: string[];
+  risk_violations: string[];
+  quote_id: string | null;
+}
 
 export interface JDSimAutoTradeStatus {
   enabled: boolean;
@@ -160,6 +213,7 @@ export interface JDSimAutoTradeStatus {
   last_status: string;
   last_message: string | null;
   last_error: string | null;
+  last_quant_summary?: JDSimQuantSummary | null;
 }
 
 export interface JDSimTradeRecord {
