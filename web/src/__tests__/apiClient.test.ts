@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { api } from "../api/client";
+import { ApiError, api } from "../api/client";
 
 describe("api client contracts", () => {
   afterEach(() => {
@@ -102,5 +102,52 @@ describe("api client contracts", () => {
       ["/api/v1/qlib/backtest", "POST"],
       ["/api/v1/qlib/signal", "POST"],
     ]);
+  });
+
+  it("getTimeSharing 与 getJdPaperTrades 传递查询参数、AbortSignal 并保留 HTTP 状态码", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            trade_date: "2026-12-09",
+            trades: [],
+            is_complete: true,
+            incomplete_reasons: [],
+            pages_fetched: 1,
+            skipped_unrecognized: 0,
+          }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: "京东账户尚未授权或登录态已过期，请先完成授权" }), {
+          status: 401,
+          headers: { "Content-Type": "application/json" },
+        })
+      );
+
+    const controller = new AbortController();
+    await api.getTimeSharing("WG-JDAU", "m1", controller.signal, { limit: 1500 });
+    await api.getJdPaperTrades("2026-12-09", controller.signal);
+
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/v1/quotes/bars/timesharing?product_code=WG-JDAU&granularity=m1&limit=1500");
+    expect(fetchMock.mock.calls[0][1]?.signal).toBe(controller.signal);
+    expect(fetchMock.mock.calls[1][0]).toBe("/api/v1/paper/jd/trades?date=2026-12-09");
+    expect(fetchMock.mock.calls[1][1]?.signal).toBe(controller.signal);
+
+    await expect(api.getJdPaperTrades("2026-12-09", controller.signal)).rejects.toMatchObject({
+      name: "ApiError",
+      status: 401,
+      message: "京东账户尚未授权或登录态已过期，请先完成授权",
+    } satisfies Partial<ApiError>);
   });
 });

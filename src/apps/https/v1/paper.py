@@ -4,15 +4,17 @@
 """
 
 import asyncio
+from datetime import date, datetime
 from typing import Annotated
+from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import JsonValue
 
 from src.apps.https.dependencies import from_request
 from src.clients.jd_gold import JDGoldError, JDGoldLoginRequiredError
 from src.commons.logging import LogManager
-from src.contracts.domains.execution import PaperStepResult
+from src.contracts.domains.execution import JDSimDailyTradesResponse, PaperStepResult
 from src.contracts.enums.trading import PaperEngine
 from src.contracts.exceptions import StorageError
 from src.contracts.schemas import LocalPaperOrderResponse, PaperOrderRequest, PaperStepRequest
@@ -33,13 +35,73 @@ async def get_paper_status(
     if engine == PaperEngine.LOCAL:
         return await asyncio.to_thread(runtime.paper.get_local_status)
     try:
-        return await runtime.paper.get_jd_status()
+        status = await runtime.paper.get_jd_status()
+        return {**status, "auto_trader": runtime.jd_sim_trader.status()}
     except JDGoldLoginRequiredError:
         raise HTTPException(status_code=401, detail="京东账户尚未授权或登录态已过期，请先完成授权") from None
     except JDGoldError as exc:
         if exc.code == "AUTH_REQUIRED":
             raise HTTPException(status_code=401, detail="京东账户尚未授权或登录态已过期，请先完成授权") from None
         raise HTTPException(status_code=502, detail=f"京东模拟盘接口调用失败（{exc.code}）") from None
+
+
+@router.get("/jd/auto/status")
+@LogManager.trace_call(level="INFO")
+def get_jd_auto_trade_status(
+    runtime: Annotated[RuntimeDependencies, Depends(from_request)],
+) -> dict[str, object]:
+    """查询京东远程模拟盘全自动守护交易循环的实时状态。"""
+    return runtime.jd_sim_trader.status()
+
+
+@router.get("/jd/trades", response_model=JDSimDailyTradesResponse)
+@LogManager.trace_call(level="INFO")
+async def get_jd_paper_trades(
+    runtime: Annotated[RuntimeDependencies, Depends(from_request)],
+    response: Response,
+    trade_date_str: Annotated[
+        str | None,
+        Query(
+            alias="date",
+            pattern=r"^\d{4}-\d{2}-\d{2}$",
+            description="查询的北京时间自然日（YYYY-MM-DD），默认当前北京日期",
+        ),
+    ] = None,
+) -> JDSimDailyTradesResponse:
+    """按北京时间自然日只读查询默认京东模拟账户已确认成交流水。"""
+    no_store_headers = {"Cache-Control": "no-store"}
+    response.headers["Cache-Control"] = "no-store"
+    if trade_date_str is None:
+        target_date = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    else:
+        try:
+            target_date = date.fromisoformat(trade_date_str)
+        except ValueError:
+            raise HTTPException(
+                status_code=422,
+                detail="无效的日历日期（请使用有效的 YYYY-MM-DD）",
+                headers=no_store_headers,
+            ) from None
+    try:
+        return await runtime.paper.list_jd_daily_trades(trade_date=target_date)
+    except JDGoldLoginRequiredError:
+        raise HTTPException(
+            status_code=401,
+            detail="京东账户尚未授权或登录态已过期，请先完成授权",
+            headers=no_store_headers,
+        ) from None
+    except JDGoldError as exc:
+        if exc.code == "AUTH_REQUIRED":
+            raise HTTPException(
+                status_code=401,
+                detail="京东账户尚未授权或登录态已过期，请先完成授权",
+                headers=no_store_headers,
+            ) from None
+        raise HTTPException(
+            status_code=502,
+            detail=f"京东模拟盘流水接口调用失败（{exc.code}）",
+            headers=no_store_headers,
+        ) from None
 
 
 @router.post("/step", response_model=PaperStepResult)

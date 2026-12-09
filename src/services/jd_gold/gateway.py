@@ -66,6 +66,7 @@ class JDGoldGateway:
             enabled=settings.jd_proactive_auth_enabled,
             browser_authorizer=self._browser_authorizer,
             auto_renew_enabled=settings.jd_auto_renew_enabled,
+            auto_renew_interval_seconds=settings.jd_auto_renew_interval_seconds,
             reauth_lead_seconds=settings.jd_auto_renew_lead_seconds,
             auto_renew_cooldown_seconds=settings.jd_auto_renew_cooldown_seconds,
             auto_renew_max_attempts=settings.jd_auto_renew_max_attempts,
@@ -84,7 +85,7 @@ class JDGoldGateway:
         return self.auth.auth_state()
 
     async def prepare_reauthorization(self) -> bool:
-        """在最后五分钟准备待确认会话，原凭据可用至实际到期。"""
+        """按定时周期或到期前窗口执行浏览器自动续约，必要时准备待确认会话。"""
         return await self.auth.prepare_reauthorization(now=time.time())
 
     async def login(self) -> SecretStr:

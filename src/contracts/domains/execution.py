@@ -5,7 +5,7 @@
 
 from datetime import datetime
 
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field, FiniteFloat
 
 from src.contracts.domains.account import AccountSnapshot, OrderEvent
 from src.contracts.domains.alert import AlertPayload
@@ -209,4 +209,71 @@ class LiveStepResult(BaseModel):
     message: str = Field(
         default="",
         description="本次实盘评估摘要说明",
+    )
+
+
+class JDSimTradeRecord(BaseModel):
+    """京东远程模拟盘已确认逐笔成交展示模型。"""
+
+    trade_id: str = Field(
+        min_length=1,
+        description="京东模拟盘稳定流水号",
+    )
+    direction: TradeDirection = Field(
+        description="交易方向（BUY 或 SELL）",
+    )
+    bank_code: str | None = Field(
+        default=None,
+        description="成交所属银行简短代码（例如 CZB）",
+    )
+    bank_name: str = Field(
+        min_length=1,
+        description="成交所属银行展示名称",
+    )
+    executed_at: AwareDatetime = Field(
+        description="实际成交时间戳（带时区）",
+    )
+    grams: FiniteFloat = Field(
+        gt=0,
+        description="实际成交克重（克）",
+    )
+    price: FiniteFloat | None = Field(
+        default=None,
+        gt=0,
+        description="实际成交金价（元/克），上游未提供时为空",
+    )
+    source_label: str = Field(
+        default="京东模拟成交",
+        description="成交来源标注",
+    )
+
+
+class JDSimDailyTradesResponse(BaseModel):
+    """京东远程模拟盘按北京时间自然日聚合的只读成交响应。"""
+
+    trade_date: str = Field(
+        pattern=r"^\d{4}-\d{2}-\d{2}$",
+        description="查询的北京时间自然日（YYYY-MM-DD）",
+    )
+    trades: list[JDSimTradeRecord] = Field(
+        default_factory=list,
+        description="当日已确认模拟成交逐笔列表（按成交时间与流水号升序）",
+    )
+    is_complete: bool = Field(
+        default=True,
+        description="当日流水数据是否完整（无游标异常、超预算或未识别记录）",
+    )
+    incomplete_reasons: list[str] = Field(
+        default_factory=list,
+        description="数据不完整原因代码列表",
+    )
+    pages_fetched: int = Field(
+        default=0,
+        ge=0,
+        description="本次查询拉取的上游分页数",
+    )
+    skipped_unrecognized: int = Field(
+        default=0,
+        ge=0,
+        description="因字段缺失或格式异常跳过的记录条数",
     )

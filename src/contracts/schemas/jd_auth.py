@@ -18,7 +18,8 @@ class JDAuthStatusResponse(BaseModel):
     pending_login: bool = Field(default=False, description="是否存在未过期的待确认登录会话")
     pending_login_expires_at: datetime | None = Field(default=None, description="待确认登录会话过期时间（UTC）")
     authorize_url: str | None = Field(default=None, description="当前待确认会话对应的京东浏览器授权链接")
-    auto_renew_enabled: bool = Field(default=False, description="是否已启用到期前浏览器自动续约")
+    auto_renew_enabled: bool = Field(default=False, description="是否已启用定时与到期前浏览器自动续约")
+    auto_renew_interval_seconds: int = Field(default=3600, description="已授权状态下定时自动续约周期（秒）")
     auto_renew_in_progress: bool = Field(default=False, description="是否正在执行浏览器自动续约")
     last_auto_renew_at: datetime | None = Field(default=None, description="最近一次尝试自动续约时间（UTC）")
     last_auto_renew_status: Literal["idle", "running", "succeeded", "failed"] = Field(

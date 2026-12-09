@@ -164,9 +164,16 @@ def test_basis_reference_linkage_in_paper_and_live(tmp_path: Path) -> None:
         intl_ref_cny: float | None = None,
         as_of: datetime | None = None,
         horizon: HoldingPeriod = HoldingPeriod.W1,
+        skip_timesfm: bool = False,
     ):
         captured_refs.append(intl_ref_cny)
-        return original_extract(history_quotes, intl_ref_cny=intl_ref_cny, as_of=as_of, horizon=horizon)
+        return original_extract(
+            history_quotes,
+            intl_ref_cny=intl_ref_cny,
+            as_of=as_of,
+            horizon=horizon,
+            skip_timesfm=skip_timesfm,
+        )
 
     runtime.features.extract_features = spy_extract  # type: ignore[method-assign]
 

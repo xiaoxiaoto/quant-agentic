@@ -9,6 +9,7 @@ const QUERIES = {
   products: api.getReferenceProducts,
   holdings: api.getJdHoldings,
   jdAuth: api.getJdAuthStatus,
+  jdSimAuto: api.getJdSimAutoStatus,
   quotes: api.getAllQuoteStatuses,
   alerts: (signal: AbortSignal) => api.listAlerts(30, signal),
   orders: (signal: AbortSignal) => api.listOrders(signal),
@@ -22,6 +23,7 @@ export const QUERY_LABELS: Record<keyof typeof QUERIES, string> = {
   products: "品种清单",
   holdings: "京东持仓",
   jdAuth: "京东账号",
+  jdSimAuto: "京东模拟盘守护",
   quotes: "行情",
   alerts: "交易提醒",
   orders: "订单",
@@ -38,6 +40,7 @@ const CORE_QUERIES: QueryKey[] = [
   "quotes",
   "holdings",
   "jdAuth",
+  "jdSimAuto",
   "alerts",
   "reconciliation",
 ];
@@ -112,6 +115,7 @@ export function useWorkspaceData(
           if (k === "reconciliation") return tab === "portfolio";
           if (k === "quotes") return tab === "overview" || tab === "markets" || tab === "portfolio";
           if (k === "holdings") return tab === "overview" || tab === "portfolio" || tab === "accounts";
+          if (k === "jdSimAuto") return tab === "overview" || tab === "portfolio";
           return true;
         });
 

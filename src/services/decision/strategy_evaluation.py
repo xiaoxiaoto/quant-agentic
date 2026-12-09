@@ -108,6 +108,7 @@ class StrategyEvaluationService:
         as_of: datetime,
         basis_ref_cny: float | None = None,
         horizons: Sequence[HoldingPeriod] | None = None,
+        skip_timesfm: bool = False,
     ) -> dict[HoldingPeriod, FeatureSet]:
         """按有效持有期提取对齐的特征集合（优先复用增量流）。"""
         target_horizons = tuple(horizons) if horizons else self._resolve_feature_horizons(self._predictor)
@@ -125,6 +126,7 @@ class StrategyEvaluationService:
                 intl_ref_cny=basis_ref_cny,
                 as_of=as_of,
                 horizon=hp,
+                skip_timesfm=skip_timesfm,
             )
             for hp in target_horizons
         }

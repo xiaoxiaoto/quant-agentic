@@ -126,6 +126,7 @@ class FeatureEngine:
         intl_ref_cny: float | None = None,
         as_of: datetime | None = None,
         horizon: HoldingPeriod = HoldingPeriod.W1,
+        skip_timesfm: bool = False,
     ) -> FeatureSet:
         """从历史报价序列与当前环境状态中提取全量特征向量。"""
         as_of_utc = (
@@ -197,21 +198,24 @@ class FeatureEngine:
             else 0.0
         )
 
-        # 时序模型特征（优先使用原子返回状态码避免并发竞态）
-        if hasattr(self._timesfm, "predict_feature_with_status"):
-            timesfm_return, error_code = self._timesfm.predict_feature_with_status(
-                history_quotes, horizon=horizon, as_of=ref_dt
-            )
-            is_enabled = bool(self._timesfm.get_model_info()["is_enabled"])
+        # 时序模型特征（优先使用原子返回状态码避免并发竞态；K 线融合模型跳过报价流 TimesFM）
+        if skip_timesfm:
+            timesfm_return = None
         else:
-            timesfm_return = self._timesfm.predict_feature(history_quotes, horizon=horizon, as_of=ref_dt)
-            model_info = self._timesfm.get_model_info()
-            is_enabled = bool(model_info["is_enabled"])
-            error_code = str(model_info.get("error_code")) if model_info.get("error_code") else None
-        if is_enabled and timesfm_return is None:
-            if error_code == "insufficient_context":
-                raise ModelContextUnavailableError("TimesFM 连续小时上下文不足")
-            raise RuntimeError("已启用的 TimesFM 未生成有效特征，请检查模型状态与连续小时行情")
+            if hasattr(self._timesfm, "predict_feature_with_status"):
+                timesfm_return, error_code = self._timesfm.predict_feature_with_status(
+                    history_quotes, horizon=horizon, as_of=ref_dt
+                )
+                is_enabled = bool(self._timesfm.get_model_info()["is_enabled"])
+            else:
+                timesfm_return = self._timesfm.predict_feature(history_quotes, horizon=horizon, as_of=ref_dt)
+                model_info = self._timesfm.get_model_info()
+                is_enabled = bool(model_info["is_enabled"])
+                error_code = str(model_info.get("error_code")) if model_info.get("error_code") else None
+            if is_enabled and timesfm_return is None:
+                if error_code == "insufficient_context":
+                    raise ModelContextUnavailableError("TimesFM 连续小时上下文不足")
+                raise RuntimeError("已启用的 TimesFM 未生成有效特征，请检查模型状态与连续小时行情")
 
         # 新闻风险特征
         active_flags = self._news_engine.get_active_risk_flags(ref_dt)
@@ -489,6 +493,7 @@ class WarmupFeatureEngine(FeatureEngine):
         intl_ref_cny: float | None = None,
         as_of: datetime | None = None,
         horizon: HoldingPeriod = HoldingPeriod.W1,
+        skip_timesfm: bool = False,
     ) -> FeatureSet:
         """委托底层特征引擎提取全量特征向量。"""
         return self._base.extract_features(
@@ -496,6 +501,7 @@ class WarmupFeatureEngine(FeatureEngine):
             intl_ref_cny=intl_ref_cny,
             as_of=as_of,
             horizon=horizon,
+            skip_timesfm=skip_timesfm,
         )
 
     def create_stream(self) -> IncrementalFeatureStream:

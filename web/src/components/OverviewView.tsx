@@ -3,6 +3,7 @@ import type {
   AlertPayload,
   Evaluation,
   JDHoldingsResponse,
+  JDSimAutoTradeStatus,
   LiveQuoteStatus,
   LiveStatusResponse,
   NewsOverviewResponse,
@@ -11,10 +12,12 @@ import type {
 import { formatBeijingTime, londonSpread, quoteBasis } from "../quotes";
 import { AlertsPanel } from "./AlertsPanel";
 import { QuoteQuality, QuoteTime } from "./QuoteMetadata";
+import { JDSimTimeSharingTrend } from "./ScreenTrend";
 import type { WorkspaceTab } from "./WorkspaceNav";
 
 interface OverviewViewProps {
   liveStatus: LiveStatusResponse | null;
+  jdSimAutoStatus?: JDSimAutoTradeStatus | null;
   jdHoldings: JDHoldingsResponse | null;
   jdHoldingsMessage: string | null;
   holdingsConfirmedAt: string | null;
@@ -98,7 +101,7 @@ function LatestEvaluation({ evaluation }: { evaluation: Evaluation | null }) {
 }
 
 export function OverviewView({
-  liveStatus, jdHoldings, jdHoldingsMessage, holdingsConfirmedAt, liveFailed, quotesFailed, newsOverview,
+  liveStatus, jdSimAutoStatus, jdHoldings, jdHoldingsMessage, holdingsConfirmedAt, liveFailed, quotesFailed, newsOverview,
   products, quoteStatuses, alerts, alertsLoaded, alertsFailed, evaluation, focusAlertId, onAlertFocused,
   busyAction, onNavigate, onEvaluateLive, onConfirmAlert, onDeclineAlert, onExecuteAlert,
   onReconcileJd, onStepPaper, onRefresh, refreshing,
@@ -267,6 +270,63 @@ export function OverviewView({
               ) : liveStatus && !liveFailed && <span>京东未授权</span>}
             </div>
           </section>
+          {jdSimAutoStatus && (
+            <section className="surface p-4 sm:p-5" aria-labelledby="jd-sim-auto-title">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 id="jd-sim-auto-title" className="section-heading">京东模拟盘自动守护</h2>
+                <span
+                  className={`rounded-full px-2 py-0.5 text-xs font-medium ${
+                    jdSimAutoStatus.last_status === "halted" || jdSimAutoStatus.last_status === "error" || jdSimAutoStatus.last_status === "jd_error"
+                      ? "bg-rose-500/15 text-rose-200"
+                      : jdSimAutoStatus.last_status === "auth_required"
+                        ? "bg-amber-500/15 text-amber-200"
+                        : jdSimAutoStatus.running
+                          ? "bg-emerald-500/15 text-emerald-200"
+                          : "bg-slate-500/20 text-slate-300"
+                  }`}
+                >
+                  {jdSimAutoStatus.last_status === "halted"
+                    ? "急停拦截中"
+                    : jdSimAutoStatus.last_status === "auth_required"
+                      ? "等待京东授权"
+                      : jdSimAutoStatus.last_status === "traded"
+                        ? "已自动下单"
+                        : jdSimAutoStatus.running
+                          ? "守护运行中"
+                          : jdSimAutoStatus.enabled
+                            ? "已启用待运行"
+                            : "未启用"}
+                </span>
+              </div>
+              <dl className="mt-3 grid grid-cols-3 gap-2 border-y border-white/10 py-3 text-xs">
+                <div>
+                  <dt className="text-slate-400">通道 / 克重</dt>
+                  <dd className="mt-1 font-medium text-slate-100 tabular-nums">
+                    {jdSimAutoStatus.bank} · {jdSimAutoStatus.trade_grams}g
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-slate-400">轮询 / 成交</dt>
+                  <dd className="mt-1 font-medium text-slate-100 tabular-nums">
+                    {jdSimAutoStatus.run_count} 次 / {jdSimAutoStatus.trade_count} 笔
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-slate-400">周期</dt>
+                  <dd className="mt-1 font-medium text-slate-100 tabular-nums">{jdSimAutoStatus.interval_seconds}s</dd>
+                </div>
+              </dl>
+              {jdSimAutoStatus.last_message && (
+                <p className="mt-2.5 text-xs leading-relaxed text-slate-300">{jdSimAutoStatus.last_message}</p>
+              )}
+              {jdSimAutoStatus.last_run_at && (
+                <p className="mt-1 text-[11px] text-slate-400">
+                  最近评估 · <time dateTime={jdSimAutoStatus.last_run_at}>{formatBeijingTime(jdSimAutoStatus.last_run_at)}</time>
+                </p>
+              )}
+            </section>
+          )}
+          <JDSimTimeSharingTrend />
           <section aria-labelledby="news-title">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 id="news-title" className="section-heading">最新资讯</h2>

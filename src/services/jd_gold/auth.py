@@ -11,6 +11,7 @@ from pydantic import SecretStr
 from src.clients.jd_gold import JDGoldClient, JDGoldError
 from src.commons.logging import LogManager
 from src.contracts.domains.jd_auth import (
+    JD_GOLD_AUTO_RENEW_DEFAULT_INTERVAL_SECONDS,
     JD_GOLD_AUTO_RENEW_DEFAULT_LEAD_SECONDS,
     JDGoldAuthState,
     JDGoldBrowserAuthorizerProtocol,
@@ -35,6 +36,7 @@ class JDGoldAuthService:
         enabled: bool = True,
         browser_authorizer: JDGoldBrowserAuthorizerProtocol | None = None,
         auto_renew_enabled: bool = False,
+        auto_renew_interval_seconds: int = JD_GOLD_AUTO_RENEW_DEFAULT_INTERVAL_SECONDS,
         reauth_lead_seconds: int = JD_GOLD_AUTO_RENEW_DEFAULT_LEAD_SECONDS,
         auto_renew_cooldown_seconds: float = 180.0,
         auto_renew_max_attempts: int = 3,
@@ -45,6 +47,7 @@ class JDGoldAuthService:
         self._enabled = enabled
         self._browser_authorizer = browser_authorizer
         self._auto_renew_enabled = auto_renew_enabled and browser_authorizer is not None
+        self._auto_renew_interval_seconds = auto_renew_interval_seconds
         self._reauth_lead_seconds = reauth_lead_seconds
         self._auto_renew_cooldown_seconds = auto_renew_cooldown_seconds
         self._auto_renew_max_attempts = auto_renew_max_attempts
@@ -54,16 +57,31 @@ class JDGoldAuthService:
         self._renew_attempts_deadline: float | None = None
         self._renew_attempts: int = 0
         self._last_renew_attempt_ts: float | None = None
+        self._last_periodic_renew_anchor_ts: float | None = None
+        self._last_periodic_token_fingerprint: str | None = None
         self._auto_renew_in_progress: bool = False
         self._last_auto_renew_at: datetime | None = None
         self._last_auto_renew_status: Literal["idle", "running", "succeeded", "failed"] = "idle"
         self._last_auto_renew_error: str | None = None
 
-    def _should_attempt_auto_renew(self, actual_expiry: float, current_time: float) -> bool:
-        """判断当前到期窗口是否允许触发新一轮浏览器自动续约。"""
+    def _sync_periodic_anchor(self, state: JDGoldAuthState, current_time: float) -> float:
+        """同步定时续约计时锚点；首次观察到有效令牌或令牌更新后从当前时刻重新计时。"""
+        fingerprint = state.credential_fingerprint
+        if self._last_periodic_renew_anchor_ts is None or self._last_periodic_token_fingerprint != fingerprint:
+            self._last_periodic_renew_anchor_ts = current_time
+            self._last_periodic_token_fingerprint = fingerprint
+        return self._last_periodic_renew_anchor_ts
+
+    def _clear_periodic_anchor(self) -> None:
+        """清除定时续约锚点，未登录或过期后重新登录时再建立新计时。"""
+        self._last_periodic_renew_anchor_ts = None
+        self._last_periodic_token_fingerprint = None
+
+    def _should_attempt_auto_renew(self, cycle_key: float, current_time: float) -> bool:
+        """判断当前续约周期是否允许触发新一轮浏览器自动续约。"""
         if not self._auto_renew_enabled or self._browser_authorizer is None or self._auto_renew_in_progress:
             return False
-        if self._renew_attempts_deadline != actual_expiry:
+        if self._renew_attempts_deadline != cycle_key:
             return True
         if self._renew_attempts >= self._auto_renew_max_attempts:
             return False
@@ -111,12 +129,15 @@ class JDGoldAuthService:
                 self._last_auto_renew_error = f"京东授权接口异常（{error.code}）"
                 raise
             else:
+                refreshed = await asyncio.to_thread(self._store.load)
                 self._last_auto_renew_status = "succeeded"
                 self._last_auto_renew_error = None
                 self._requested_deadline = None
                 self._renew_attempts_deadline = None
                 self._renew_attempts = 0
                 self._last_renew_attempt_ts = None
+                self._last_periodic_renew_anchor_ts = current_time
+                self._last_periodic_token_fingerprint = refreshed.credential_fingerprint
             finally:
                 self._auto_renew_in_progress = False
 
@@ -172,6 +193,7 @@ class JDGoldAuthService:
             pending_login_expires_at=datetime.fromtimestamp(state.login_expires_at, tz=UTC) if pending_login else None,
             authorize_url=authorize_url or None,
             auto_renew_enabled=self._auto_renew_enabled,
+            auto_renew_interval_seconds=self._auto_renew_interval_seconds,
             auto_renew_in_progress=self._auto_renew_in_progress,
             last_auto_renew_at=self._last_auto_renew_at,
             last_auto_renew_status=self._last_auto_renew_status,
@@ -179,35 +201,46 @@ class JDGoldAuthService:
         )
 
     async def prepare_reauthorization(self, now: float | None = None) -> bool:
-        """在到期前窗口准备待确认会话，并在启用自动续约时通过浏览器完成续约。"""
+        """已授权状态下按固定周期或到期前窗口执行浏览器自动续约，失败时按需降级人工授权。"""
         state = await asyncio.to_thread(self._store.load)
-        actual_expiry = state.actual_expires_at
         current_time = now if now is not None else time.time()
-        if (
-            not state.access_token.get_secret_value()
-            or actual_expiry is None
-            or not (actual_expiry - self._reauth_lead_seconds) <= current_time < actual_expiry
-        ):
+        if not state.is_authorized(now=current_time):
+            self._clear_periodic_anchor()
+            return False
+
+        actual_expiry = state.actual_expires_at
+        anchor_ts = self._sync_periodic_anchor(state, current_time)
+        expiring_soon = (
+            actual_expiry is not None and (actual_expiry - self._reauth_lead_seconds) <= current_time < actual_expiry
+        )
+        periodic_due = self._auto_renew_enabled and (current_time - anchor_ts) >= self._auto_renew_interval_seconds
+        if not expiring_soon and not periodic_due:
             return False
 
         if self._renew_lock.locked():
             return False
 
-        if self._should_attempt_auto_renew(actual_expiry, current_time):
-            first_prepare = actual_expiry != self._requested_deadline
+        cycle_key = (
+            actual_expiry
+            if expiring_soon and actual_expiry is not None
+            else anchor_ts + self._auto_renew_interval_seconds
+        )
+        if self._should_attempt_auto_renew(cycle_key, current_time):
+            first_prepare = expiring_soon and actual_expiry is not None and actual_expiry != self._requested_deadline
             try:
-                await self._execute_browser_renew(now=current_time, tracked_deadline=actual_expiry)
+                await self._execute_browser_renew(now=current_time, tracked_deadline=cycle_key)
                 return True
             except JDGoldError as error:
-                if error.code == "403":
+                if error.code == "403" and expiring_soon and actual_expiry is not None:
                     self._requested_deadline = actual_expiry
                 raise
             except JDGoldBrowserRenewError as error:
-                self._requested_deadline = actual_expiry
-                logger.warning("京东黄金到期前自动续约失败（%s）：%s", error.code, error.message)
+                if expiring_soon and actual_expiry is not None:
+                    self._requested_deadline = actual_expiry
+                logger.warning("京东黄金浏览器自动续约失败（%s）：%s", error.code, error.message)
                 return first_prepare
 
-        if actual_expiry != self._requested_deadline:
+        if expiring_soon and actual_expiry is not None and actual_expiry != self._requested_deadline:
             async with self._renew_lock:
                 try:
                     await self._client.login()
@@ -249,12 +282,15 @@ class JDGoldAuthService:
                 self._last_auto_renew_error = f"京东授权接口异常（{error.code}）"
                 raise
             else:
+                refreshed = await asyncio.to_thread(self._store.load)
                 self._last_auto_renew_status = "succeeded"
                 self._last_auto_renew_error = None
                 self._requested_deadline = None
                 self._renew_attempts_deadline = None
                 self._renew_attempts = 0
                 self._last_renew_attempt_ts = None
+                self._last_periodic_renew_anchor_ts = time.time()
+                self._last_periodic_token_fingerprint = refreshed.credential_fingerprint
             finally:
                 self._auto_renew_in_progress = False
 
@@ -276,6 +312,7 @@ class JDGoldAuthService:
         self._renew_attempts_deadline = None
         self._renew_attempts = 0
         self._last_renew_attempt_ts = None
+        self._clear_periodic_anchor()
         self._last_auto_renew_status = "idle"
         self._last_auto_renew_error = None
         await self._client.logout()

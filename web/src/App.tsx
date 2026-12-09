@@ -58,6 +58,7 @@ export default function App() {
           : null;
   const liveStatus = queries.live?.data ?? null;
   const jdAuth = queries.jdAuth?.data ?? null;
+  const jdSimAutoStatus = queries.jdSimAuto?.data ?? null;
   const modelStatus = queries.models?.data ?? null;
   const newsOverview = queries.news?.data ?? null;
   const products = queries.products?.data ?? [];
@@ -240,6 +241,7 @@ export default function App() {
             alertsLoaded={!!queries.alerts?.updatedAt}
             alertsFailed={!!queries.alerts?.failed}
             liveFailed={!!queries.live?.failed}
+            jdSimAutoStatus={jdSimAutoStatus}
             quotesFailed={quotesFailed}
             evaluation={evaluation}
             focusAlertId={focusAlertId}

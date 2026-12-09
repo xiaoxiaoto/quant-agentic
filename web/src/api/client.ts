@@ -14,6 +14,8 @@ import type {
   JDAuthLoginResponse,
   JDAuthStatusResponse,
   JDHoldingsSnapshot,
+  JDSimAutoTradeStatus,
+  JDSimDailyTradesResponse,
   KLineBar,
   KLineInterval,
   KronosBacktestReport,
@@ -73,8 +75,20 @@ import type {
   TimesFMStatusResponse,
   TimesFMTrainReport,
   TimesFMTrainRequest,
+  TimeSharingGranularity,
+  TimeSharingPoint,
   TrainingJobEntry,
 } from "./types";
+
+export class ApiError extends Error {
+  status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(url, {
@@ -96,7 +110,7 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
     } catch {
       // 忽略非 JSON 错误体
     }
-    throw new Error(detail);
+    throw new ApiError(resp.status, detail);
   }
   return (await resp.json()) as T;
 }
@@ -144,6 +158,21 @@ export const api = {
   },
   getQuoteHistory: (productCode: string, signal: AbortSignal) =>
     request<[string, number][]>(`/api/v1/quotes/live/history?product_code=${encodeURIComponent(productCode)}`, { signal }),
+  getTimeSharing: (
+    productCode: string,
+    granularity: TimeSharingGranularity = "m1",
+    signal?: AbortSignal,
+    options?: { start_time?: string; end_time?: string; limit?: number }
+  ) => {
+    const query = new URLSearchParams({
+      product_code: productCode,
+      granularity,
+    });
+    if (options?.start_time) query.set("start_time", options.start_time);
+    if (options?.end_time) query.set("end_time", options.end_time);
+    if (options?.limit !== undefined) query.set("limit", String(options.limit));
+    return request<TimeSharingPoint[]>(`/api/v1/quotes/bars/timesharing?${query.toString()}`, { signal });
+  },
 
   getModelStatus: (signal?: AbortSignal) => request<ModelStatusResponse>("/api/v1/models/status", { signal }),
   getNewsOverview: (limit = 50, signal?: AbortSignal) => request<NewsOverviewResponse>(`/api/v1/models/news/overview?limit=${limit}`, { signal }),
@@ -193,6 +222,10 @@ export const api = {
       { method: "POST" }
     ),
 
+  getJdSimAutoStatus: (signal?: AbortSignal) =>
+    request<JDSimAutoTradeStatus>("/api/v1/paper/jd/auto/status", { signal }),
+  getJdPaperTrades: (date: string, signal?: AbortSignal) =>
+    request<JDSimDailyTradesResponse>(`/api/v1/paper/jd/trades?date=${encodeURIComponent(date)}`, { signal }),
   stepPaper: (payload?: { product_code?: string; trade_grams?: number }) =>
     request<PaperStepResult>("/api/v1/paper/step", {
       method: "POST",

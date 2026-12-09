@@ -132,7 +132,15 @@ class QuantCLI:
 
         if action == "step":
             trade_grams = args.grams if args.grams is not None else settings.default_trade_grams
-            result = runtime.paper.step_local(product_code=product_code, trade_grams=trade_grams)
+            if getattr(args, "engine", PaperEngine.LOCAL.value) == PaperEngine.JD.value:
+                result = await runtime.paper.step_jd(
+                    product_code=product_code,
+                    trade_grams=trade_grams,
+                    bank=args.bank,
+                    auto_execute=bool(args.auto_execute),
+                )
+            else:
+                result = runtime.paper.step_local(product_code=product_code, trade_grams=trade_grams)
             if args.as_json:
                 cls._print_json(result.model_dump(mode="json"))
             else:
@@ -146,13 +154,22 @@ class QuantCLI:
 
         if action == "run":
             trade_grams = args.grams if args.grams is not None else settings.default_trade_grams
+            engine = getattr(args, "engine", PaperEngine.LOCAL.value)
             steps = 0
             try:
                 while args.max_steps is None or steps < args.max_steps:
-                    result = runtime.paper.step_local(product_code=product_code, trade_grams=trade_grams)
+                    if engine == PaperEngine.JD.value:
+                        result = await runtime.paper.step_jd(
+                            product_code=product_code,
+                            trade_grams=trade_grams,
+                            bank=args.bank,
+                            auto_execute=True,
+                        )
+                    else:
+                        result = runtime.paper.step_local(product_code=product_code, trade_grams=trade_grams)
                     steps += 1
                     print(
-                        f"[paper #{steps}] {result.message} | "
+                        f"[paper:{engine} #{steps}] {result.message} | "
                         f"现金 {result.snapshot.cash_available:.2f} | 持仓 {result.snapshot.gold_total_g:.4f}g"
                     )
                     if args.max_steps is not None and steps >= args.max_steps:
@@ -356,12 +373,17 @@ class QuantCLI:
         p_status = paper_sub.add_parser("status", parents=[output_parent], help="查看模拟盘账户与流水状态")
         p_status.add_argument("--engine", choices=("local", "jd"), default="local", help="模拟盘引擎")
 
-        p_step = paper_sub.add_parser("step", parents=[output_parent], help="执行单步本地模拟交易评估与撮合")
+        p_step = paper_sub.add_parser("step", parents=[output_parent], help="执行单步模拟交易评估与撮合")
+        p_step.add_argument("--engine", choices=("local", "jd"), default="local", help="模拟盘引擎")
         p_step.add_argument("--product", default=None, help="产品编码（默认读取配置）")
+        p_step.add_argument("--bank", default="CZB", help="京东模拟盘银行代码（默认 CZB）")
         p_step.add_argument("--grams", type=float, default=None, help="目标交易克重（克，默认读取配置）")
+        p_step.add_argument("--auto-execute", action="store_true", help="jd 引擎下自动提交模拟盘委托")
 
-        p_run = paper_sub.add_parser("run", help="持续运行本地模拟交易循环")
+        p_run = paper_sub.add_parser("run", help="持续运行模拟交易循环")
+        p_run.add_argument("--engine", choices=("local", "jd"), default="local", help="模拟盘引擎")
         p_run.add_argument("--product", default=None, help="产品编码（默认读取配置）")
+        p_run.add_argument("--bank", default="CZB", help="京东模拟盘银行代码（默认 CZB）")
         p_run.add_argument("--grams", type=float, default=None, help="目标交易克重（克，默认读取配置）")
         p_run.add_argument("--interval", type=float, default=10.0, help="轮询间隔（秒）")
         p_run.add_argument("--max-steps", type=int, default=None, help="最大执行步数（留空持续运行）")

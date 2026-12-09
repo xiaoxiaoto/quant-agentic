@@ -1,6 +1,6 @@
 """京东客户端及实时参考行情配置。"""
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings
 
 
@@ -16,6 +16,7 @@ class JDSettings(BaseSettings):
     jd_claw: str = ""
     jd_proactive_auth_enabled: bool = True
     jd_auto_renew_enabled: bool = True
+    jd_auto_renew_interval_seconds: int = Field(default=3600, ge=300, le=86400)
     jd_auto_renew_lead_seconds: int = Field(default=1800, ge=60, le=7200)
     jd_auto_renew_cdp_url: str = ""
     jd_auto_renew_headless: bool = True
@@ -45,3 +46,16 @@ class JDSettings(BaseSettings):
     market_kline_products: tuple[str, ...] = ("CMBC-JCJ", "SGE-Au99.99", "WG-JDAU", "WG-XAUUSD")
     market_kline_intervals: tuple[str, ...] = ("m1", "m5", "m15", "m30", "m60", "day", "week", "month", "year")
     market_timesharing_intervals: tuple[str, ...] = ("m1", "m5")
+    jd_sim_auto_trade_enabled: bool = False
+    jd_sim_auto_trade_interval_seconds: float = Field(default=60.0, ge=10.0, le=3600.0, allow_inf_nan=False)
+    jd_sim_auto_trade_bank: str = Field(default="CZB", min_length=1)
+    jd_sim_auto_trade_grams: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    jd_sim_auto_trade_product_code: str | None = None
+
+    @field_validator("jd_sim_auto_trade_grams", "jd_sim_auto_trade_product_code", mode="before")
+    @classmethod
+    def _normalize_optional_jd_sim_fields(cls, value: object) -> object:
+        """将空白环境变量归一化为 None。"""
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value

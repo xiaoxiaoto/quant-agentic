@@ -355,8 +355,154 @@ def test_auto_renew_triggers_30_minutes_before_expiry_and_updates_status(tmp_pat
             assert summary.reauth_recommended is False
             assert summary.reauth_lead_seconds == 1800
             assert summary.auto_renew_enabled is True
+            assert summary.auto_renew_interval_seconds == 3600
             assert summary.last_auto_renew_status == "succeeded"
             assert summary.last_auto_renew_error is None
+
+    asyncio.run(run())
+
+
+def test_auto_renew_triggers_every_hour_when_authorized_and_skips_when_expired(tmp_path, monkeypatch) -> None:
+    """验证已授权时每 1 小时定时自动续约一次，未登录或令牌已过期时不拉起浏览器。"""
+
+    async def run() -> None:
+        now = 1000.0
+        monkeypatch.setattr("src.clients.jd_gold.time.time", lambda: now)
+        store = JDGoldAuthRepository(tmp_path / "jd_auth.sqlite3", scope="https://bff.test")
+        # 令牌实际到期时间为 20000（远未进入到期前 30 分钟窗口）
+        store.save(JDGoldAuthState(access_token=SecretStr("token-v1"), expires_at=19700.0))
+
+        issued_count = 0
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            nonlocal issued_count
+            path = request.url.path.rsplit("/", 1)[-1]
+            if path == "getLoginUrl":
+                return httpx.Response(200, json={"code": 200, "data": {"authorizeUrl": "https://login.test/authorize"}})
+            if path == "exchange":
+                issued_count += 1
+                return httpx.Response(
+                    200,
+                    json={"code": 200, "data": {"accessToken": f"token-v{issued_count + 1}", "expiresIn": 28_800_000}},
+                )
+            pytest.fail(f"意外上游请求：{path}")
+
+        renew_times: list[float] = []
+
+        class _FakeAuthorizer:
+            async def authorize(self, authorize_url: str, complete_callback, *, headless=None) -> None:
+                renew_times.append(now)
+                await complete_callback()
+
+            async def interactive_login(self, authorize_url: str, complete_callback, *, timeout_seconds=300.0) -> None:
+                await complete_callback()
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+            client = JDGoldClient(http, auth_store=store)
+            auth_service = JDGoldAuthService(
+                client,
+                store,
+                enabled=False,
+                browser_authorizer=_FakeAuthorizer(),
+                auto_renew_enabled=True,
+                auto_renew_interval_seconds=3600,
+                reauth_lead_seconds=1800,
+            )
+
+            # 首次检查建立锚点（now=1000），不立即续约
+            assert await auth_service.prepare_reauthorization(now=1000.0) is False
+            assert renew_times == []
+
+            # 未满 1 小时不触发
+            now = 4599.0
+            assert await auth_service.prepare_reauthorization(now=now) is False
+            assert renew_times == []
+
+            # 满 1 小时（now=4600）触发第 1 次定时续约
+            now = 4600.0
+            assert await auth_service.prepare_reauthorization(now=now) is True
+            assert renew_times == [4600.0]
+            assert store.load().access_token.get_secret_value() == "token-v2"
+
+            # 续约后重新计时：未满下一个 1 小时不触发，满 1 小时（now=8200）触发第 2 次
+            now = 8199.0
+            assert await auth_service.prepare_reauthorization(now=now) is False
+            now = 8200.0
+            assert await auth_service.prepare_reauthorization(now=now) is True
+            assert renew_times == [4600.0, 8200.0]
+            assert store.load().access_token.get_secret_value() == "token-v3"
+
+            # 令牌已过期时不拉起浏览器
+            store.save(JDGoldAuthState(access_token=SecretStr("expired-token"), expires_at=8000.0))
+            now = 12000.0
+            assert await auth_service.prepare_reauthorization(now=now) is False
+            assert renew_times == [4600.0, 8200.0]
+
+            # 未登录时不拉起浏览器
+            store.save(JDGoldAuthState())
+            now = 16000.0
+            assert await auth_service.prepare_reauthorization(now=now) is False
+            assert renew_times == [4600.0, 8200.0]
+
+    asyncio.run(run())
+
+
+def test_periodic_auto_renew_failure_still_allows_expiry_window_fallback(tmp_path, monkeypatch) -> None:
+    """验证定时续约失败耗尽重试后，进入到期前窗口仍会按兜底策略重试并保留人工授权链接。"""
+
+    async def run() -> None:
+        now = 1000.0
+        monkeypatch.setattr("src.clients.jd_gold.time.time", lambda: now)
+        store = JDGoldAuthRepository(tmp_path / "jd_auth.sqlite3", scope="https://bff.test")
+        # actual_expires_at = 10000，到期前 30 分钟窗口为 [8200, 10000)
+        store.save(JDGoldAuthState(access_token=SecretStr("old-token"), expires_at=9700.0))
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            path = request.url.path.rsplit("/", 1)[-1]
+            if path == "getLoginUrl":
+                return httpx.Response(200, json={"code": 200, "data": {"authorizeUrl": "https://login.test/authorize"}})
+            pytest.fail(f"意外上游请求：{path}")
+
+        attempts = 0
+
+        class _FailingAuthorizer:
+            async def authorize(self, authorize_url: str, complete_callback, *, headless=None) -> None:
+                nonlocal attempts
+                attempts += 1
+                raise JDGoldBrowserRenewError("RENEW_TIMEOUT", "自动续约超时")
+
+            async def interactive_login(self, authorize_url: str, complete_callback, *, timeout_seconds=300.0) -> None:
+                await complete_callback()
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+            client = JDGoldClient(http, auth_store=store)
+            auth_service = JDGoldAuthService(
+                client,
+                store,
+                enabled=False,
+                browser_authorizer=_FailingAuthorizer(),
+                auto_renew_enabled=True,
+                auto_renew_interval_seconds=3600,
+                reauth_lead_seconds=1800,
+                auto_renew_cooldown_seconds=180.0,
+                auto_renew_max_attempts=1,
+            )
+
+            # 建立锚点
+            assert await auth_service.prepare_reauthorization(now=1000.0) is False
+            # 满 1 小时触发定时续约失败（耗尽本轮 1 次重试）
+            now = 4600.0
+            assert await auth_service.prepare_reauthorization(now=now) is False
+            assert attempts == 1
+            # 同一周期不再重试
+            now = 5000.0
+            assert await auth_service.prepare_reauthorization(now=now) is False
+            assert attempts == 1
+
+            # 进入到期前 30 分钟窗口，按兜底策略再试一次并提示人工授权
+            now = 8200.0
+            assert await auth_service.prepare_reauthorization(now=now) is True
+            assert attempts == 2
 
     asyncio.run(run())
 

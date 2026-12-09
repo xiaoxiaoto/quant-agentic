@@ -9,6 +9,7 @@ from pydantic import BaseModel, FiniteFloat, SecretStr
 
 JD_GOLD_REAUTH_LEAD_SECONDS = 300
 JD_GOLD_AUTO_RENEW_DEFAULT_LEAD_SECONDS = 1800
+JD_GOLD_AUTO_RENEW_DEFAULT_INTERVAL_SECONDS = 3600
 
 
 class JDGoldAuthState(BaseModel):

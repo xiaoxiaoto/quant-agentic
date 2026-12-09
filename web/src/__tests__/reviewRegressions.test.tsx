@@ -1,11 +1,35 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { api } from "../api/client";
 import { AccountsView } from "../components/AccountsView";
 import { BacktestLab } from "../components/BacktestLab";
 import { NewsView } from "../components/NewsView";
+import { OverviewView } from "../components/OverviewView";
+
+vi.mock("lightweight-charts", () => ({
+  CandlestickSeries: "candlestick",
+  HistogramSeries: "histogram",
+  LineSeries: "line",
+  ColorType: { Solid: "solid" },
+  CrosshairMode: { Normal: 0 },
+  createChart: () => ({
+    addSeries: () => ({
+      setData: vi.fn(),
+      applyOptions: vi.fn(),
+    }),
+    timeScale: () => ({ fitContent: vi.fn() }),
+    remove: vi.fn(),
+  }),
+  createSeriesMarkers: () => ({
+    setMarkers: vi.fn(),
+    markers: () => [],
+    detach: vi.fn(),
+  }),
+}));
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
 });
 
 describe("Code Review 回归测试", () => {
@@ -232,5 +256,112 @@ describe("Code Review 回归测试", () => {
         lock_window_hours_after: 2,
       })
     );
+  });
+
+  it("OverviewView 即使自动守护已停仍展示京东金价指数分时与模拟成交，且流水故障不影响总览主体", async () => {
+    vi.spyOn(api, "getTimeSharing").mockResolvedValue([
+      {
+        product_code: "WG-JDAU",
+        granularity: "m1",
+        source: "jd_sim_time_sharing",
+        trade_time: "2026-12-09T10:15:00+08:00",
+        show_time: "10:15",
+        last_price: 615.2,
+        collected_at: "2026-12-09T10:15:00+08:00",
+      },
+      {
+        product_code: "WG-JDAU",
+        granularity: "m1",
+        source: "jd_sim_time_sharing",
+        trade_time: "2026-12-09T14:20:00+08:00",
+        show_time: "14:20",
+        last_price: 618.8,
+        collected_at: "2026-12-09T14:20:00+08:00",
+      },
+    ]);
+    vi.spyOn(api, "getJdPaperTrades").mockResolvedValue({
+      trade_date: "2026-12-09",
+      is_complete: true,
+      incomplete_reasons: [],
+      pages_fetched: 1,
+      skipped_unrecognized: 0,
+      trades: [
+        {
+          trade_id: "OV_BUY_1",
+          direction: "BUY",
+          bank_code: "CZB",
+          bank_name: "浙商银行",
+          executed_at: "2026-12-09T10:15:10+08:00",
+          grams: 2.0,
+          price: 615.4,
+          source_label: "京东模拟成交",
+        },
+        {
+          trade_id: "OV_SELL_1",
+          direction: "SELL",
+          bank_code: "CMBC",
+          bank_name: "民生银行",
+          executed_at: "2026-12-09T14:20:30+08:00",
+          grams: 1.0,
+          price: 619.1,
+          source_label: "京东模拟成交",
+        },
+      ],
+    });
+
+    render(
+      <OverviewView
+        liveStatus={null}
+        jdSimAutoStatus={{
+          enabled: false,
+          running: false,
+          interval_seconds: 60,
+          product_code: "GOLD_ACCUMULATION",
+          trade_grams: 2.0,
+          bank: "CZB",
+          run_count: 0,
+          trade_count: 0,
+          last_run_at: null,
+          last_status: "idle",
+          last_message: null,
+          last_error: null,
+        }}
+        jdHoldings={null}
+        jdHoldingsMessage={null}
+        holdingsConfirmedAt={null}
+        liveFailed={false}
+        quotesFailed={false}
+        newsOverview={null}
+        products={[]}
+        quoteStatuses={[]}
+        alerts={[]}
+        alertsLoaded={true}
+        alertsFailed={false}
+        evaluation={null}
+        focusAlertId={null}
+        onAlertFocused={vi.fn()}
+        busyAction={null}
+        onNavigate={vi.fn()}
+        onEvaluateLive={vi.fn()}
+        onConfirmAlert={vi.fn()}
+        onDeclineAlert={vi.fn()}
+        onExecuteAlert={vi.fn(async () => true)}
+        onReconcileJd={vi.fn()}
+        onStepPaper={vi.fn()}
+        onRefresh={vi.fn()}
+        refreshing={false}
+      />
+    );
+
+    expect(screen.getByText("京东模拟盘自动守护")).toBeTruthy();
+    expect(screen.getByText("未启用")).toBeTruthy();
+    expect(screen.getByText("京东金价指数分时与模拟成交")).toBeTruthy();
+    await screen.findByText(/当日已确认模拟成交 2 笔/);
+    expect(screen.getByText("浙商银行")).toBeTruthy();
+    expect(screen.getByText("民生银行")).toBeTruthy();
+    expect(screen.getByText("¥615.40/克")).toBeTruthy();
+    expect(screen.getByText("¥619.10/克")).toBeTruthy();
+    expect(screen.getByText("黄金行情")).toBeTruthy();
+    expect(screen.getByText("信号与待办")).toBeTruthy();
   });
 });

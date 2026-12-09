@@ -147,6 +147,41 @@ export interface LiveStepResult {
 
 export type Evaluation = { at: string; result: LiveStepResult } | { at: string; error: string };
 
+export interface JDSimAutoTradeStatus {
+  enabled: boolean;
+  running: boolean;
+  interval_seconds: number;
+  product_code: string;
+  trade_grams: number;
+  bank: string;
+  run_count: number;
+  trade_count: number;
+  last_run_at: string | null;
+  last_status: string;
+  last_message: string | null;
+  last_error: string | null;
+}
+
+export interface JDSimTradeRecord {
+  trade_id: string;
+  direction: "BUY" | "SELL";
+  bank_code: string | null;
+  bank_name: string;
+  executed_at: string;
+  grams: number;
+  price: number | null;
+  source_label: string;
+}
+
+export interface JDSimDailyTradesResponse {
+  trade_date: string;
+  trades: JDSimTradeRecord[];
+  is_complete: boolean;
+  incomplete_reasons: string[];
+  pages_fetched: number;
+  skipped_unrecognized: number;
+}
+
 export interface PaperStepResult {
   as_of: string;
   product_code: string;
@@ -794,6 +829,23 @@ export interface KLineBar {
   high_price: number;
   low_price: number;
   close_price: number;
+}
+
+export type TimeSharingGranularity = "m1" | "m5";
+
+export interface TimeSharingPoint {
+  product_code: string;
+  granularity: TimeSharingGranularity | string;
+  source: string;
+  trade_time: string;
+  show_time: string;
+  last_price: number;
+  pre_close?: number | null;
+  change_percent?: number | null;
+  trade_volume?: number | null;
+  total_volume?: number | null;
+  turnover?: number | null;
+  collected_at: string;
 }
 
 // ============================================================================

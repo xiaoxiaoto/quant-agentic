@@ -55,6 +55,7 @@ from src.services.decision.position_state_machine import PositionStateMachine
 from src.services.decision.strategy_evaluation import StrategyEvaluationService
 from src.services.execution.backtest_service import BacktestService
 from src.services.execution.execution_adapter import ExecutionAdapter
+from src.services.execution.jd_sim_runner import JDSimAutoTrader
 from src.services.execution.live_trading import LiveTradingService
 from src.services.execution.paper_trading import PaperTradingService
 from src.services.execution.reconciliation import ReconciliationService
@@ -473,6 +474,14 @@ class RuntimeDependencies:
             portfolio_max_gold_exposure_pct=settings.portfolio_max_gold_exposure_pct,
             state_store=self.state_store,
             strategy_eval=self.strategy_eval,
+        )
+        self.jd_sim_trader = JDSimAutoTrader(
+            self.paper,
+            enabled=settings.jd_sim_auto_trade_enabled,
+            interval_seconds=settings.jd_sim_auto_trade_interval_seconds,
+            product_code=settings.jd_sim_auto_trade_product_code or settings.default_product_code,
+            trade_grams=settings.jd_sim_auto_trade_grams or settings.default_trade_grams,
+            bank=settings.jd_sim_auto_trade_bank,
         )
         self.live = LiveTradingService(
             quotes=self.quotes,
@@ -1016,6 +1025,7 @@ class RuntimeDependencies:
                 or self.settings.news_sync_enabled
                 or self.settings.jd_holdings_sync_enabled
                 or self.settings.jd_proactive_auth_enabled
+                or self.settings.jd_sim_auto_trade_enabled
             ):
                 self.settings.resolved_data_dir.mkdir(parents=True, exist_ok=True)
                 lock_file = stack.enter_context((self.settings.resolved_data_dir / ".jd-collection.lock").open("ab"))
@@ -1035,6 +1045,8 @@ class RuntimeDependencies:
             stack.push_async_callback(self.news_sync.stop)
             await self.jd_holdings.start()
             stack.push_async_callback(self.jd_holdings.stop)
+            await self.jd_sim_trader.start()
+            stack.push_async_callback(self.jd_sim_trader.stop)
             logger.info("后台采集与同步服务已全部启动")
             yield
             logger.info("后台采集与同步服务开始停止")

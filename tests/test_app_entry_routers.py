@@ -34,6 +34,7 @@ def isolated_runtime(tmp_path: Path) -> Iterator[RuntimeDependencies]:
     runtime = RuntimeDependencies(
         Settings(
             data_dir=str(tmp_path),
+            predictor_backend="auto",
             timesfm_enabled=False,
             kronos_enabled=False,
             kronos_experiment_dir=str(tmp_path / "kronos_experiments"),
@@ -43,6 +44,7 @@ def isolated_runtime(tmp_path: Path) -> Iterator[RuntimeDependencies]:
             news_enabled=False,
             live_quotes_enabled=False,
             jd_proactive_auth_enabled=False,
+            jd_sim_auto_trade_enabled=False,
         )
     )
     app.dependency_overrides[from_request] = lambda: runtime
@@ -295,6 +297,93 @@ def test_paper_routes_local_and_jd_guard(isolated_runtime: RuntimeDependencies) 
     )
     assert jd_guard_resp.status_code == 400
     assert "显式确认" in jd_guard_resp.json()["detail"]
+
+
+def test_paper_jd_daily_trades_route_auth_errors_and_readonly(isolated_runtime: RuntimeDependencies) -> None:
+    """验证 GET /api/v1/paper/jd/trades 的日期校验、401/502 映射、响应模型与零写副作用。"""
+    from pydantic import SecretStr
+
+    from src.contracts.domains.jd_auth import JDGoldAuthState
+
+    account_spy = AsyncMock(return_value={})
+    buy_spy = AsyncMock(return_value={})
+    sell_spy = AsyncMock(return_value={})
+    step_spy = AsyncMock()
+    isolated_runtime.jd_gold.trade.get_or_init_sim_account = account_spy  # type: ignore[method-assign]
+    isolated_runtime.jd_gold.trade.execute_sim_buy = buy_spy  # type: ignore[method-assign]
+    isolated_runtime.jd_gold.trade.execute_sim_sell = sell_spy  # type: ignore[method-assign]
+    isolated_runtime.paper.step_jd = step_spy  # type: ignore[method-assign]
+
+    # 非法日期参数返回 422
+    assert client.get("/api/v1/paper/jd/trades?date=2026-02-30").status_code == 422
+    assert client.get("/api/v1/paper/jd/trades?date=bad-date").status_code == 422
+
+    # 未授权返回 401
+    unauth_resp = client.get("/api/v1/paper/jd/trades?date=2026-12-09")
+    assert unauth_resp.status_code == 401
+    assert unauth_resp.headers.get("cache-control") == "no-store"
+
+    # 注入有效授权，验证正常一买一卖脱敏回包与上游 502 映射
+    valid_auth = JDGoldAuthState(
+        access_token=SecretStr("router_sim_token"),
+        expires_at=(datetime.now(UTC) + timedelta(hours=2)).timestamp(),
+    )
+    isolated_runtime.jd_gold.auth.auth_state_async = AsyncMock(return_value=valid_auth)  # type: ignore[method-assign]
+    isolated_runtime.jd_gold.trade.list_sim_trade_records = AsyncMock(  # type: ignore[method-assign]
+        return_value={
+            "records": [
+                {
+                    "tradeNo": "RT_SELL_1",
+                    "tradeDate": "2026-12-09",
+                    "tradeTime": "14:25:10",
+                    "tradeTypeDesc": "卖出",
+                    "tradeGramDesc": "1.5000克",
+                    "tradePriceDesc": "619.20元/克",
+                    "bankCode": "CZB",
+                    "tradeStatus": "SUCCESS",
+                },
+                {
+                    "tradeNo": "RT_BUY_1",
+                    "tradeDate": "2026-12-09",
+                    "tradeTime": "10:05:30",
+                    "tradeTypeDesc": "买入",
+                    "tradeGramDesc": "2.0000克",
+                    "tradePriceDesc": "612.80元/克",
+                    "bankCode": "CZB",
+                    "tradeStatus": "SUCCESS",
+                },
+            ],
+            "hasMore": False,
+            "lastId": None,
+        }
+    )
+
+    ok_resp = client.get("/api/v1/paper/jd/trades?date=2026-12-09")
+    assert ok_resp.status_code == 200
+    assert ok_resp.headers.get("cache-control") == "no-store"
+    body = ok_resp.json()
+    assert body["trade_date"] == "2026-12-09"
+    assert body["is_complete"] is True
+    assert len(body["trades"]) == 2
+    assert body["trades"][0]["trade_id"] == "RT_BUY_1"
+    assert body["trades"][0]["direction"] == "BUY"
+    assert body["trades"][0]["bank_name"] == "浙商银行"
+    assert body["trades"][0]["price"] == pytest.approx(612.80)
+    assert body["trades"][1]["trade_id"] == "RT_SELL_1"
+    assert body["trades"][1]["direction"] == "SELL"
+
+    # 上游业务异常映射为 502
+    isolated_runtime.jd_gold.trade.list_sim_trade_records = AsyncMock(  # type: ignore[method-assign]
+        side_effect=JDGoldError("UPSTREAM_ERROR", "upstream failed")
+    )
+    err_resp = client.get("/api/v1/paper/jd/trades?date=2026-12-09")
+    assert err_resp.status_code == 502
+
+    # 断言图表只读查询零开户与零交易副作用
+    account_spy.assert_not_awaited()
+    buy_spy.assert_not_awaited()
+    sell_spy.assert_not_awaited()
+    step_spy.assert_not_awaited()
 
 
 def test_live_routes_control_and_batch_orders(isolated_runtime: RuntimeDependencies) -> None:
