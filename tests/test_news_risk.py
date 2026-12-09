@@ -76,3 +76,70 @@ def test_news_event_ingestion_and_flags() -> None:
 
     active = engine.get_active_risk_flags(base_t + timedelta(hours=2))
     assert "NEWS_RISK_MONETARY_n_02" in active
+
+
+def test_stored_overview_in_memory_filters_pit_before_limit() -> None:
+    """无持久化仓储分支应先按 now 做 PIT 过滤再截断 limit，避免被未来新闻挤掉历史记录。"""
+    engine = NewsRiskEngine()
+    now = datetime(2026, 3, 10, 12, 0, tzinfo=UTC)
+
+    events = [
+        NewsEvent(
+            event_id="past_old",
+            title="较早历史新闻",
+            content="正文1",
+            source="FEED",
+            published_at=now - timedelta(hours=5),
+            available_at=now - timedelta(hours=5),
+        ),
+        NewsEvent(
+            event_id="past_mid",
+            title="中间历史新闻",
+            content="正文2",
+            source="FEED",
+            published_at=now - timedelta(hours=3),
+            available_at=None,
+        ),
+        NewsEvent(
+            event_id="past_latest",
+            title="最新历史新闻",
+            content="正文3",
+            source="FEED",
+            published_at=now - timedelta(hours=1),
+            available_at=now - timedelta(minutes=30),
+        ),
+        NewsEvent(
+            event_id="past_delayed",
+            title="尚未可用的延迟新闻",
+            content="正文4",
+            source="FEED",
+            published_at=now - timedelta(minutes=20),
+            available_at=now + timedelta(minutes=10),
+        ),
+        NewsEvent(
+            event_id="future_1",
+            title="未来新闻1",
+            content="正文5",
+            source="FEED",
+            published_at=now + timedelta(hours=1),
+            available_at=now + timedelta(hours=1),
+        ),
+        NewsEvent(
+            event_id="future_2",
+            title="未来新闻2",
+            content="正文6",
+            source="FEED",
+            published_at=now + timedelta(hours=2),
+            available_at=now + timedelta(hours=2),
+        ),
+    ]
+    for event in events:
+        engine.ingest_news(event)
+
+    _, _, _, visible_news, _ = engine.stored_overview(now, limit=2)
+    assert [item.event_id for item in visible_news] == ["past_latest", "past_mid"]
+
+    # 返回对象应为深拷贝，外部修改不影响引擎内部状态
+    visible_news[0].title = "外部篡改"
+    _, _, _, visible_again, _ = engine.stored_overview(now, limit=2)
+    assert visible_again[0].title == "最新历史新闻"

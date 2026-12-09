@@ -184,18 +184,35 @@ class NewsRiskEngine:
     def stored_overview(
         self, now: datetime, limit: int
     ) -> tuple[bool, str | None, list[str], list[NewsEvent], list[MacroCalendarEvent]]:
-        """读取已提交的资讯与日程，并在查询时计算当前风险。"""
+        """读取已提交的资讯与日程，并严格按 now 执行 PIT 截断后计算当前风险。"""
         if self._state_store is None:
+            now_utc = self._to_utc(now)
             locked, reason = self.is_event_locked(now)
+            with self._lock:
+                eligible_news = [
+                    event
+                    for event in self._active_news_events.values()
+                    if self._to_utc(event.published_at) <= now_utc
+                    and (event.available_at is None or self._to_utc(event.available_at) <= now_utc)
+                ]
+                ordered_news = sorted(
+                    eligible_news,
+                    key=lambda e: self._to_utc(e.published_at),
+                    reverse=True,
+                )
+            visible_news = [item.model_copy(deep=True) for item in ordered_news[: max(1, limit)]]
             return (
                 locked,
                 reason,
                 self.get_active_risk_flags(now),
-                self.list_news_events(limit),
+                visible_news,
                 self.list_macro_events(),
             )
         macro = self._state_store.load_macro_events()
-        latest = self._state_store.load_news_events(limit=limit)
-        recent = self._state_store.load_news_events(published_since=now - timedelta(hours=24))
+        latest = self._state_store.load_news_events(limit=limit, available_before=now)
+        recent = self._state_store.load_news_events(
+            published_since=now - timedelta(hours=24),
+            available_before=now,
+        )
         locked, reason = self._event_lock_status(macro, now)
         return locked, reason, self._active_flags(recent, now, locked), latest, macro

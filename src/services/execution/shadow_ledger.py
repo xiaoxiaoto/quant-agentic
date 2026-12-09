@@ -4,6 +4,7 @@
 银行账单为唯一权威，影子账本通过持续对账保证一致性。
 """
 
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from math import isfinite
@@ -215,6 +216,7 @@ class ShadowLedger:
         bank_order_id: str | None = None,
         timestamp: datetime | None = None,
         order_type: str = "MARKET",
+        persist_callback: Callable[[OrderEvent], None] | None = None,
     ) -> OrderEvent:
         """记录一笔买入成交并更新持仓与摊薄成本。"""
         with self._lock:
@@ -275,7 +277,10 @@ class ShadowLedger:
 
             # 先持久化，落盘失败时回滚内存状态
             try:
-                self._persist_order(event)
+                if persist_callback is not None:
+                    persist_callback(event)
+                else:
+                    self._persist_order(event)
             except Exception:
                 self._cash_available = prev_cash
                 self._gold_total_g = prev_gold_total
@@ -297,6 +302,7 @@ class ShadowLedger:
         timestamp: datetime | None = None,
         order_type: str = "MARKET",
         allow_interest_shortfall: bool = False,
+        persist_callback: Callable[[OrderEvent], None] | None = None,
     ) -> OrderEvent:
         """记录一笔卖出成交并核算已实现盈亏。"""
         with self._lock:
@@ -366,7 +372,10 @@ class ShadowLedger:
 
             # 先持久化，落盘失败时回滚内存状态
             try:
-                self._persist_order(event)
+                if persist_callback is not None:
+                    persist_callback(event)
+                else:
+                    self._persist_order(event)
             except Exception:
                 self._cash_available = prev_cash
                 self._gold_total_g = prev_gold_total

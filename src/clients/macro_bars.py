@@ -6,9 +6,10 @@ import csv
 import io
 import math
 from collections.abc import Iterable
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import ClassVar
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -29,6 +30,17 @@ class MacroBarClient:
 
     _FRANKFURTER_BASE: ClassVar[str] = "https://api.frankfurter.dev/v1"
     _FRED_CSV_BASE: ClassVar[str] = "https://fred.stlouisfed.org/graph/fredgraph.csv"
+    _FX678_HISTORIES_URL: ClassVar[str] = "https://api-q.fx678img.com/histories.php"
+    _FX678_HEADERS: ClassVar[dict[str, str]] = {
+        "User-Agent": (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Referer": "https://quote.fx678.com/",
+        "Origin": "https://quote.fx678.com",
+    }
+    _FX678_LIMIT: ClassVar[str] = "2000"
+    _SHANGHAI: ClassVar[ZoneInfo] = ZoneInfo("Asia/Shanghai")
     _CSV_FILE_MAP: ClassVar[dict[str, str]] = {
         MACRO_USDCNY_PRODUCT: "usdcny.csv",
         MACRO_DXY_PRODUCT: "dxy.csv",
@@ -38,6 +50,11 @@ class MacroBarClient:
     FRED_SERIES_MAP: ClassVar[dict[str, str]] = {
         MACRO_DXY_PRODUCT: "DTWEXBGS",
         MACRO_US10Y_PRODUCT: "DGS10",
+    }
+    FX678_SERIES_MAP: ClassVar[dict[str, tuple[str, str]]] = {
+        MACRO_USDCNY_PRODUCT: ("USDCNY", "8100"),
+        MACRO_DXY_PRODUCT: ("USD", "8100"),
+        MACRO_US10Y_PRODUCT: ("USG10Y", "5d07"),
     }
 
     def __init__(self, http: httpx.Client, *, csv_dir: Path | None = None) -> None:
@@ -60,10 +77,33 @@ class MacroBarClient:
         return value
 
     @classmethod
-    def _make_candle(cls, day: date, value: float) -> ExternalCandle:
-        """构造单日宏观 K 线，以 UTC 22:00（北京时间次日 06:00，早于 08:30 盘前）作为可用时刻。"""
+    def _available_date(cls, day: date, product_code: str | None) -> date:
+        """按上游宏观数据源真实发布节奏推算 PIT 可用日期，消除发布延迟前视泄漏。"""
+        if product_code == MACRO_DXY_PRODUCT:
+            # FRED DTWEXBGS 按周发布（通常于次周一美东收盘后更新上周每日观测值）
+            return day + timedelta(days=7 - day.weekday())
+        if product_code == MACRO_US10Y_PRODUCT:
+            # FRED DGS10 经 H.15 报告在 T+1 工作日发布，跨周末顺延至下周一
+            next_day = day + timedelta(days=1)
+            if next_day.weekday() == 5:
+                return next_day + timedelta(days=2)
+            if next_day.weekday() == 6:
+                return next_day + timedelta(days=1)
+            return next_day
+        return day
+
+    @classmethod
+    def _make_candle(
+        cls,
+        day: date,
+        value: float,
+        *,
+        product_code: str | None = None,
+    ) -> ExternalCandle:
+        """构造单日宏观 K 线，按品种发布节奏以可用日 UTC 22:00 作为 PIT 可用时刻。"""
         start = datetime.combine(day, time.min, UTC)
-        end = datetime.combine(day, time(cls._AVAILABLE_HOUR_UTC, 0), UTC)
+        avail_day = cls._available_date(day, product_code)
+        end = datetime.combine(avail_day, time(cls._AVAILABLE_HOUR_UTC, 0), UTC)
         return ExternalCandle(start, end, value, value, value, value)
 
     def _resolve_csv_path(self, product_code: str, csv_path: Path | None = None) -> Path | None:
@@ -106,7 +146,7 @@ class MacroBarClient:
                 val = self._parse_positive_float(raw_val)
                 if val is None:
                     continue
-                yield self._make_candle(day, val)
+                yield self._make_candle(day, val, product_code=product_code)
 
     def fetch_usdcny(self, start: date, end: date) -> Iterable[ExternalCandle]:
         """从 Frankfurter 公共汇率接口拉取 USD/CNY 历史日线。"""
@@ -130,7 +170,7 @@ class MacroBarClient:
             raw_val = entry.get("CNY") if isinstance(entry, dict) else None
             val = self._parse_positive_float(raw_val)
             if val is not None:
-                yield self._make_candle(day, val)
+                yield self._make_candle(day, val, product_code=MACRO_USDCNY_PRODUCT)
 
     def fetch_fred_series(self, series_id: str, start: date, end: date) -> Iterable[ExternalCandle]:
         """从 FRED 公开 CSV 接口拉取指定宏观序列（如 DTWEXBGS、DGS10）。"""
@@ -142,6 +182,7 @@ class MacroBarClient:
         ).raise_for_status()
         reader = csv.reader(io.StringIO(resp.text))
         next(reader, None)
+        product_code = next((code for code, sid in self.FRED_SERIES_MAP.items() if sid == series_id), None)
         for row in reader:
             if len(row) < 2:
                 continue
@@ -153,18 +194,66 @@ class MacroBarClient:
                 continue
             val = self._parse_positive_float(row[1])
             if val is not None:
-                yield self._make_candle(day, val)
+                yield self._make_candle(day, val, product_code=product_code)
+
+    def fetch_fx678_daily(self, product_code: str, start: date, end: date) -> Iterable[ExternalCandle]:
+        """从汇通财经（quote.fx678.com）拉取宏观与汇率历史日线，作为主源不可用时的降级通道。"""
+        if start >= end:
+            return
+        spec = self.FX678_SERIES_MAP.get(product_code)
+        if spec is None:
+            raise ValueError(f"汇通财经不支持该宏观品种代码：{product_code}")
+        symbol, code_type = spec
+        logger.info("开始从汇通财经拉取宏观日线 product=%s symbol=%s codeType=%s", product_code, symbol, code_type)
+        resp = self._http.get(
+            self._FX678_HISTORIES_URL,
+            params={
+                "symbol": symbol,
+                "limit": self._FX678_LIMIT,
+                "resolution": "D",
+                "codeType": code_type,
+            },
+            headers=self._FX678_HEADERS,
+        ).raise_for_status()
+        payload = resp.json()
+        if not isinstance(payload, dict):
+            return
+        timestamps = payload.get("t")
+        closes = payload.get("c")
+        if not isinstance(timestamps, list) or not isinstance(closes, list) or len(timestamps) != len(closes):
+            return
+        by_day: dict[date, float] = {}
+        for raw_ts, raw_close in zip(timestamps, closes, strict=True):
+            try:
+                day = datetime.fromtimestamp(int(raw_ts), self._SHANGHAI).date()
+            except (TypeError, ValueError, OSError):
+                continue
+            if day < start or day >= end:
+                continue
+            val = self._parse_positive_float(raw_close)
+            if val is not None:
+                by_day[day] = val
+        for day in sorted(by_day.keys()):
+            yield self._make_candle(day, by_day[day], product_code=product_code)
 
     def fetch_product(self, product_code: str, start: date, end: date) -> Iterable[ExternalCandle]:
-        """按宏观品种编码拉取日线；若配置了本地 CSV 文件则优先读取，否则调用远端公开接口。"""
+        """按宏观品种编码拉取日线；优先本地 CSV，其次主远端接口，失败或无数据时降级汇通财经。"""
         local_csv = self._resolve_csv_path(product_code)
         if local_csv is not None and local_csv.exists():
             yield from self.load_local_csv(product_code, csv_path=local_csv, start=start, end=end)
             return
-        if product_code == MACRO_USDCNY_PRODUCT:
-            yield from self.fetch_usdcny(start, end)
-            return
-        series_id = self.FRED_SERIES_MAP.get(product_code)
-        if series_id is None:
+        if product_code != MACRO_USDCNY_PRODUCT and product_code not in self.FRED_SERIES_MAP:
             raise ValueError(f"不支持的宏观品种代码：{product_code}")
-        yield from self.fetch_fred_series(series_id, start, end)
+        try:
+            primary = (
+                list(self.fetch_usdcny(start, end))
+                if product_code == MACRO_USDCNY_PRODUCT
+                else list(self.fetch_fred_series(self.FRED_SERIES_MAP[product_code], start, end))
+            )
+            if primary:
+                yield from primary
+                return
+            logger.warning("主宏观数据源返回空结果，切换汇通财经拉取增量：product=%s", product_code)
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning("主宏观数据源请求失败，切换汇通财经降级拉取：product=%s error=%s", product_code, exc)
+        yield from self.fetch_fx678_daily(product_code, start, end)

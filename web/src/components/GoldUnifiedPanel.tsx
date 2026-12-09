@@ -261,6 +261,7 @@ export function GoldUnifiedPanel({ onNotify, view = "all" }: GoldUnifiedPanelPro
                 <thead>
                   <tr className="border-b border-white/10 text-slate-400">
                     <th className="py-2 pr-3 font-medium">任务 ID</th>
+                    <th className="py-2 pr-3 font-medium">类型</th>
                     <th className="py-2 pr-3 font-medium">状态</th>
                     <th className="py-2 pr-3 font-medium">进度</th>
                     <th className="py-2 pr-3 font-medium">产物目录 / 错误</th>
@@ -271,6 +272,7 @@ export function GoldUnifiedPanel({ onNotify, view = "all" }: GoldUnifiedPanelPro
                   {status.jobs.map((job) => (
                     <tr key={job.job_id}>
                       <td className="py-2 pr-3 font-mono text-slate-100">{job.job_id}</td>
+                      <td className="py-2 pr-3 font-mono text-slate-300">{job.job_type}</td>
                       <td className="py-2 pr-3">
                         <span
                           className={`inline-flex rounded border px-2 py-0.5 text-[11px] ${JOB_STATUS_STYLE[job.status] ?? JOB_STATUS_STYLE.queued}`}

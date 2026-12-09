@@ -23,6 +23,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from threading import Lock
 from typing import ClassVar
+from urllib.parse import quote as url_quote
 
 from sqlalchemy import URL, Boolean, Engine, Float, Index, Integer, Text, UniqueConstraint, create_engine, event, text
 from sqlalchemy.exc import SQLAlchemyError
@@ -119,7 +120,7 @@ class ReferenceQuoteImportRecord(QuantBase):
 
 
 class KLineBarRecord(QuantBase):
-    """多周期 K 线行情采集表。"""
+    """多周期 K 线行情采集表（保留每个时间点最新视图）。"""
 
     __tablename__ = "market_kline_bars"
     __table_args__ = (
@@ -143,6 +144,41 @@ class KLineBarRecord(QuantBase):
     collected_at_utc: Mapped[str] = mapped_column(Text, nullable=False)
     available_at_utc: Mapped[str | None] = mapped_column(Text, nullable=True)
     origin_source: Mapped[str | None] = mapped_column(Text, nullable=True)
+    raw_json: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class KLineBarRevisionRecord(QuantBase):
+    """多周期 K 线修订历史表（只增不改，用于按任意历史截止时点精确复现当时可见版本）。"""
+
+    __tablename__ = "market_kline_bar_revisions"
+    __table_args__ = (
+        Index(
+            "ix_market_kline_rev_lookup",
+            "product_code",
+            "interval",
+            "bar_time_utc",
+            "effective_available_at_utc",
+            "id",
+        ),
+        Index(
+            "ix_market_kline_rev_key",
+            "product_code",
+            "interval",
+            "source",
+            "bar_time_utc",
+            "id",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    product_code: Mapped[str] = mapped_column(Text, nullable=False)
+    interval: Mapped[str] = mapped_column(Text, nullable=False)
+    source: Mapped[str] = mapped_column(Text, nullable=False)
+    bar_time_utc: Mapped[str] = mapped_column(Text, nullable=False)
+    effective_available_at_utc: Mapped[str] = mapped_column(Text, nullable=False)
+    collected_at_utc: Mapped[str] = mapped_column(Text, nullable=False)
+    available_at_utc: Mapped[str | None] = mapped_column(Text, nullable=True)
+    close_price: Mapped[float] = mapped_column(Float, nullable=False)
     raw_json: Mapped[str] = mapped_column(Text, nullable=False)
 
 
@@ -654,6 +690,33 @@ class SQLiteDatabase:
     def schema_lock(cls) -> Lock:
         """返回用于串行化 SQLite 建表与结构迁移的进程内互斥锁。"""
         return cls._INIT_LOCK
+
+    @classmethod
+    def create_readonly_engine_for_path(cls, path: str | Path, *, hide_parameters: bool = False) -> Engine:
+        """以严格只读模式打开已 checkpoint 的独立 SQLite 快照，不建目录、不建表、不改权限、不写 WAL/SHM。"""
+        db_path = Path(path)
+        if not db_path.is_file():
+            raise FileNotFoundError(f"冻结 SQLite 快照不存在：{db_path}")
+        resolved = db_path.resolve()
+        sidecars = [f"{resolved.name}{suffix}" for suffix in ("-wal", "-shm") if Path(f"{resolved}{suffix}").exists()]
+        if sidecars:
+            raise ValueError(
+                f"冻结 SQLite 快照存在待合并的 WAL/SHM 侧文件（{', '.join(sidecars)}），"
+                "请先执行 PRAGMA wal_checkpoint(TRUNCATE) 并关闭写入连接后再作为只读快照输入"
+            )
+        uri = f"file:{url_quote(str(resolved), safe='/')}?mode=ro&immutable=1"
+
+        def _connect_readonly() -> sqlite3.Connection:
+            conn = sqlite3.connect(uri, uri=True, timeout=15)
+            conn.execute("PRAGMA query_only = ON")
+            return conn
+
+        return create_engine(
+            "sqlite://",
+            creator=_connect_readonly,
+            poolclass=NullPool,
+            hide_parameters=hide_parameters,
+        )
 
     @classmethod
     def create_engine_for_path(cls, path: str | Path, *, hide_parameters: bool = False) -> Engine:

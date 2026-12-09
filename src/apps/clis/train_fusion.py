@@ -65,7 +65,8 @@ class FusionTrainCommand:
                 labeled = [
                     item
                     for item in series
-                    if item.label_net_return is not None or item.factors.get("label_net_return") is not None
+                    if (item.label_net_return is not None or item.factors.get("label_net_return") is not None)
+                    and item.label_available_at is not None
                 ]
                 if len(labeled) < 12:
                     continue
@@ -84,11 +85,10 @@ class FusionTrainCommand:
                     np.asarray(x_rows, dtype=np.float64),
                     np.asarray(y_rows, dtype=np.float64),
                 )
-                if all(item.label_available_at is not None for item in labeled):
-                    timestamps_by_horizon[horizon] = (
-                        [item.as_of for item in labeled],
-                        [item.label_available_at for item in labeled if item.label_available_at is not None],
-                    )
+                timestamps_by_horizon[horizon] = (
+                    [item.available_at or item.as_of for item in labeled],
+                    [item.label_available_at for item in labeled if item.label_available_at is not None],
+                )
             if not samples_by_horizon:
                 raise ValueError(f"SQLite factor_snapshots 中缺少标的 {args.instrument} 的已标注 OOF 训练因子")
             _, entry = runtime.fusion_training.train_and_register_fusion(

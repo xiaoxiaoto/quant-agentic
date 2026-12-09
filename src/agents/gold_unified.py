@@ -58,6 +58,11 @@ class GoldUnifiedAgent:
     def _sigmoid(value: float) -> float:
         return 1.0 / (1.0 + math.exp(-max(min(value, 20.0), -20.0)))
 
+    @staticmethod
+    def _to_utc(dt: datetime) -> datetime:
+        """将时间对象规整为 UTC 时区。"""
+        return dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
     def _load_manifest(self, *, verify_checksum: bool) -> GoldUnifiedManifest:
         manifest_path = self._model_dir / self.MANIFEST_NAME
         if not manifest_path.is_file():
@@ -94,6 +99,41 @@ class GoldUnifiedAgent:
         cal_path = self._model_dir / self._manifest.calibration_relpath
         self._calibration = dict(json.loads(cal_path.read_text(encoding="utf-8")))
 
+    def _calibrated_until(self) -> datetime | None:
+        """提取模型清单中的校准截止时刻（UTC），用于样本外推理与回测门禁。"""
+        raw = self._manifest.split_config.get("cal_cutoff_utc")
+        if raw is None:
+            return None
+        if not isinstance(raw, str):
+            raise ValueError(f"黄金联合模型清单校准截止时间格式无效：{raw!r}")
+        raw_text = raw.strip()
+        if not raw_text:
+            return None
+        try:
+            parsed = datetime.fromisoformat(raw_text)
+        except ValueError as exc:
+            raise ValueError(f"黄金联合模型清单校准截止时间格式无效：{raw!r}") from exc
+        return self._to_utc(parsed)
+
+    def _validate_inference_time(
+        self,
+        decision_at: datetime,
+        *,
+        strict_calibration_gate: bool,
+    ) -> None:
+        """严格门禁下校验推理决策时刻不早于模型校准截止时刻。"""
+        if not strict_calibration_gate:
+            return
+        cal_until = self._calibrated_until()
+        if cal_until is None:
+            return
+        dec_utc = self._to_utc(decision_at)
+        if dec_utc < cal_until:
+            raise ValueError(
+                f"推理决策时刻 {dec_utc.isoformat()} 早于黄金联合模型校准截止时刻 "
+                f"{cal_until.isoformat()}，禁止样本内预测"
+            )
+
     def _build_feature_vector(
         self,
         instrument_id: str,
@@ -125,6 +165,7 @@ class GoldUnifiedAgent:
 
     def get_model_info(self) -> dict[str, object]:
         """返回运行期与注册表所需的模型元信息。"""
+        cal_until = self._calibrated_until()
         return {
             "model_family": "gold_unified",
             "version_id": self._manifest.version_id,
@@ -135,6 +176,7 @@ class GoldUnifiedAgent:
             "target_instruments": list(self._manifest.target_instruments),
             "freqs": list(self._manifest.freqs),
             "horizons": [h.value for h in self._manifest.horizons],
+            "calibrated_until": cal_until.isoformat() if cal_until is not None else None,
             "model_dir": str(self._model_dir),
         }
 
@@ -142,8 +184,11 @@ class GoldUnifiedAgent:
         self,
         snapshot: UnifiedFeatureSnapshot,
         horizons: Sequence[HoldingPeriod] | None = None,
+        *,
+        strict_calibration_gate: bool = True,
     ) -> GoldUnifiedPredictionResponse:
         """对指定标的与决策时刻的多期限收益分布和下行风险执行联合推理。"""
+        self._validate_inference_time(snapshot.decision_at, strict_calibration_gate=strict_calibration_gate)
         req_horizons = list(horizons) if horizons else list(self._manifest.horizons)
         vec = self._build_feature_vector(snapshot.instrument_id, snapshot.features, snapshot.missing_mask)
 
@@ -203,6 +248,7 @@ class GoldUnifiedAgent:
         horizon: HoldingPeriod,
         *,
         instrument_id: str | None = None,
+        strict_calibration_gate: bool = True,
     ) -> ModelPrediction:
         """实现 NetReturnModelProtocol，优先复用离线一致的融合特征并在回退时对齐波动率尺度。"""
         fusion = features.fusion_factors or {}
@@ -224,20 +270,21 @@ class GoldUnifiedAgent:
         resolved_instrument = instrument_id or (
             self._manifest.target_instruments[0] if self._manifest.target_instruments else "XAUUSD"
         )
+        as_of_utc = self._to_utc(features.as_of)
         snap = UnifiedFeatureSnapshot(
             snapshot_key=f"runtime|{resolved_instrument}|{features.as_of.isoformat()}|{self._manifest.feature_version}",
             instrument_id=resolved_instrument,
-            decision_at=features.as_of.astimezone(UTC)
-            if features.as_of.tzinfo is not None
-            else features.as_of.replace(tzinfo=UTC),
+            decision_at=as_of_utc,
             feature_version=self._manifest.feature_version,
-            available_at=features.as_of.astimezone(UTC)
-            if features.as_of.tzinfo is not None
-            else features.as_of.replace(tzinfo=UTC),
+            available_at=as_of_utc,
             features=factor_map,
             missing_mask={"target": False, "bilateral_ask": False},
         )
-        resp = self.predict_unified(snap, horizons=[horizon])
+        resp = self.predict_unified(
+            snap,
+            horizons=[horizon],
+            strict_calibration_gate=strict_calibration_gate,
+        )
         if not resp.forecasts:
             raise ValueError(f"黄金联合模型不支持请求的持有期：{horizon.value}")
         fc = resp.forecasts[0]
@@ -272,6 +319,7 @@ class GoldUnifiedAgent:
         sampling_manifest: dict[str, dict[str, float | int]],
         validation_summary: dict[str, float | int | str | bool | None],
         lora_adapter_src_dir: Path | None = None,
+        input_data_version: dict[str, str | int | None] | None = None,
     ) -> GoldUnifiedManifest:
         """临时目录落盘 → 校验回读与冒烟推理 → 原子重命名发布至正式版本目录（拒绝覆盖既有版本目录）。"""
         output_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -317,6 +365,7 @@ class GoldUnifiedAgent:
                 split_config=dict(split_config),
                 sampling_manifest=dict(sampling_manifest),
                 validation_summary=dict(validation_summary),
+                input_data_version=dict(input_data_version or {}),
                 created_at=datetime.now(UTC),
             )
             (tmp_dir / cls.MANIFEST_NAME).write_text(

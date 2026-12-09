@@ -41,6 +41,7 @@ class TimesFMTrainer:
     """串联 TimesFM 条件预测特征、融合头训练、独立校准、滚动样本外验证与暂存产物落盘。"""
 
     _TRAIN_FRACTION: ClassVar[float] = 0.75
+    _FINETUNE_FRACTION: ClassVar[float] = 0.40
     _MIN_POOL: ClassVar[int] = 80
     _FINETUNE_MAX_STEPS: ClassVar[int] = 64
     _FINETUNE_MAX_SAMPLES: ClassVar[int] = 2048
@@ -489,14 +490,16 @@ class TimesFMTrainer:
         finetune = TimesFMFinetuneSummary()
         checkpoint_relpath: str | None = None
         min_test_epoch: float | None = None
+        finetune_cutoff: float | None = None
         active_agent = self._agent
         if request.train_mode == "backbone_finetune":
-            cutoff = min(float(p["as_of"][int(len(p["y"]) * self._TRAIN_FRACTION)]) for p in pools.values())
+            cutoff = min(float(p["as_of"][int(len(p["y"]) * self._FINETUNE_FRACTION)]) for p in pools.values())
             active_agent = self._create_isolated_agent()
             finetune = self._finetune(
                 active_agent, arrays, manifest, request, horizons, cutoff, staging_dir / self._CHECKPOINT_DIR
             )
             checkpoint_relpath = self._CHECKPOINT_DIR
+            finetune_cutoff = cutoff
             min_test_epoch = cutoff
 
         feature_names = list(TimesFMMultiFactorAgent.DIST_FEATURE_NAMES) + list(manifest.tabular_factors)
@@ -504,19 +507,30 @@ class TimesFMTrainer:
         folds_by_horizon: dict[str, list[WalkForwardFoldReport]] = {}
         summary_by_horizon: dict[str, dict[str, float]] = {}
         for horizon, pool in pools.items():
+            # 主干微调模式下仅在严格晚于微调截止时刻的样本上提取分布特征、训练融合头与校准，杜绝样本内过拟合泄漏
+            if finetune_cutoff is not None:
+                post_mask = pool["as_of"] > finetune_cutoff
+                head_pool = {key: value[post_mask] for key, value in pool.items()}
+                if len(head_pool["y"]) < self._MIN_POOL:
+                    raise TimesFMTrainingError(
+                        f"{horizon.value} 期限在主干微调截断后剩余有效样本不足 "
+                        f"{self._MIN_POOL} 条，无法独立训练与校准融合头"
+                    )
+            else:
+                head_pool = pool
             steps = manifest.horizon_steps[horizon.value]
             dist = self.extract_distributions(
                 arrays,
                 manifest,
-                pool["idx"],
+                head_pool["idx"],
                 steps,
                 use_covariates=request.use_covariates,
                 batch_size=request.batch_size,
                 agent=active_agent,
             )
-            pool["x"] = np.hstack([dist, arrays["tabular"][pool["idx"]]])
+            head_pool["x"] = np.hstack([dist, arrays["tabular"][head_pool["idx"]]])
             folds, summary = self._walk_forward(
-                pool,
+                head_pool,
                 head=request.head_model_type,
                 feature_names=feature_names,
                 n_splits=request.n_splits,
@@ -538,7 +552,7 @@ class TimesFMTrainer:
                 summary_by_horizon[horizon.value] = summary
             try:
                 entry = self._fit_window(
-                    pool,
+                    head_pool,
                     head=request.head_model_type,
                     feature_names=feature_names,
                     rounds=request.num_boost_round,

@@ -39,6 +39,8 @@ class DecisionEngine:
         use_lcb_gate: bool = True,
         max_spread_pct: float = 0.01,
         exit_threshold: float = -0.005,
+        fusion_risk_weights: tuple[float, float] | None = None,
+        allow_position_additions: bool = True,
     ) -> None:
         self._fee_rule: FeeRule | None = fee_rule
         self._calculator = CostCalculator(fee_rule)
@@ -47,6 +49,8 @@ class DecisionEngine:
         self._calendar: SessionCalendar = calendar or SessionCalendar()
         self._news_engine: NewsRiskEngine = news_engine or NewsRiskEngine()
         self._fusion: MultiWindowFusion = fusion_engine or MultiWindowFusion()
+        self._fusion_risk_weights = fusion_risk_weights
+        self._allow_position_additions = allow_position_additions
         self._cooldown_seconds: float = max(0.0, cooldown_seconds)
         self._use_lcb_gate: bool = use_lcb_gate
         self._max_spread_pct: float = max(0.0, max_spread_pct)
@@ -92,6 +96,8 @@ class DecisionEngine:
             use_lcb_gate=self._use_lcb_gate if use_lcb_gate is None else use_lcb_gate,
             max_spread_pct=self._max_spread_pct,
             exit_threshold=self._exit_th if exit_threshold is None else exit_threshold,
+            fusion_risk_weights=self._fusion_risk_weights,
+            allow_position_additions=self._allow_position_additions,
         )
 
     def is_in_cooldown(self, as_of: datetime, last_signal_at: datetime | None) -> bool:
@@ -150,10 +156,17 @@ class DecisionEngine:
             risk_flags.extend(news_flags)
 
         primary_pred: ModelPrediction | None = None
+        fusion_score: float | None = None
         best_horizon = HoldingPeriod.W1
         if not reasons:
             try:
-                best_horizon, primary_pred = self._fusion.select_primary_horizon(predictions)
+                if self._fusion_risk_weights is None:
+                    best_horizon, primary_pred = self._fusion.select_primary_horizon(predictions)
+                else:
+                    downside_weight, uncertainty_weight = self._fusion_risk_weights
+                    best_horizon, primary_pred, fusion_score = self._fusion.arbitrate_candidates(
+                        predictions, lambda_downside=downside_weight, lambda_uncertainty=uncertainty_weight
+                    )
             except ValueError:
                 reasons.append("NO_VALID_PREDICTIONS")
 
@@ -180,15 +193,20 @@ class DecisionEngine:
 
         # 开仓条件：按配置使用置信下界 LCB 或期望净收益覆盖门槛阈值，且不在周末禁入窗口
         entry_metric = primary_pred.net_return_lcb if self._use_lcb_gate else primary_pred.expected_net_return
+        metric_tag = "LCB" if self._use_lcb_gate else "EXPECTED"
+        if fusion_score is not None and fusion_score < entry_metric:
+            entry_metric = fusion_score
+            metric_tag = "RISK_ADJUSTED"
         if entry_metric > self._edge_th:
-            if "WEEKEND_RISK_WINDOW" in risk_flags:
+            if account.gold_total_g > 0.0 and not self._allow_position_additions:
+                reasons.append("POSITION_ADDITIONS_DISABLED")
+            elif "WEEKEND_RISK_WINDOW" in risk_flags:
                 reasons.append("BLOCKED_BY_WEEKEND_RISK_WINDOW")
                 action = DecisionAction.ABSTAIN
             else:
                 action = DecisionAction.BUY
                 delta_g = target_buy_grams
                 target_inv = account.gold_total_g + delta_g
-                metric_tag = "LCB" if self._use_lcb_gate else "EXPECTED"
                 reasons.append(f"EDGE_EXCEEDS_THRESHOLD_{metric_tag}_{entry_metric:.4f}")
         elif account.gold_available_g > 0:
             # 退出条件：比较同数量继续持有的预计净变现与立即卖出净收入，避免对已入场头寸重复扣减买入手续费与点差

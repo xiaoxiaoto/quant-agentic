@@ -16,7 +16,7 @@ import asyncio
 import json
 import sys
 from collections.abc import Sequence
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stdout
 from datetime import datetime
 from typing import get_args
 
@@ -232,7 +232,8 @@ class KronosPipelineCommand:
         try:
             # 写操作与重计算子命令统一获取跨进程研究文件锁，与 API 路由互斥
             lock_ctx = runtime.kronos_file_lock("research") if args.command in cls._LOCKED_COMMANDS else nullcontext()
-            with lock_ctx:
+            # 上游模型加载提示写入标准错误，确保标准输出只有 JSON 报告。
+            with lock_ctx, redirect_stdout(sys.stderr):
                 if args.command == "status":
                     payload: object = pipeline.get_status().model_dump(mode="json")
                 elif args.command == "bootstrap":

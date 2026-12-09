@@ -433,3 +433,77 @@ def test_live_quote_history_filters_in_sql_before_limit(tmp_path: Path) -> None:
     resp = client.get("/api/v1/quotes/live/history", params={"product_code": "CMBC-JCJ", "limit": 2})
     assert resp.status_code == 200
     assert [price for _ts, price in resp.json()] == [760.0, 761.0]
+
+
+def test_market_bar_collector_collects_sge_eastmoney_incrementally_with_pacing(tmp_path: Path) -> None:
+    """MarketBarCollector 应将东方财富 Au99.99 分钟线纳入增量采集，并按周期分频节流与隔离单周期错误。"""
+    import httpx
+
+    from src.clients.external_bars import ExternalBarClient
+
+    requests_seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests_seen.append(f"{request.url.path}?{request.url.query.decode()}")
+        if request.url.host == "api-q.fx678img.com":
+            ts = int(datetime(2026, 11, 30, 12, 5, tzinfo=UTC).timestamp())
+            if request.url.params.get("resolution") == "5":
+                return httpx.Response(
+                    200,
+                    json={"t": [ts], "o": [784.9], "h": [785.8], "l": [784.8], "c": [785.5], "v": [50]},
+                )
+            return httpx.Response(200, json={"t": [], "o": [], "h": [], "l": [], "c": [], "v": []})
+        if request.url.path.endswith("trends2/get"):
+            return httpx.Response(
+                200,
+                json={"data": {"trends": ["2026-11-30 20:01,784.90,785.00,785.10,784.80,10,78500.00,784.950"]}},
+            )
+        klt = request.url.params.get("klt")
+        if klt == "1":
+            return httpx.Response(
+                200,
+                json={"data": {"klines": ["2026-11-30 20:01,784.90,785.00,785.10,784.80,10,78500.00,0.04"]}},
+            )
+        if klt == "5":
+            return httpx.Response(
+                200,
+                json={"data": {"klines": ["2026-11-30 20:05,784.90,785.50,785.80,784.80,50,392600.00,0.13"]}},
+            )
+        return httpx.Response(503)
+
+    repo = MarketBarRepository(tmp_path / "collector_sge_em.sqlite3")
+    gateway = _make_gateway(authorized=False)
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        collector = MarketBarCollector(
+            gateway,  # type: ignore[arg-type]
+            repo,
+            enabled=True,
+            interval_seconds=60.0,
+            kline_products=("SGE-Au99.99",),
+            kline_intervals=("m1", "m5", "day"),
+            timesharing_intervals=("m1",),
+            external_bar_client=ExternalBarClient(http),
+        )
+        first = asyncio.run(collector.collect_once(force=True))
+        count_after_first = len(requests_seen)
+        # 紧接着执行非强制轮询，m1/m5 尚未到刷新周期，不应重复请求东方财富。
+        second = asyncio.run(collector.collect_once(force=False))
+
+    assert first.last_error is None
+    assert first.kline_bars_saved >= 2
+    assert len(requests_seen) == count_after_first
+    assert second.kline_bars_saved == first.kline_bars_saved
+    m1_bars = collector.query_klines("SGE-Au99.99", "m1", source="sge_eastmoney")
+    m5_bars = collector.query_klines("SGE-Au99.99", "m5", source="sge_eastmoney")
+    fx678_m5_bars = collector.query_klines("SGE-Au99.99", "m5", source="sge_fx678")
+    merged_m5_bars = collector.query_klines("SGE-Au99.99", "m5")
+    persisted_merged_m5 = repo.query_klines("SGE-Au99.99", "m5", source="sge_merged")
+    assert len(m1_bars) == 1
+    assert len(m5_bars) == 1
+    assert len(fx678_m5_bars) == 1
+    assert len(merged_m5_bars) == 1
+    assert len(persisted_merged_m5) == 1
+    assert merged_m5_bars[0].source == "sge_merged"
+    assert merged_m5_bars[0].origin_source == "sge_eastmoney"
+    assert m5_bars[0].close_price == pytest.approx(785.50)
+    assert fx678_m5_bars[0].close_price == pytest.approx(785.50)

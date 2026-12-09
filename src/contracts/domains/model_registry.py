@@ -3,9 +3,40 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field
 
-from src.contracts.enums.trading import ModelStage
+from src.contracts.enums.trading import ModelStage, SessionFactorAblation, SessionMode
+
+
+class BaseFactorSpec(BaseModel):
+    """TimesFM / Kronos 通用 LoRA 底座生成融合因子的冻结口径（训练与线上必须一致）。"""
+
+    timesfm_model_id: str = Field(min_length=1, description="TimesFM LoRA 通用底座模型标识")
+    kronos_model_id: str = Field(min_length=1, description="Kronos LoRA 通用底座模型标识")
+    forecast_steps: int = Field(ge=1, le=256, description="底座向前预测的 K 线根数")
+    timesfm_context_length: int = Field(ge=32, le=15360, description="TimesFM 推理上下文长度")
+    kronos_context_length: int = Field(ge=16, le=512, description="Kronos 推理上下文长度")
+    min_context: int = Field(default=32, ge=8, le=512, description="生成因子所需的最少历史 K 线根数")
+    kronos_sample_count: int = Field(default=8, ge=1, le=64, description="Kronos 独立路径采样次数")
+    stride: int = Field(default=1, ge=1, le=96, description="按绝对索引对齐的推理步长，区间内沿用最近一次因子")
+    seed: int = Field(default=42, description="Kronos 采样随机种子")
+
+
+class FusionBarFeatureSource(BaseModel):
+    """融合模型复用训练因子所需的点时行情与底座血缘。"""
+
+    product_code: str = Field(min_length=1)
+    interval: Literal["day", "m60", "m15"]
+    source: str = Field(min_length=1)
+    first_bar_time: AwareDatetime
+    spread_pct: float = Field(ge=0.0, lt=0.05, allow_inf_nan=False)
+    hmm_model_id: str | None = None
+    base_factors: BaseFactorSpec | None = Field(default=None, description="通用 LoRA 底座因子口径，未启用为 None")
+    session_mode: SessionMode | None = Field(default=None, description="融合模型绑定的盘型模式，未启用为 None")
+    session_ablation: SessionFactorAblation | None = Field(
+        default=None,
+        description="融合模型绑定的盘段因子消融分组，未启用为 None",
+    )
 
 
 class ModelRegistryEntry(BaseModel):

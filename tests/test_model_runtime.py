@@ -2,7 +2,7 @@
 
 import json
 from collections.abc import Iterator
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 
 import httpx
@@ -52,7 +52,10 @@ def test_status_identifies_research_fallback_and_disabled_news(runtime: RuntimeD
         assert response.status_code == 503
 
 
-def test_pydantic_ai_news_flows_into_shared_features_and_decision(runtime: RuntimeDependencies) -> None:
+def test_pydantic_ai_news_flows_into_shared_features_and_decision(
+    runtime: RuntimeDependencies,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/v1/chat/completions"
         return httpx.Response(
@@ -89,6 +92,20 @@ def test_pydantic_ai_news_flows_into_shared_features_and_decision(runtime: Runti
         "test-key",
         transport=httpx.MockTransport(handler),
     )
+    open_market_as_of = datetime(2026, 3, 3, 10, 0, tzinfo=UTC)
+
+    class _FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> "_FixedDateTime":
+            return (
+                cls.fromtimestamp(open_market_as_of.timestamp(), tz=UTC)
+                if tz is None
+                else cls.fromtimestamp(open_market_as_of.timestamp(), tz=tz)
+            )
+
+    monkeypatch.setattr("src.agents.news.datetime", _FixedDateTime)
+    monkeypatch.setattr("src.apps.https.v1.models.datetime", _FixedDateTime)
+    monkeypatch.setattr("src.apps.https.v1.decisions.datetime", _FixedDateTime)
     with TestClient(app) as client:
         result = client.post(
             "/api/v1/models/news/extract",
@@ -96,24 +113,24 @@ def test_pydantic_ai_news_flows_into_shared_features_and_decision(runtime: Runti
                 "title": "利率调整",
                 "content": "央行发布利率政策",
                 "source": "feed",
-                "published_at": (datetime.now(UTC) - timedelta(minutes=1)).isoformat(),
+                "published_at": (open_market_as_of - timedelta(minutes=1)).isoformat(),
             },
         )
         assert result.status_code == 200
         event = result.json()["event"]
         assert len(result.json()["risk_flags"]) == 1
         assert event["summary"] == "重大货币政策风险"
-        now = datetime.now(UTC)
         quote = QuoteRaw(
             quote_id="news-quote",
             source_id="feed",
             bid_price=600,
             ask_price=601,
-            quote_at=now,
-            received_at=now,
+            quote_at=open_market_as_of,
+            received_at=open_market_as_of,
+            available_at=open_market_as_of,
             is_tradable=True,
         )
-        assert runtime.features.extract_features([quote], as_of=now).event_risk_flag_count == 1
+        assert runtime.features.extract_features([quote], as_of=open_market_as_of).event_risk_flag_count == 1
         decision = client.post("/api/v1/decisions/evaluate", json={"quote": quote.model_dump(mode="json")})
         assert decision.status_code == 200
         assert "NEWS_RISK_ACTIVE" in decision.json()["raw_decision"]["reason_codes"]
@@ -124,7 +141,7 @@ def test_pydantic_ai_news_flows_into_shared_features_and_decision(runtime: Runti
                 "title": "新闻",
                 "content": "正文",
                 "source": "feed",
-                "published_at": (now + timedelta(hours=1)).isoformat(),
+                "published_at": (open_market_as_of + timedelta(hours=1)).isoformat(),
             },
         )
         assert future.status_code == 422

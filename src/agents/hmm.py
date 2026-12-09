@@ -16,7 +16,6 @@ from typing import Any, ClassVar
 
 import numpy as np
 from numpy.typing import NDArray
-from scipy.special import logsumexp
 
 from src.commons.logging import LogManager
 from src.contracts.domains.feature import HMMRegimeState
@@ -82,47 +81,62 @@ class HMMRegimeAgent:
         quad = np.sum((diff * diff) / self._vars[None, :, :], axis=2)
         return -0.5 * (log_det[None, :] + quad)
 
-    @staticmethod
-    def _lse(
-        values: NDArray[np.float64],
-        *,
-        axis: int | None = None,
-        keepdims: bool = False,
-    ) -> NDArray[np.float64]:
-        """对 scipy.special.logsumexp 的确定性数组包装，消除类型联合歧义。"""
-        return np.asarray(logsumexp(values, axis=axis, keepdims=keepdims), dtype=np.float64)
-
-    def _forward_log(self, log_emit: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    def _forward_scaled(
+        self,
+        log_emit: NDArray[np.float64],
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+        """使用 Rabiner 归一化缩放的前向递归，与对数空间严格等价且显著加速长分钟级序列。"""
         assert self._pi is not None
         assert self._transmat is not None
         t_len, k = log_emit.shape
-        log_pi = np.log(np.clip(self._pi, 1e-12, 1.0))
-        log_trans = np.log(np.clip(self._transmat, 1e-12, 1.0))
-        log_alpha = np.empty((t_len, k), dtype=np.float64)
-        log_scales = np.empty(t_len, dtype=np.float64)
+        row_max = np.max(log_emit, axis=1)
+        emit_scaled = np.exp(log_emit - row_max[:, None])
+        trans = np.clip(self._transmat, 1e-12, 1.0)
+        pi = np.clip(self._pi, 1e-12, 1.0)
 
-        raw0 = log_pi + log_emit[0]
-        c0 = float(self._lse(raw0))
-        log_scales[0] = c0
-        log_alpha[0] = raw0 - c0
+        alpha = np.empty((t_len, k), dtype=np.float64)
+        scales = np.empty(t_len, dtype=np.float64)
+
+        a = pi * emit_scaled[0]
+        s = float(a.sum())
+        if s <= 1e-300:
+            a = np.full(k, 1.0 / k, dtype=np.float64)
+            s = 1e-300
+        else:
+            a = a / s
+        alpha[0] = a
+        scales[0] = s
 
         for t in range(1, t_len):
-            pred = self._lse(log_alpha[t - 1][:, None] + log_trans, axis=0)
-            raw = pred + log_emit[t]
-            ct = float(self._lse(raw))
-            log_scales[t] = ct
-            log_alpha[t] = raw - ct
-        return log_alpha, log_scales
+            a = (a @ trans) * emit_scaled[t]
+            s = float(a.sum())
+            if s <= 1e-300:
+                a = np.full(k, 1.0 / k, dtype=np.float64)
+                s = 1e-300
+            else:
+                a = a / s
+            alpha[t] = a
+            scales[t] = s
 
-    def _backward_log(self, log_emit: NDArray[np.float64], log_scales: NDArray[np.float64]) -> NDArray[np.float64]:
+        log_scales = np.log(scales) + row_max
+        return alpha, scales, log_scales, emit_scaled
+
+    def _backward_scaled(
+        self,
+        emit_scaled: NDArray[np.float64],
+        scales: NDArray[np.float64],
+    ) -> NDArray[np.float64]:
+        """使用与前向相同的缩放因子执行后向递归，供 EM 训练期计算平滑后验。"""
         assert self._transmat is not None
-        t_len, k = log_emit.shape
-        log_trans = np.log(np.clip(self._transmat, 1e-12, 1.0))
-        log_beta = np.zeros((t_len, k), dtype=np.float64)
+        t_len, k = emit_scaled.shape
+        trans = np.clip(self._transmat, 1e-12, 1.0)
+        beta = np.empty((t_len, k), dtype=np.float64)
+        b = np.ones(k, dtype=np.float64)
+        beta[t_len - 1] = b
         for t in range(t_len - 2, -1, -1):
-            next_term = log_trans + log_emit[t + 1][None, :] + log_beta[t + 1][None, :]
-            log_beta[t] = self._lse(next_term, axis=1) - log_scales[t + 1]
-        return log_beta
+            b = (trans @ (emit_scaled[t + 1] * b)) / max(float(scales[t + 1]), 1e-300)
+            beta[t] = b
+        return beta
 
     def _align_state_order(self) -> None:
         """按隐状态总体波动尺度（方差范数与绝对均值）升序重排，固定跨周重训后的状态语义。"""
@@ -175,26 +189,17 @@ class HMMRegimeAgent:
         prev_ll = -math.inf
         for _ in range(self._max_iter):
             log_emit = self._log_emission(scaled)
-            log_alpha, log_scales = self._forward_log(log_emit)
+            alpha, scales, log_scales, emit_scaled = self._forward_scaled(log_emit)
             ll = float(np.sum(log_scales))
-            log_beta = self._backward_log(log_emit, log_scales)
+            beta = self._backward_scaled(emit_scaled, scales)
 
-            log_gamma = log_alpha + log_beta
-            log_gamma -= self._lse(log_gamma, axis=1, keepdims=True)
-            gamma = np.exp(log_gamma)
+            gamma = alpha * beta
+            gamma_sums = np.sum(gamma, axis=1, keepdims=True)
+            gamma = np.where(gamma_sums > 1e-300, gamma / np.maximum(gamma_sums, 1e-300), 1.0 / k)
 
-            log_trans = np.log(np.clip(self._transmat, 1e-12, 1.0))
-            xi_sum = np.zeros((k, k), dtype=np.float64)
-            for t in range(t_len - 1):
-                log_xi = (
-                    log_alpha[t][:, None]
-                    + log_trans
-                    + log_emit[t + 1][None, :]
-                    + log_beta[t + 1][None, :]
-                    - log_scales[t + 1]
-                )
-                log_xi -= float(self._lse(log_xi))
-                xi_sum += np.exp(log_xi)
+            trans = np.clip(self._transmat, 1e-12, 1.0)
+            weighted_next = (emit_scaled[1:] * beta[1:]) / np.maximum(scales[1:, None], 1e-300)
+            xi_sum = (alpha[:-1].T @ weighted_next) * trans
 
             pi_next = np.clip(gamma[0], 1e-6, 1.0)
             self._pi = pi_next / float(np.sum(pi_next))
@@ -228,9 +233,8 @@ class HMMRegimeAgent:
             raise ValueError(f"HMM 特征维度不匹配：期望 {self._n_features}，实际 {raw.shape[1]}")
         scaled = self._standardize(raw)
         log_emit = self._log_emission(scaled)
-        log_alpha, _ = self._forward_log(log_emit)
-        probs = np.exp(log_alpha)
-        probs /= np.sum(probs, axis=1, keepdims=True)
+        probs, _, _, _ = self._forward_scaled(log_emit)
+        probs /= np.maximum(np.sum(probs, axis=1, keepdims=True), 1e-300)
 
         state_vols = np.sqrt(np.mean(self._vars, axis=1))
         diag_stay = np.diag(self._transmat)

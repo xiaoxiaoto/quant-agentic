@@ -46,6 +46,8 @@ class StrategyEvaluationService:
         HoldingPeriod.W1,
         HoldingPeriod.D1,
         HoldingPeriod.D3,
+        HoldingPeriod.W2,
+        HoldingPeriod.M1,
     )
 
     def __init__(
@@ -144,6 +146,7 @@ class StrategyEvaluationService:
         risk_engine: RiskEngine | None = None,
         apply_portfolio_exposure_gate: bool = True,
         other_instruments_exposure_cny: float = 0.0,
+        allow_research_quote: bool = False,
     ) -> StrategyEvaluationResult:
         """在已提取特征上执行统一预测、元决策、独立风控与组合敞口门禁。"""
         eff_predictor = predictor or self._predictor
@@ -161,6 +164,7 @@ class StrategyEvaluationService:
             target_buy_grams=target_buy_grams,
             as_of=as_of,
             last_signal_at=last_signal_at,
+            allow_research_quote=allow_research_quote,
         )
         approved_dec, next_risk_state, violations = eff_risk.check_decision(
             decision=raw_dec,
@@ -226,6 +230,7 @@ class StrategyEvaluationService:
         daily_pnl: float | None = None,
         weekly_pnl: float | None = None,
         apply_portfolio_exposure_gate: bool = True,
+        allow_research_quote: bool = False,
     ) -> StrategyEvaluationResult:
         """在单步决策或本地模拟场景下完成特征提取至风控放行的全流程评估。"""
         features_by_horizon = self.extract_features_for_horizons(
@@ -245,4 +250,5 @@ class StrategyEvaluationService:
             daily_pnl=daily_pnl,
             weekly_pnl=weekly_pnl,
             apply_portfolio_exposure_gate=apply_portfolio_exposure_gate,
+            allow_research_quote=allow_research_quote,
         )

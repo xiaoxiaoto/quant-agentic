@@ -2,7 +2,7 @@
 
 import asyncio
 from contextlib import suppress
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time, timedelta
 from math import isfinite
 from time import monotonic
 from typing import ClassVar
@@ -10,9 +10,12 @@ from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
 
+from src.clients.external_bars import ExternalBarClient
 from src.clients.jd_gold import JDGoldError
 from src.commons.logging import LogManager
 from src.contracts.domains.market_bar import (
+    SGE_AU9999_PRODUCT,
+    SGE_MERGED_SOURCE,
     XAUUSD_MERGED_SOURCE,
     XAUUSD_PRODUCT,
     KLineBar,
@@ -25,6 +28,8 @@ from src.contracts.exceptions import StorageError
 from src.repositories.database import SQLiteDatabase
 from src.repositories.market_bar import MarketBarRepository
 from src.services.jd_gold.gateway import JDGoldGateway
+from src.services.market.external_bars import ExternalBarSync
+from src.services.market.sge_merge import SgeAu9999BarMerge
 from src.services.market.xauusd_merge import XauusdBarMerge
 
 logger = LogManager.get_logger(__name__)
@@ -47,8 +52,27 @@ class MarketBarCollector:
         KLineType.MONTH.value: 1800.0,
         KLineType.YEAR.value: 1800.0,
     }
+    _SGE_EASTMONEY_REFRESH_SECONDS: ClassVar[dict[str, float]] = {
+        KLineType.M1.value: 60.0,
+        KLineType.M5.value: 300.0,
+        KLineType.M15.value: 900.0,
+        KLineType.M30.value: 1800.0,
+        KLineType.M60.value: 3600.0,
+    }
     _SIM_PRODUCT_CODE: ClassVar[str] = IndexSymbol.JDAU.value
     _SHANGHAI_TZ: ClassVar[ZoneInfo] = ZoneInfo("Asia/Shanghai")
+    _NEW_YORK_TZ: ClassVar[ZoneInfo] = ZoneInfo("America/New_York")
+    _INTERVAL_DELTAS: ClassVar[dict[str, timedelta]] = {
+        KLineType.M1.value: timedelta(minutes=1),
+        KLineType.M5.value: timedelta(minutes=5),
+        KLineType.M15.value: timedelta(minutes=15),
+        KLineType.M30.value: timedelta(minutes=30),
+        KLineType.M60.value: timedelta(hours=1),
+        KLineType.DAY.value: timedelta(days=1),
+        KLineType.WEEK.value: timedelta(days=7),
+        KLineType.MONTH.value: timedelta(days=31),
+        KLineType.YEAR.value: timedelta(days=366),
+    }
 
     def __init__(
         self,
@@ -60,6 +84,7 @@ class MarketBarCollector:
         kline_products: tuple[str, ...],
         kline_intervals: tuple[str, ...],
         timesharing_intervals: tuple[str, ...],
+        external_bar_client: ExternalBarClient | None = None,
     ) -> None:
         if not kline_products or len(set(kline_products)) != len(kline_products):
             raise ValueError("K 线采集品种列表不能为空或重复")
@@ -80,6 +105,7 @@ class MarketBarCollector:
 
         self._gateway = gateway
         self._repository = repository
+        self._external_bar_client = external_bar_client
         self._enabled = enabled
         self._interval = interval_seconds
         self._kline_products = kline_products
@@ -138,6 +164,23 @@ class MarketBarCollector:
         return None
 
     @classmethod
+    def _infer_available_at(cls, product_code: str, interval: str, bar_time: datetime) -> datetime:
+        """根据品种与周期推算 K 线收盘后的 PIT 可用时刻，避免盘中未收盘柱提前可见。"""
+        if interval == KLineType.DAY.value and product_code == XAUUSD_PRODUCT:
+            local_date = bar_time.astimezone(cls._SHANGHAI_TZ).date()
+            return datetime.combine(local_date, time(17, 0), cls._NEW_YORK_TZ).astimezone(UTC)
+        if interval == KLineType.MONTH.value:
+            local = bar_time.astimezone(cls._SHANGHAI_TZ)
+            next_year = local.year + (1 if local.month == 12 else 0)
+            next_month = 1 if local.month == 12 else local.month + 1
+            return datetime(next_year, next_month, 1, 0, 0, tzinfo=cls._SHANGHAI_TZ).astimezone(UTC)
+        if interval == KLineType.YEAR.value:
+            local = bar_time.astimezone(cls._SHANGHAI_TZ)
+            return datetime(local.year + 1, 1, 1, 0, 0, tzinfo=cls._SHANGHAI_TZ).astimezone(UTC)
+        bar_utc = bar_time.astimezone(UTC) if bar_time.tzinfo is not None else bar_time.replace(tzinfo=UTC)
+        return bar_utc + cls._INTERVAL_DELTAS.get(interval, timedelta(days=1))
+
+    @classmethod
     def _parse_public_kline(
         cls,
         payload: object,
@@ -184,6 +227,7 @@ class MarketBarCollector:
                         close_price=close_p,
                         volume=cls._to_float(item.get("volume")),
                         collected_at=collected_at,
+                        available_at=cls._infer_available_at(product_code, interval, bar_time),
                     )
                 )
             except ValidationError:
@@ -239,6 +283,7 @@ class MarketBarCollector:
                         volume=cls._to_float(item.get("volume")),
                         turnover=cls._to_float(item.get("turnover")),
                         collected_at=collected_at,
+                        available_at=cls._infer_available_at(product_code, interval, bar_time),
                     )
                 )
             except ValidationError:
@@ -307,10 +352,13 @@ class MarketBarCollector:
         return await SQLiteDatabase.run_shielded_write(self._repository.save_time_sharing, points)
 
     def _is_due(self, task_key: tuple[str, str, str], interval: str, *, force: bool, now_mono: float) -> bool:
-        """判断指定采集任务是否到达刷新周期；慢变周期（日/周/月/年）按更长间隔分频采集。"""
+        """判断指定采集任务是否到达刷新周期；慢变周期及外部源按各自节奏分频采集。"""
         if force:
             return True
-        min_refresh = self._SLOW_INTERVAL_REFRESH_SECONDS.get(interval, 0.0)
+        if task_key[0] in ("sge_eastmoney", "sge_fx678"):
+            min_refresh = self._SGE_EASTMONEY_REFRESH_SECONDS.get(interval, 60.0)
+        else:
+            min_refresh = self._SLOW_INTERVAL_REFRESH_SECONDS.get(interval, 0.0)
         if min_refresh <= 0:
             return True
         last_ok = self._last_task_success.get(task_key)
@@ -378,6 +426,42 @@ class MarketBarCollector:
             )
             return task_key, 0, f"{self._SIM_PRODUCT_CODE}/ts-{granularity}: {err}"
 
+    async def _collect_sge_eastmoney(self, intervals: list[str]) -> list[tuple[tuple[str, str, str], int, str | None]]:
+        """在受保护线程中串行增量同步东方财富 Au99.99 分钟线，避免并发突刺触发限流。"""
+        if self._external_bar_client is None or not intervals:
+            return []
+        sync = ExternalBarSync(self._repository, self._external_bar_client)
+        reports = await SQLiteDatabase.run_shielded_write(sync.sync_sge_eastmoney, intervals)
+        results: list[tuple[tuple[str, str, str], int, str | None]] = []
+        for interval in intervals:
+            task_key = ("sge_eastmoney", SGE_AU9999_PRODUCT, interval)
+            report = reports.get(f"sge_eastmoney/{interval}")
+            if report is None:
+                results.append((task_key, 0, f"{SGE_AU9999_PRODUCT}/sge_eastmoney-{interval}: 同步结果缺失"))
+            elif report.error is not None:
+                results.append((task_key, 0, f"{SGE_AU9999_PRODUCT}/sge_eastmoney-{interval}: {report.error}"))
+            else:
+                results.append((task_key, sum(report.written.values()), None))
+        return results
+
+    async def _collect_sge_fx678(self, intervals: list[str]) -> list[tuple[tuple[str, str, str], int, str | None]]:
+        """在受保护线程中串行增量同步汇通财经 Au99.99 分钟线。"""
+        if self._external_bar_client is None or not intervals:
+            return []
+        sync = ExternalBarSync(self._repository, self._external_bar_client)
+        reports = await SQLiteDatabase.run_shielded_write(sync.sync_sge_fx678, intervals)
+        results: list[tuple[tuple[str, str, str], int, str | None]] = []
+        for interval in intervals:
+            task_key = ("sge_fx678", SGE_AU9999_PRODUCT, interval)
+            report = reports.get(f"sge_fx678/{interval}")
+            if report is None:
+                results.append((task_key, 0, f"{SGE_AU9999_PRODUCT}/sge_fx678-{interval}: 同步结果缺失"))
+            elif report.error is not None:
+                results.append((task_key, 0, f"{SGE_AU9999_PRODUCT}/sge_fx678-{interval}: {report.error}"))
+            else:
+                results.append((task_key, sum(report.written.values()), None))
+        return results
+
     async def _poll(self) -> None:
         while True:
             try:
@@ -417,6 +501,33 @@ class MarketBarCollector:
                     )
                 )
             kline_results = await asyncio.gather(*kline_tasks) if kline_tasks else []
+            if self._external_bar_client is not None and SGE_AU9999_PRODUCT in self._kline_products:
+                sge_intervals = [
+                    iv
+                    for iv in self._kline_intervals
+                    if iv in self._external_bar_client.EASTMONEY_MINUTE_INTERVALS
+                    and self._is_due(
+                        ("sge_eastmoney", SGE_AU9999_PRODUCT, iv),
+                        iv,
+                        force=force,
+                        now_mono=now_mono,
+                    )
+                ]
+                if sge_intervals:
+                    kline_results.extend(await self._collect_sge_eastmoney(sge_intervals))
+                fx678_intervals = [
+                    iv
+                    for iv in self._kline_intervals
+                    if iv in self._external_bar_client.FX678_MINUTE_INTERVALS
+                    and self._is_due(
+                        ("sge_fx678", SGE_AU9999_PRODUCT, iv),
+                        iv,
+                        force=force,
+                        now_mono=now_mono,
+                    )
+                ]
+                if fx678_intervals:
+                    kline_results.extend(await self._collect_sge_fx678(fx678_intervals))
             ts_tasks = [self._collect_sim_time_sharing(gran) for gran in self._timesharing_intervals] if auth_ok else []
             ts_results = await asyncio.gather(*ts_tasks) if ts_tasks else []
 
@@ -461,12 +572,20 @@ class MarketBarCollector:
         end_time: datetime | None = None,
         limit: int | None = 500,
     ) -> list[KLineBar]:
-        """查询多周期 K 线，XAUUSD 默认返回合并序列。"""
+        """查询多周期 K 线，WG-XAUUSD 全周期及 SGE-Au99.99 分钟周期默认返回合并序列。"""
         ReferenceProductCatalog.get(product_code)
         if source == XAUUSD_MERGED_SOURCE or (source is None and product_code == XAUUSD_PRODUCT):
             if product_code != XAUUSD_PRODUCT:
                 raise ValueError("合并行情仅支持 WG-XAUUSD")
             return XauusdBarMerge(self._repository).query(
+                interval, start_time=start_time, end_time=end_time, limit=limit
+            )
+        if source == SGE_MERGED_SOURCE or (
+            source is None and product_code == SGE_AU9999_PRODUCT and interval in SgeAu9999BarMerge.MINUTE_INTERVALS
+        ):
+            if product_code != SGE_AU9999_PRODUCT:
+                raise ValueError("上金所合并行情仅支持 SGE-Au99.99")
+            return SgeAu9999BarMerge(self._repository).query(
                 interval, start_time=start_time, end_time=end_time, limit=limit
             )
         return self._repository.query_klines(

@@ -73,6 +73,7 @@ import type {
   TimesFMStatusResponse,
   TimesFMTrainReport,
   TimesFMTrainRequest,
+  TrainingJobEntry,
 } from "./types";
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -374,4 +375,10 @@ export const api = {
     }),
   getGoldUnifiedJob: (jobId: string, signal?: AbortSignal) =>
     request<GoldUnifiedTrainingJob>(`/api/v1/models/gold-unified/jobs/${encodeURIComponent(jobId)}`, { signal }),
+
+  // 统一持久化训练任务状态（覆盖 LightGBM、TimesFM、融合实验与黄金联合）
+  listTrainingJobs: (limit = 50, signal?: AbortSignal) =>
+    request<TrainingJobEntry[]>(`/api/v1/models/training-jobs?limit=${limit}`, { signal }),
+  getTrainingJob: (jobId: string, signal?: AbortSignal) =>
+    request<TrainingJobEntry>(`/api/v1/models/training-jobs/${encodeURIComponent(jobId)}`, { signal }),
 };

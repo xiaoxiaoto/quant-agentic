@@ -13,6 +13,9 @@ Args 支持用 review 和 worker 分别配置 agent、model 和 reasoning_effort
 - antigravity（别名 agy）：model 可选 gemini-4-neon、gemini-4-carbon、gemini-4-hydrogen、
   claude-opus-5-5、claude-sonnet-5-5；
   reasoning_effort 可选 low、medium、high、xhigh、max。
+- antigravity-desktop（别名 agy-desktop、desktop、self）：使用当前 Antigravity 桌面端内置的
+  `run_workflow` `agent()` 原语执行；model 可选 inherit、flash_lite、flash、pro；
+  reasoning_effort 固定为 inherit。
 - omp：model 可用 provider/model（如 gemini/gemini-4-neon、openai-codex/gpt-6.2-sol、
   openai-codex/gpt-6.1-terra、antigravity-cli/gemini-4-hydrogen、antigravity-cli/claude-opus-5-5、
   taocheche/tencent-tokenhub-deepseek-v4-flash-0731）或模糊模型名；
@@ -33,7 +36,14 @@ TASK_ID_PATTERN = r"[a-zA-Z0-9_-]{1,100}"
 EFFORTS = {
     "codex": {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"},
     "antigravity": {"low", "medium", "high", "xhigh", "max"},
+    "antigravity-desktop": {"inherit"},
     "omp": {"off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"},
+}
+AGENT_ALIASES = {
+    "agy": "antigravity",
+    "agy-desktop": "antigravity-desktop",
+    "desktop": "antigravity-desktop",
+    "self": "antigravity-desktop",
 }
 AVAILABLE_MODELS = {
     "codex": (
@@ -56,6 +66,12 @@ AVAILABLE_MODELS = {
         "gemini-4-hydrogen",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
+    ),
+    "antigravity-desktop": (
+        "inherit",
+        "flash_lite",
+        "flash",
+        "pro",
     ),
     "omp": (
         "gemini/gemini-4-neon",
@@ -83,10 +99,19 @@ AVAILABLE_MODELS = {
 DEFAULT_MODELS = {
     "codex": {"review": "gpt-6.2-sol", "worker": "gpt-6.2-sol"},
     "antigravity": {"review": "gemini-4-neon", "worker": "gemini-4-hydrogen"},
+    "antigravity-desktop": {"review": "inherit", "worker": "inherit"},
     "omp": {"review": "gemini/gemini-4-neon", "worker": "openai-codex/gpt-6.1-terra"},
 }
-DEFAULT_AGENTS = {"review": "antigravity", "worker": "antigravity"}
-DEFAULT_EFFORTS = {"review": "medium", "worker": "low"}
+DEFAULT_AGENTS = {"review": "antigravity-desktop", "worker": "antigravity-desktop"}
+DEFAULT_EFFORTS = {
+    "codex": {"review": "medium", "worker": "low"},
+    "antigravity": {"review": "medium", "worker": "low"},
+    "antigravity-desktop": {"review": "inherit", "worker": "inherit"},
+    "omp": {"review": "medium", "worker": "low"},
+}
+DESKTOP_RETRY_ATTEMPTS = 4
+DESKTOP_RETRY_BASE_DELAY_SECONDS = 5.0
+DESKTOP_DEFAULT_CONCURRENCY = 2
 ROLE_LABELS = {"review": "审查者", "worker": "执行者"}
 
 FINDING_SCHEMA = {
@@ -329,8 +354,8 @@ class RoleConfig:
         if unknown:
             raise ValueError(f"{role} 有未识别的配置项 {sorted(unknown)}")
         engine = config.get("agent", DEFAULT_AGENTS[role])
-        if engine == "agy":
-            engine = "antigravity"
+        if isinstance(engine, str):
+            engine = AGENT_ALIASES.get(engine, engine)
         if not isinstance(engine, str) or engine not in EFFORTS:
             raise ValueError(f"{role}.agent 可选 {', '.join(sorted(EFFORTS))}")
         default_model = DEFAULT_MODELS[engine][role]
@@ -345,6 +370,9 @@ class RoleConfig:
             variant = re.search(r"-(low|medium|high|xhigh|max)$", model)
             if variant:
                 variant_effort = variant[1]
+        elif engine == "antigravity-desktop":
+            if model not in AVAILABLE_MODELS["antigravity-desktop"]:
+                raise ValueError(f"{role}.model 可选 {', '.join(AVAILABLE_MODELS['antigravity-desktop'])}")
         elif engine == "omp":
             variant = re.search(r":(off|minimal|low|medium|high|xhigh|max|auto)$", model)
             if variant:
@@ -352,7 +380,8 @@ class RoleConfig:
                 model = model[: variant.start()]
                 if not model:
                     raise ValueError(f"{role}.model 必须包含模型名称")
-        effort = config.get("reasoning_effort", variant_effort or DEFAULT_EFFORTS[role])
+        default_effort = DEFAULT_EFFORTS[engine][role]
+        effort = config.get("reasoning_effort", variant_effort or default_effort)
         if not isinstance(effort, str) or effort not in EFFORTS[engine]:
             raise ValueError(f"{role}.reasoning_effort 可选 {', '.join(sorted(EFFORTS[engine]))}")
         if variant_effort and effort != variant_effort:
@@ -434,6 +463,7 @@ class RoleSession:
         writable=False,
         sandbox=None,
         session_id=None,
+        role_name=None,
     ):
         self._config = config
         self._binary = binary
@@ -443,6 +473,9 @@ class RoleSession:
         self._writable = writable
         self._sandbox = sandbox
         self._session_id = session_id
+        self._role_name = role_name
+        self._native_agent = None
+        self._desktop_turns = 0
 
     @staticmethod
     async def _run_process(command, workspace, prompt=None):
@@ -653,6 +686,63 @@ class RoleSession:
             raise RuntimeError(f"OMP 未返回符合 Schema 的 JSON 对象\n{''.join(text_parts)[-2500:]}")
         return parsed
 
+    @staticmethod
+    def _is_retryable_desktop_error(error):
+        """判断桌面端内置 Agent 报错是否属于可重试的限流或临时传输异常。"""
+        message = str(error).lower()
+        retry_markers = (
+            "resource_exhausted",
+            "resourceexhausted",
+            "http 429",
+            "code 429",
+            "too many requests",
+            "rate limit",
+            "temporarily unavailable",
+            "http 503",
+            "code 503",
+            "overloaded",
+        )
+        return any(marker in message for marker in retry_markers)
+
+    async def _run_antigravity_desktop(self, prompt, schema_file):
+        """使用 Antigravity 桌面端内置的 run_workflow agent 原语执行单轮结构化调用。"""
+        schema = json.loads(schema_file.read_text(encoding="utf-8"))
+        native_agent_factory = globals().get("agent")
+        if not callable(native_agent_factory):
+            raise RuntimeError("antigravity-desktop 仅支持在 Antigravity 桌面端 run_workflow 环境中运行")
+
+        for attempt in range(1, DESKTOP_RETRY_ATTEMPTS + 1):
+            if self._native_agent is None:
+                self._native_agent = native_agent_factory(
+                    role=self._role_name,
+                    type_name="self",
+                    workspace="inherit",
+                    model=self._config["model"],
+                )
+            try:
+                result = await self._native_agent(prompt, schema)
+                self._desktop_turns += 1
+                break
+            except Exception as error:
+                if not self._is_retryable_desktop_error(error) or attempt >= DESKTOP_RETRY_ATTEMPTS:
+                    raise
+                if self._desktop_turns == 0:
+                    self._native_agent = None
+                delay = DESKTOP_RETRY_BASE_DELAY_SECONDS * (2 ** (attempt - 1))
+                logger = globals().get("log")
+                if callable(logger):
+                    logger(
+                        f"[{self._role_name or 'agent'}] 触发限流/配额波动，"
+                        f"{delay:.0f}s 后进行第 {attempt + 1}/{DESKTOP_RETRY_ATTEMPTS} 次尝试"
+                    )
+                await asyncio.sleep(delay)
+
+        if isinstance(result, str):
+            parsed = self._extract_json_object(result)
+            if isinstance(parsed, dict):
+                return parsed
+        return result
+
     @property
     def session_id(self):
         return self._session_id
@@ -668,7 +758,24 @@ class RoleSession:
         writable=False,
         sandbox=None,
         session_id=None,
+        role_name=None,
     ):
+        if config["agent"] == "antigravity-desktop":
+            if session_id:
+                raise ValueError("antigravity-desktop 不支持通过会话 ID 恢复历史会话")
+            if not callable(globals().get("agent")):
+                raise RuntimeError("antigravity-desktop 仅支持在 Antigravity 桌面端 run_workflow 环境中运行")
+            return cls(
+                config,
+                None,
+                workspace,
+                skip_git_check,
+                images,
+                writable=writable,
+                sandbox=sandbox,
+                session_id=session_id,
+                role_name=role_name,
+            )
         executables = {"codex": "codex", "antigravity": "agy", "omp": "omp"}
         executable = executables[config["agent"]]
         binary = shutil.which(executable)
@@ -692,6 +799,7 @@ class RoleSession:
             writable=writable,
             sandbox=sandbox,
             session_id=session_id,
+            role_name=role_name,
         )
 
     async def run(self, prompt, schema_file, result_file):
@@ -700,6 +808,8 @@ class RoleSession:
             result = await self._run_codex(prompt, schema_file, result_file)
         elif self._config["agent"] == "omp":
             result = await self._run_omp(prompt, schema_file)
+        elif self._config["agent"] == "antigravity-desktop":
+            result = await self._run_antigravity_desktop(prompt, schema_file)
         else:
             result = await self._run_antigravity(prompt, schema_file)
         if not isinstance(result, dict):
@@ -748,7 +858,7 @@ class CodeReviewWorkflow:
     def __init__(self, workspace, options):
         if not isinstance(options, dict):
             raise ValueError("Args 必须是 JSON 对象")
-        known_options = {"task_id", "review", "worker", "skip_git_check"}
+        known_options = {"task_id", "review", "worker", "skip_git_check", "max_concurrency"}
         unknown = options.keys() - known_options
         if unknown:
             raise ValueError(f"未识别的工作流参数 {sorted(unknown)}")
@@ -759,6 +869,14 @@ class CodeReviewWorkflow:
             raise ValueError("task_id 仅允许 1–100 个字母、数字、下划线或连字符")
         self._skip_git_check = options.get("skip_git_check", False)
         self._roles = {role: RoleConfig.read(options, role) for role in ROLE_LABELS}
+        default_concurrency = (
+            DESKTOP_DEFAULT_CONCURRENCY if self._roles["review"]["agent"] == "antigravity-desktop" else len(REVIEWS)
+        )
+        max_concurrency = options.get("max_concurrency", default_concurrency)
+        if isinstance(max_concurrency, bool) or not isinstance(max_concurrency, int) or max_concurrency < 1:
+            raise ValueError("max_concurrency 必须是大于等于 1 的整数")
+        self._max_concurrency = min(max_concurrency, len(REVIEWS))
+        self._review_semaphore = asyncio.Semaphore(self._max_concurrency)
         self._state = {
             "workflow": "code-review",
             "task_id": self._task_id,
@@ -807,17 +925,23 @@ class CodeReviewWorkflow:
 
     async def _review_dimension(self, indexed, snapshot, patch):
         index, item = indexed
-        session = RoleSession.open(self._roles["review"], self._workspace, self._skip_git_check)
-        result = await WorkflowArtifacts.structured(
-            session,
-            f"{item['prompt']}\n\n"
-            f"使用文件读取和搜索工具核实差异及源码，保持工作区只读。\n"
-            f"改动清单（包含未跟踪文件）\n{snapshot['status'] or '（工作区干净）'}\n"
-            f"已跟踪文件的 Git 差异工件：{patch}",
-            FINDING_SCHEMA,
-            self._artifact_path(f"review-r{index}.json"),
-        )
-        return {**result, "dimension": item["dimension"]}
+        async with self._review_semaphore:
+            session = RoleSession.open(
+                self._roles["review"],
+                self._workspace,
+                self._skip_git_check,
+                role_name=item["role"],
+            )
+            result = await WorkflowArtifacts.structured(
+                session,
+                f"{item['prompt']}\n\n"
+                f"使用文件读取和搜索工具核实差异及源码，保持工作区只读。\n"
+                f"改动清单（包含未跟踪文件）\n{snapshot['status'] or '（工作区干净）'}\n"
+                f"已跟踪文件的 Git 差异工件：{patch}",
+                FINDING_SCHEMA,
+                self._artifact_path(f"review-r{index}.json"),
+            )
+            return {**result, "dimension": item["dimension"]}
 
     @staticmethod
     def _summarize_reviews(results):
@@ -901,7 +1025,13 @@ class CodeReviewWorkflow:
             return []
         self._start_fixes(len(findings))
         phase("按严重度逐条修复")
-        worker = RoleSession.open(self._roles["worker"], self._workspace, self._skip_git_check, writable=True)
+        worker = RoleSession.open(
+            self._roles["worker"],
+            self._workspace,
+            self._skip_git_check,
+            writable=True,
+            role_name=ROLE_LABELS["worker"],
+        )
         results = []
         for index, item in enumerate(findings, 1):
             result = await WorkflowArtifacts.structured(

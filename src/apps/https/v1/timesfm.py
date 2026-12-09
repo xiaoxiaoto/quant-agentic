@@ -7,7 +7,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 from src.apps.https.dependencies import from_request
 from src.commons.logging import LogManager
-from src.contracts.exceptions import TimesFMDatasetError, TimesFMTrainingError
+from src.contracts.exceptions import (
+    ActiveTrainingJobConflictError,
+    StorageError,
+    TimesFMDatasetError,
+    TimesFMTrainingError,
+)
 from src.contracts.schemas import (
     TimesFMBacktestReport,
     TimesFMBacktestRequest,
@@ -41,15 +46,27 @@ def _safe_output(runtime: RuntimeDependencies, raw: str | None) -> str | None:
     return None if raw is None else str(runtime.resolve_output_subdir(raw))
 
 
-def _run_locked[T](runtime: RuntimeDependencies, action: Callable[[], T]) -> T:
-    """获取 TimesFM 任务锁后执行动作，并将领域异常映射为 HTTP 状态码。"""
+def _run_locked[T](
+    runtime: RuntimeDependencies,
+    action: Callable[[], T],
+    *,
+    job_type: str = "timesfm_job",
+    request_json: str = "{}",
+) -> T:
+    """在统一持久化训练任务表与单并发配额下执行 TimesFM 动作，并将领域异常映射为 HTTP 状态码。"""
     if not runtime.timesfm_lock.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="当前已有 TimesFM 任务正在运行，请稍后重试")
     try:
-        return action()
+        return runtime.gold_unified_pipeline.execute_tracked_job(
+            job_type=job_type,
+            request_json=request_json,
+            action=action,
+        )
+    except ActiveTrainingJobConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
     except (TimesFMDatasetError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
-    except TimesFMTrainingError as exc:
+    except (TimesFMTrainingError, StorageError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
     finally:
         runtime.timesfm_lock.release()
@@ -71,6 +88,8 @@ def prepare_timesfm_dataset(payload: TimesFMPrepareRequest, runtime: Runtime) ->
         lambda: runtime.timesfm_pipeline.prepare_dataset(
             payload.model_copy(update={"output_dir": _safe_output(runtime, payload.output_dir)})
         ),
+        job_type="timesfm_prepare",
+        request_json=payload.model_dump_json(),
     )
 
 
@@ -88,6 +107,8 @@ def train_timesfm_model(payload: TimesFMTrainRequest, runtime: Runtime) -> Times
                 }
             )
         ),
+        job_type="timesfm_train",
+        request_json=payload.model_dump_json(),
     )
 
 
@@ -105,6 +126,8 @@ def backtest_timesfm_model(payload: TimesFMBacktestRequest, runtime: Runtime) ->
                 }
             )
         ),
+        job_type="timesfm_backtest",
+        request_json=payload.model_dump_json(),
     )
 
 
@@ -125,6 +148,8 @@ def export_timesfm_model(payload: TimesFMExportRequest, runtime: Runtime) -> Tim
                 }
             )
         ),
+        job_type="timesfm_export",
+        request_json=payload.model_dump_json(),
     )
 
 
@@ -146,7 +171,12 @@ def run_timesfm_pipeline(payload: TimesFMFullPipelineRequest, runtime: Runtime) 
         )
         return runtime.timesfm_pipeline.run_full_pipeline(safe)
 
-    return _run_locked(runtime, action)
+    return _run_locked(
+        runtime,
+        action,
+        job_type="timesfm_pipeline",
+        request_json=payload.model_dump_json(),
+    )
 
 
 @router.get("/experiments", response_model=TimesFMExperimentListResponse)

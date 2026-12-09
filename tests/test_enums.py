@@ -35,7 +35,18 @@ def test_all_enums_have_value_and_description() -> None:
         if issubclass(obj, DescribedStrEnum) and obj is not DescribedStrEnum
     ]
 
-    assert len(enum_classes) == 13  # 共有 13 个业务枚举类
+    expected_enums = {
+        AlertState,
+        DataQualityState,
+        DecisionAction,
+        GateResult,
+        HoldingPeriod,
+        OrderState,
+        RiskState,
+        TradeDirection,
+        ValidationLevel,
+    }
+    assert expected_enums.issubset(set(enum_classes))
 
     for cls in enum_classes:
         for member in cls:

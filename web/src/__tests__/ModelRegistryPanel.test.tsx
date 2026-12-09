@@ -74,6 +74,28 @@ describe("ModelRegistryPanel", () => {
       if (url.startsWith("/api/v1/models/experiments")) {
         return Promise.resolve(new Response(JSON.stringify(mockExperiments), { status: 200 }));
       }
+      if (url.startsWith("/api/v1/models/training-jobs")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify([
+              {
+                job_id: "job_fusion_001",
+                job_type: "full_fusion_pipeline",
+                status: "succeeded",
+                progress: 1.0,
+                pid: 4321,
+                request_json: "{}",
+                artifact_dir: "data/models/fusion_lgb/fusion_czbank_v2",
+                result_json: null,
+                error: null,
+                created_at: "2026-12-06T00:00:00+00:00",
+                updated_at: "2026-12-06T00:05:00+00:00",
+              },
+            ]),
+            { status: 200 },
+          ),
+        );
+      }
       if (url.startsWith("/api/v1/models/fusion/pipeline/defaults")) {
         const parsed = new URL(url, "http://localhost");
         const inst = parsed.searchParams.get("instrument_id") ?? "CZBANK_GOLD";
@@ -464,5 +486,127 @@ describe("ModelRegistryPanel", () => {
     );
     await new Promise((r) => setTimeout(r, 20));
     expect((screen.getByLabelText("融合迭代轮数") as HTMLInputElement).value).toBe("60");
+  });
+
+  it("渲染统一持久化训练任务，并支持提交盘型/底座/动态风控新参数及展示盘型执行诊断", async () => {
+    const baseImpl = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/v1/models/fusion/pipeline" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body));
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              run_id: "fexp_session_diag_01",
+              evaluation_mode: body.evaluation_mode ?? "registered",
+              instrument_id: body.instrument_id,
+              kline_product: body.kline_product ?? "CMBC-JCJ",
+              kline_interval: body.kline_interval,
+              total_bars: 300,
+              train_bars: 200,
+              test_bars: 100,
+              oof_factors_written: 100,
+              registered_model_ids: [],
+              degradation_check_passed: true,
+              e11_beats_baseline: true,
+              promoted: false,
+              effective_request: body,
+              session_mode: body.session_mode,
+              session_ablation: body.session_ablation,
+              session_diagnostics: {
+                session_mode: "fused",
+                session_ablation: "cross_session_factors",
+                total_bars: 100,
+                unique_decision_timestamps: 96,
+                duplicate_overlap_timestamps_removed: 4,
+                allowed_entry_timestamps: 80,
+                execution_verified: true,
+                unverified_sessions: [],
+                by_session: [
+                  {
+                    bucket: "eu_us_overlap",
+                    sample_count: 24,
+                    decision_count: 20,
+                    tradable_bar_count: 24,
+                    tradable_coverage: 1.0,
+                    bank_quote_bar_count: 24,
+                    bank_quote_coverage: 1.0,
+                    execution_verified: true,
+                    avg_spread_pct: 0.0018,
+                    avg_slippage_bps: 1.2,
+                    overnight_gap_count: 0,
+                    avg_abs_overnight_gap_pct: 0,
+                    max_abs_overnight_gap_pct: 0,
+                    observed_bid_ask_bar_count: 24,
+                    observed_bid_ask_coverage: 1.0,
+                    observed_bid_ask_spread_pct: 0.0018,
+                  },
+                ],
+                observed_bid_ask_spread_pct: 0.0018,
+                observed_bid_ask_coverage: 1.0,
+              },
+              stages: [],
+              ablations: [
+                {
+                  experiment_code: "E11",
+                  name: "全流程融合",
+                  backend: "fusion",
+                  total_net_return_pct: 2.35,
+                  sharpe_ratio: 1.42,
+                  max_drawdown_pct: 0.88,
+                  win_rate: 0.6,
+                  trade_count: 5,
+                  fee_drag_pct: 0.2,
+                  blocked_by_state_or_risk: 1,
+                  realized_net_pnl_cny: 2350.5,
+                  turnover_ratio: 1.25,
+                  execution_accepted: true,
+                },
+              ],
+              executed_at: "2026-12-06T01:00:00+00:00",
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      return baseImpl(input, init);
+    });
+
+    const onNotify = vi.fn();
+    render(<ModelRegistryPanel onNotify={onNotify} />);
+
+    // 统一持久化训练任务表应正确展示任务 ID 与类型
+    expect(await screen.findByText("job_fusion_001")).toBeTruthy();
+    expect(screen.getByText("full_fusion_pipeline")).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("底座因子消融组"), { target: { value: "timesfm_only" } });
+    fireEvent.change(screen.getByLabelText("盘型模式"), { target: { value: "fused" } });
+    fireEvent.change(screen.getByLabelText("盘段因子消融"), { target: { value: "cross_session_factors" } });
+    fireEvent.change(screen.getByLabelText("波动率自适应阈值缩放"), { target: { value: "1.2" } });
+    fireEvent.change(screen.getByLabelText("动态追踪止损倍数"), { target: { value: "2.5" } });
+    fireEvent.change(screen.getByLabelText("止损止盈波动率尺度"), { target: { value: "daily_atr" } });
+    fireEvent.change(screen.getByLabelText("最长持仓自然日（留空不限）"), { target: { value: "14" } });
+
+    fireEvent.click(screen.getByRole("button", { name: "运行全流程实验" }));
+
+    await waitFor(() => {
+      const postCall = fetchMock.mock.calls.find(
+        ([u, init]) => String(u) === "/api/v1/models/fusion/pipeline" && init?.method === "POST",
+      );
+      expect(postCall).toBeTruthy();
+      const sent = JSON.parse(String(postCall?.[1]?.body));
+      expect(sent.base_factor_group).toBe("timesfm_only");
+      expect(sent.session_mode).toBe("fused");
+      expect(sent.session_ablation).toBe("cross_session_factors");
+      expect(sent.vol_adaptive_threshold_scale).toBe(1.2);
+      expect(sent.trailing_stop_vol_mult).toBe(2.5);
+      expect(sent.trailing_stop_vol_scale).toBe("daily_atr");
+      expect(sent.max_holding_days).toBe(14);
+    });
+
+    expect(await screen.findByText(/盘型与分盘执行诊断/)).toBeTruthy();
+    expect(screen.getByText("真实银行报价已验证")).toBeTruthy();
+    expect(screen.getByText("欧美重叠")).toBeTruthy();
+    expect(screen.getByText(/净利 ¥2350\.50/)).toBeTruthy();
   });
 });

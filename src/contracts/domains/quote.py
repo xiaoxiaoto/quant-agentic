@@ -68,33 +68,3 @@ class QuoteRaw(BaseModel):
         default=False,
         description="是否为由参考价按配置点差合成的模拟报价（严禁进入实盘决策）",
     )
-
-
-class QuoteDerived(BaseModel):
-    """衍生报价指标，用于特征工程。
-
-    bank_basis 为银行产品特有基差特征：
-        bank_basis = bank_mid / intl_ref_cny_per_g − 1
-    必须以真实银行历史报价校验，严禁以 SGE 或外盘金价替代银行成交价。
-    """
-
-    quote_id: str = Field(
-        description="关联的原始报价标识",
-    )
-    spread: float = Field(
-        description="买卖点差：ask_price − bid_price（元/克）",
-    )
-    spread_pct: float = Field(
-        description="点差率：spread / mid_price",
-    )
-    mid_price: float = Field(
-        description="中间价：(bid + ask) / 2",
-    )
-    intl_ref_cny_per_g: float | None = Field(
-        default=None,
-        description="国际黄金折合人民币价格：XAUUSD × USDCNH / 31.1034768",
-    )
-    bank_basis: float | None = Field(
-        default=None,
-        description="银行相对国际参考价的基差率：bank_mid / intl_ref − 1",
-    )

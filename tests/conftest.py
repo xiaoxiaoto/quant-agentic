@@ -2,6 +2,7 @@
 
 import os
 from tempfile import TemporaryDirectory
+
 os.environ["PYDANTIC_ENV_FILE"] = ""
 os.environ["ENV_FILE"] = ""
 
@@ -11,6 +12,7 @@ os.environ["DATA_DIR"] = _TEST_DATA_DIR.name
 
 # 模型推理
 os.environ["TIMESFM_ENABLED"] = "false"
+os.environ["KRONOS_ENABLED"] = "false"
 os.environ["LIGHTGBM_MODEL_DIR"] = ""
 
 # 新闻 Agent

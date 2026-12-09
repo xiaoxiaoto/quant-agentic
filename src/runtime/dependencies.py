@@ -23,6 +23,7 @@ from src.agents.news import NewsAgent
 from src.agents.qlib import QlibAgent
 from src.agents.timesfm import TimesFMAgent
 from src.agents.timesfm_multifactor import TimesFMMultiFactorAgent
+from src.clients.external_bars import ExternalBarClient
 from src.clients.fx_rate import FXRateClient
 from src.commons.logging import LogManager
 from src.configs.settings import Settings
@@ -48,6 +49,7 @@ from src.repositories.quote import QuoteRepository
 from src.repositories.reference_quote import ReferenceQuoteRepository
 from src.repositories.runtime_state import RuntimeStateRepository
 from src.repositories.timesfm_experiment import TimesFMExperimentRepository
+from src.runtime.base_model_dependencies import BaseModelDependencies
 from src.services.decision.decision_engine import DecisionEngine
 from src.services.decision.position_state_machine import PositionStateMachine
 from src.services.decision.strategy_evaluation import StrategyEvaluationService
@@ -70,6 +72,11 @@ from src.services.market.collector_quality import CollectorQualityAnalyzer
 from src.services.market.data_quality import DataQualityGuard
 from src.services.market.live_quotes import LiveQuoteCollector
 from src.services.market.session_calendar import SessionCalendar
+from src.services.prediction.bar_aligned_fusion import BarAlignedFusionModel
+from src.services.prediction.base_model_factors import (
+    BaseModelFactorService,
+    BaseModelSelector,
+)
 from src.services.prediction.feature_engine import FeatureEngine
 from src.services.prediction.full_pipeline_evaluator import FullPipelineEvaluator
 from src.services.prediction.full_pipeline_experiment import FullPipelineExperimentService
@@ -78,6 +85,7 @@ from src.services.prediction.fusion_training import FusionTrainingService
 from src.services.prediction.model_registry_service import ModelRegistryService
 from src.services.prediction.predictor import HorizonMappedModel, ModelPredictor
 from src.services.prediction.training_pipeline import TrainingPipelineService
+from src.services.prediction.universal_base_trainer import UniversalBaseTrainer
 from src.services.qlib.backtest_engine import QlibBacktestEngine
 from src.services.qlib.dataset_builder import QlibDatasetBuilder
 from src.services.qlib.pipeline_service import QlibPipelineService
@@ -161,12 +169,19 @@ class RuntimeDependencies:
             fee_rule=fee_rule,
         )
         self.kronos = self._build_kronos_agent(settings, kronos_repo, kronos_builder.load_pit_window)
+        self.base_model_selector = BaseModelSelector(self.model_registry_repo)
+        self.base_model_factors = BaseModelFactorService(
+            timesfm_loader=self._load_timesfm_base,
+            kronos_loader=self._load_kronos_base,
+        )
         self.model: NetReturnModelProtocol | None = self._build_predictor_model(
             settings,
             self.timesfm,
             kronos_repo=kronos_repo,
             kronos_kline_loader=kronos_builder.load_pit_window,
         )
+        if self.model is not None:
+            self.model = self._bind_fusion_bar_features(self.model)
         self.news = NewsRiskEngine(state_store=self.state_store)
         self.news_agent = (
             NewsAgent(
@@ -216,6 +231,8 @@ class RuntimeDependencies:
             fx_client=self.fx_client,
             fx_repository=jd_collection,
         )
+        self.external_bar_http = ExternalBarClient.create_http_client()
+        self.external_bar_client = ExternalBarClient(self.external_bar_http)
         self.market_bars = MarketBarCollector(
             self.jd_gold,
             MarketBarRepository(settings.database_path),
@@ -224,6 +241,7 @@ class RuntimeDependencies:
             kline_products=settings.market_kline_products,
             kline_intervals=settings.market_kline_intervals,
             timesharing_intervals=settings.market_timesharing_intervals,
+            external_bar_client=self.external_bar_client,
         )
         self.features = FeatureEngine(
             calendar=self.calendar,
@@ -280,6 +298,13 @@ class RuntimeDependencies:
             registry=self.model_registry_repo,
             models_root=settings.resolved_data_dir / "models",
         )
+        self.universal_base_trainer = UniversalBaseTrainer(
+            market_bars=MarketBarRepository(settings.database_path),
+            registry=self.model_registry_repo,
+            models_root=settings.resolved_data_dir / "models",
+            timesfm_agent=self.timesfm,
+            kronos_agent=self.kronos,
+        )
         self.gold_unified_repo = GoldUnifiedRepository(settings.database_path)
         self.gold_unified_pipeline = GoldUnifiedPipelineService(
             self.gold_unified_repo,
@@ -306,9 +331,16 @@ class RuntimeDependencies:
         self.fusion_pipeline_search_repo = FusionPipelineSearchRepository(
             settings.resolved_data_dir / "fusion_pipeline_search"
         )
+        intraday_search_dir = settings.resolved_data_dir / "fusion_pipeline_search" / "intraday"
+        self.intraday_fusion_search_repo = FusionPipelineSearchRepository(
+            intraday_search_dir,
+            registry_dir=intraday_search_dir,
+        )
         self.full_pipeline_evaluator = FullPipelineEvaluator(
             market_bars=MarketBarRepository(settings.database_path),
             products=self.products,
+            base_selector=self.base_model_selector,
+            base_factor_service=self.base_model_factors,
         )
         self.full_pipeline_search = FullPipelineSearchService(evaluator=self.full_pipeline_evaluator)
         preset_reports = self._load_fusion_pipeline_presets(settings)
@@ -321,13 +353,21 @@ class RuntimeDependencies:
             evaluator=self.full_pipeline_evaluator,
             preset_reports=preset_reports,
             search_repo=self.fusion_pipeline_search_repo,
+            intraday_search_repo=self.intraday_fusion_search_repo,
+            quote_repo=self.quotes,
         )
+        policy = settings.decision_net_return_policy
         self.decision = DecisionEngine(
             calendar=self.calendar,
             fee_rule=fee_rule,
             news_engine=self.news,
             cooldown_seconds=settings.signal_cooldown_seconds,
             max_spread_pct=settings.spread_anomaly_threshold,
+            edge_threshold=policy.entry_threshold if policy else 0.001,
+            exit_threshold=policy.exit_threshold if policy else -0.005,
+            use_lcb_gate=policy.use_lcb_gate if policy else True,
+            fusion_risk_weights=(policy.lambda_downside, policy.lambda_uncertainty) if policy else None,
+            allow_position_additions=policy.allow_position_additions if policy else True,
         )
         risk_budget = RiskBudget(
             daily_loss_trigger_pct=settings.daily_loss_trigger_pct,
@@ -455,6 +495,7 @@ class RuntimeDependencies:
             timesfm_enabled=settings.timesfm_enabled,
             timesfm_context_length=self.timesfm.context_length,
             portfolio_max_gold_exposure_pct=settings.portfolio_max_gold_exposure_pct,
+            strategy_eval=self.strategy_eval,
         )
         kronos_trainer = KronosTrainer(
             kronos_builder,
@@ -736,12 +777,13 @@ class RuntimeDependencies:
             seen_instruments.add(canonical_id)
             try:
                 bundle = self.model_registry.load_champion_bundle(canonical_id)
+                if bundle is not None:
+                    self._swap_runtime_predictor(canonical_id, bundle[1])
             except Exception as exc:
                 logger.warning("启动恢复标的 %s 的 Champion 融合模型失败（%s）", entry.instrument_id, exc)
                 continue
             if bundle is not None:
-                loaded_entry, fusion_agent, hmm_agent = bundle
-                self.instrument_models[canonical_id] = fusion_agent
+                loaded_entry, _, hmm_agent = bundle
                 restored_fusion_by_inst[canonical_id] = (loaded_entry, hmm_agent)
                 self._sync_effective_hmm_for_instrument(
                     canonical_id,
@@ -761,9 +803,42 @@ class RuntimeDependencies:
             except Exception as exc:
                 logger.warning("启动恢复标的 %s 的 Champion HMM 模型失败（%s）", entry.instrument_id, exc)
 
+    def _bind_fusion_bar_features(self, model: NetReturnModelProtocol) -> NetReturnModelProtocol:
+        """只为清单绑定了历史 K 线口径的模型装配独立的点时特征。"""
+        if not isinstance(model, FusionModelAgent) or (source := model.bar_feature_source) is None:
+            return model
+        hmm = None
+        if source.hmm_model_id is not None:
+            parent = self.model_registry_repo.get(source.hmm_model_id)
+            if parent is None or parent.family != "hmm":
+                raise ValueError(f"融合模型缺少训练时绑定的 HMM 底座 {source.hmm_model_id}")
+            hmm = HMMRegimeAgent.load(parent.artifact_dir)
+        base_models = None
+        if source.base_factors is not None:
+            base_models = self.base_model_selector.resolve(
+                source.base_factors.timesfm_model_id, source.base_factors.kronos_model_id
+            )
+        return BarAlignedFusionModel(
+            model,
+            MarketBarRepository(self.settings.database_path),
+            source,
+            hmm,
+            base_service=self.base_model_factors if base_models is not None else None,
+            base_models=base_models,
+        )
+
+    def _load_timesfm_base(self, entry: ModelRegistryEntry) -> TimesFMAgent:
+        """按注册表条目校验并构造加载 LoRA 通用底座检查点的隔离 TimesFM 实例。"""
+        return BaseModelDependencies.load_timesfm_base(self.timesfm, entry)
+
+    def _load_kronos_base(self, entry: ModelRegistryEntry) -> KronosAgent:
+        """按注册表条目校验并构造加载 LoRA 通用底座检查点的隔离 Kronos 实例。"""
+        return BaseModelDependencies.load_kronos_base(self.kronos, entry)
+
     def _swap_runtime_predictor(self, instrument_id: str, model: NetReturnModelProtocol) -> None:
         """按标的路由热切换线上预测模型；仅主积存金标的同步替换全局主预测器。"""
         canonical_id = self.products.resolve_canonical_id(instrument_id)
+        model = self._bind_fusion_bar_features(model)
         self.instrument_models[canonical_id] = model
         if canonical_id == self._primary_instrument_id:
             self.model = model
@@ -800,12 +875,7 @@ class RuntimeDependencies:
     @staticmethod
     def _resolve_kronos_assets(kronos_repo: KronosExperimentRepository) -> KronosActiveAssets | None:
         """动态读取已登记的 Kronos 资产路径，并在缺失时补全默认上游源码目录。"""
-        assets = kronos_repo.get_active_assets()
-        if assets is None:
-            return None
-        if assets.source:
-            return assets
-        return assets.model_copy(update={"source": str(kronos_repo.upstream_source_dir)})
+        return BaseModelDependencies.resolve_kronos_assets(kronos_repo)
 
     @classmethod
     def _build_kronos_agent(
@@ -1054,12 +1124,15 @@ class RuntimeDependencies:
                 raise cancelled
 
     async def close(self) -> None:
-        """安全释放所有底层异步 HTTP 客户端。"""
+        """安全释放所有底层 HTTP 客户端。"""
         try:
             await self.jd_http.aclose()
         finally:
-            if self.news_agent is not None:
-                await self.news_agent.close()
+            try:
+                self.external_bar_http.close()
+            finally:
+                if self.news_agent is not None:
+                    await self.news_agent.close()
 
     def resolve_data_path(self, raw_path: str) -> Path:
         """将 HTTP 接口传入的文件或目录路径约束在 DATA_DIR 内，防止路径穿越。"""

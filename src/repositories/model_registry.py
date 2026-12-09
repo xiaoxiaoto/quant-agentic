@@ -47,9 +47,13 @@ class StageTransitionRecord:
 class ModelRegistryRepository:
     """基于 SQLite 的模型注册表与消融实验仓储。"""
 
-    def __init__(self, database_path: str | Path) -> None:
+    def __init__(self, database_path: str | Path, *, read_only: bool = False) -> None:
         self._path = Path(database_path)
-        self._engine = SQLiteDatabase.create_engine_for_path(self._path)
+        self._engine = (
+            SQLiteDatabase.create_readonly_engine_for_path(self._path)
+            if read_only
+            else SQLiteDatabase.create_engine_for_path(self._path)
+        )
 
     @staticmethod
     def _to_utc_iso(dt: datetime) -> str:

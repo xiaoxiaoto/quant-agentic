@@ -19,7 +19,7 @@ from src.agents.fusion import FusionModelAgent
 from src.agents.hmm import HMMRegimeAgent
 from src.commons.logging import LogManager
 from src.contracts.domains.feature import FactorSnapshot
-from src.contracts.domains.model_registry import ExperimentRunEntry, ModelRegistryEntry
+from src.contracts.domains.model_registry import ExperimentRunEntry, FusionBarFeatureSource, ModelRegistryEntry
 from src.contracts.enums.trading import HoldingPeriod, ModelStage
 from src.repositories.factor_store import FactorStoreRepository
 from src.repositories.model_registry import ModelRegistryRepository
@@ -124,6 +124,9 @@ class FusionTrainingService:
         data_cutoff_at: datetime | None = None,
         experiment_code: str = "E06",
         notes: str = "",
+        calibration_recent_samples: int | None = None,
+        training_half_life_samples: int | None = None,
+        bar_feature_source: FusionBarFeatureSource | None = None,
     ) -> tuple[FusionModelAgent, ModelRegistryEntry]:
         """执行 Stage B 融合头训练、校准、SHA256 签名并写入 SQLite 模型注册表与消融记录。"""
         clean_instrument = self._validate_instrument_id(instrument_id)
@@ -135,6 +138,9 @@ class FusionTrainingService:
             for h, (x, y) in samples_by_horizon.items()
         }
         resolved_cutoff = data_cutoff_at or now
+        metadata: dict[str, Any] = {"run_id": model_id}
+        if bar_feature_source is not None:
+            metadata["bar_feature_source"] = bar_feature_source.model_dump(mode="json")
         artifact_dir, checksum = FusionModelAgent.train_and_export(
             output_dir=out_dir,
             instrument_id=clean_instrument,
@@ -149,7 +155,9 @@ class FusionTrainingService:
             seed=seed,
             data_cutoff_at=resolved_cutoff,
             calibrated_until=None if sample_timestamps_by_horizon is not None else now,
-            extra_metadata={"run_id": model_id},
+            calibration_recent_samples=calibration_recent_samples,
+            training_half_life_samples=training_half_life_samples,
+            extra_metadata=metadata,
         )
         agent = FusionModelAgent(artifact_dir, verify_checksum=True)
         raw_cal_until = agent.get_model_info().get("calibrated_until")

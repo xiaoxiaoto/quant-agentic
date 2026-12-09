@@ -145,10 +145,10 @@ def test_stage3_joint_train_publish_infer_checksum_and_single_concurrency(tmp_pa
     assert manifest.lora_adapter_sha256 is not None
     assert len(manifest.sampling_manifest) == 2
 
-    # 单版本推理多个标的与多个期限
+    # 单版本在样本外留出时刻推理多个标的与多个期限
     agent = GoldUnifiedAgent(version_dir, verify_checksum=True)
     for inst in ("XAUUSD", "SGE_AU9999"):
-        snap = next(f for f in features if f.instrument_id == inst)
+        snap = next(f for f in reversed(features) if f.instrument_id == inst)
         resp = agent.predict_unified(snap)
         assert resp.model_version == manifest.version_id
         assert len(resp.forecasts) == 3

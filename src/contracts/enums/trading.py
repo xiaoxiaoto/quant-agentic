@@ -144,14 +144,6 @@ class ValidationLevel(DescribedStrEnum):
     V3_LIVE_RECON = ("V3", "真实交易小额对账")
 
 
-class RunMode(DescribedStrEnum):
-    """主入口运行模式。"""
-
-    BACKTEST = ("backtest", "历史回测")
-    PAPER = ("paper", "模拟交易")
-    LIVE = ("live", "实盘辅助")
-
-
 class PaperEngine(DescribedStrEnum):
     """模拟交易执行引擎类型。"""
 
@@ -178,3 +170,38 @@ class ModelStage(DescribedStrEnum):
     CHAMPION = ("champion", "当前生效主模型")
     ARCHIVED = ("archived", "历史归档版本")
     ROLLBACK = ("rollback", "可回滚前任版本")
+
+
+class TradingSession(DescribedStrEnum):
+    """国际黄金研究盘段原子标识。"""
+
+    ASIA = ("asia", "亚盘")
+    EUROPE = ("europe", "欧盘")
+    US = ("us", "美盘")
+
+
+class SessionMode(DescribedStrEnum):
+    """主流程盘型选择模式。"""
+
+    ASIA = ("asia", "亚盘")
+    EUROPE = ("europe", "欧盘")
+    US = ("us", "美盘")
+    FUSED = ("fused", "三盘融合")
+
+
+class SessionFactorAblation(DescribedStrEnum):
+    """盘段因子消融分组控制。"""
+
+    BASELINE = ("baseline", "原基线（不含盘段因子）")
+    SESSION_TAGS = ("session_tags", "仅含盘段标记")
+    ASIA_FACTORS = ("asia_factors", "含亚盘时段因子")
+    EUROPE_FACTORS = ("europe_factors", "含欧盘时段因子")
+    US_FACTORS = ("us_factors", "含美盘时段因子")
+    SESSION_STATS = ("session_stats", "含全盘段统计因子")
+    CROSS_SESSION_FACTORS = ("cross_session_factors", "含跨盘与完整盘段因子")
+    DROP_ASIA = ("drop_asia", "融合模式剔除亚盘因子")
+    DROP_EUROPE = ("drop_europe", "融合模式剔除欧盘因子")
+    DROP_US = ("drop_us", "融合模式剔除美盘因子")
+
+
+SessionFactorAblationMode = SessionFactorAblation

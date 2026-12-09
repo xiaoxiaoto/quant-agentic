@@ -159,14 +159,26 @@ def _run_training_locked[T](
     runtime: RuntimeDependencies,
     action_label: str,
     action: Callable[[], T],
+    *,
+    job_type: str = "training_job",
+    request_json: str = "{}",
 ) -> T:
-    """获取模型训练锁后执行动作，并将参数校验与文件读写异常映射为统一 HTTP 错误。"""
+    """在统一持久化训练任务表与单并发配额下执行训练动作，并映射统一 HTTP 错误。"""
     if not runtime.training_lock.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="当前已有模型训练任务正在运行，请稍后重试")
     try:
-        return action()
+        return runtime.gold_unified_pipeline.execute_tracked_job(
+            job_type=job_type,
+            request_json=request_json,
+            action=action,
+        )
+    except ActiveTrainingJobConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
+    except StorageError as exc:
+        _LOGGER.warning("%s任务状态落盘失败：%s", action_label, exc)
+        raise HTTPException(status_code=503, detail=_STORAGE_ERROR_DETAIL) from None
     except OSError as exc:
         _LOGGER.warning("%s文件读写失败：%s (errno=%s)", action_label, type(exc).__name__, exc.errno)
         raise HTTPException(status_code=500, detail=_STORAGE_ERROR_DETAIL) from None
@@ -202,7 +214,13 @@ def run_training_pipeline(
             )
         )
 
-    return _run_training_locked(runtime, "模型训练流水线", action)
+    return _run_training_locked(
+        runtime,
+        "模型训练流水线",
+        action,
+        job_type="lightgbm_pipeline",
+        request_json=payload.model_dump_json(),
+    )
 
 
 @router.post("/lightgbm/samples", response_model=LightGBMSamplesReport)
@@ -223,7 +241,13 @@ def build_lightgbm_samples(
             payload.model_copy(update={"export_samples_path": export_path})
         )
 
-    return _run_training_locked(runtime, "LightGBM 样本导出", action)
+    return _run_training_locked(
+        runtime,
+        "LightGBM 样本导出",
+        action,
+        job_type="lightgbm_samples",
+        request_json=payload.model_dump_json(),
+    )
 
 
 @router.post("/lightgbm/validate", response_model=LightGBMValidateReport)
@@ -240,7 +264,13 @@ def validate_lightgbm_samples(
         )
         return runtime.training_pipeline.validate_samples(payload.model_copy(update={"samples_path": samples_path}))
 
-    return _run_training_locked(runtime, "LightGBM 样本验证", action)
+    return _run_training_locked(
+        runtime,
+        "LightGBM 样本验证",
+        action,
+        job_type="lightgbm_validate",
+        request_json=payload.model_dump_json(),
+    )
 
 
 @router.post("/lightgbm/train", response_model=LightGBMTrainReport)
@@ -269,7 +299,13 @@ def train_lightgbm_model(
             )
         )
 
-    return _run_training_locked(runtime, "LightGBM 模型训练", action)
+    return _run_training_locked(
+        runtime,
+        "LightGBM 模型训练",
+        action,
+        job_type="lightgbm_train",
+        request_json=payload.model_dump_json(),
+    )
 
 
 class ModelPromoteRequest(BaseModel):
@@ -371,7 +407,13 @@ def run_full_fusion_pipeline_experiment(
     def action() -> FullPipelineExperimentReport:
         return runtime.full_pipeline_experiment.run_full_pipeline(payload)
 
-    return _run_training_locked(runtime, "全流程融合实验", action)
+    return _run_training_locked(
+        runtime,
+        "全流程融合实验",
+        action,
+        job_type="fusion_pipeline",
+        request_json=payload.model_dump_json(),
+    )
 
 
 @router.get("/gold-unified/status", response_model=GoldUnifiedStatusResponse)
@@ -419,6 +461,29 @@ def get_gold_unified_job(
     runtime: Annotated[RuntimeDependencies, Depends(from_request)],
 ) -> TrainingJobEntry:
     """按任务 ID 查询黄金联合研究任务执行状态、进度与产物目录。"""
+    job = runtime.gold_unified_pipeline.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"未找到训练任务：{job_id}")
+    return job
+
+
+@router.get("/training-jobs", response_model=list[TrainingJobEntry])
+@LogManager.trace_call(level="INFO")
+def list_all_training_jobs(
+    runtime: Annotated[RuntimeDependencies, Depends(from_request)],
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> list[TrainingJobEntry]:
+    """统一列出所有模型（LightGBM、TimesFM、融合实验、黄金联合）的持久化训练任务状态。"""
+    return runtime.gold_unified_pipeline.list_jobs(limit=limit)
+
+
+@router.get("/training-jobs/{job_id}", response_model=TrainingJobEntry)
+@LogManager.trace_call(level="INFO")
+def get_training_job(
+    job_id: str,
+    runtime: Annotated[RuntimeDependencies, Depends(from_request)],
+) -> TrainingJobEntry:
+    """按任务 ID 统一查询任意模型训练任务的持久化状态、进度与结果。"""
     job = runtime.gold_unified_pipeline.get_job(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail=f"未找到训练任务：{job_id}")

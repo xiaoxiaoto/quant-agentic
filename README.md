@@ -305,3 +305,54 @@ OMP_NUM_THREADS=1 uv run python -m src.apps.clis.fusion_pipeline_search \
   - `evaluation_mode="research"`：锁定 `kline_source` 与带时区的 `as_of`，严格校验 `available_at`（缺失、早于 `bar_time` 或随 `bar_time` 倒退直接报错），仅使用临时目录执行无持久化副作用复盘，禁止 `auto_promote=true`。
   - `evaluation_mode="registered"`：保留原有训练、写入 `factor_snapshots` / `model_registry` / `experiment_runs` 与可选自动晋升流程。
 - **数据不足处理**：若标的历史数据缺失可信 `available_at` 或样本量不足以完成隔离切分，搜索记录 `status="insufficient_data"` 与具体原因；未配置匹配报告的标的（如缺少历史可用时间的积存金）保持内置研究默认值，前端明确提示原因。
+
+### 日内同日平仓研究搜索（V0 代理价与 V1 银行双边报价）
+
+针对分钟级（`m15` / `m60`）同日平仓策略优化，可通过 `--intraday-mode` 启用独立日内研究路径（默认关闭，不写入线上 Champion、生产账本或线上预设目录）：
+
+```bash
+# V0 代理研究证据（显式关闭底座因子，按完整交易日切分三折 + 尾部 30% 留出 + 压力测试）
+OMP_NUM_THREADS=1 uv run python -m src.apps.clis.fusion_pipeline_search \
+  --instrument-id CZBANK_GOLD \
+  --kline-product WG-JDAU \
+  --kline-interval m15 \
+  --kline-source jd_sim_kline \
+  --as-of 2026-11-26T07:30:00Z \
+  --intraday-mode \
+  --execution-mode proxy_v0
+
+# V1 银行双边报价复验（仅接收同标的、授权来源、真实非合成、正常、可交易且未陈旧的 QuoteRaw）
+OMP_NUM_THREADS=1 uv run python -m src.apps.clis.fusion_pipeline_search \
+  --instrument-id CZBANK_GOLD \
+  --kline-product WG-JDAU \
+  --kline-interval m15 \
+  --kline-source jd_sim_kline \
+  --as-of 2026-11-26T07:30:00Z \
+  --intraday-mode \
+  --execution-mode bank_quote_v1 \
+  --quote-product-code CZBANK_GOLD \
+  --quote-source-id czbank_rfq
+```
+
+- **数据与时间语义要求**：首轮研究门槛默认 60 个合格交易日（自动剔除闭市日、未结束交易日及覆盖不足日期）、单验证折至少 5 笔往返且覆盖 3 个交易日、留出集至少 15 笔且覆盖 10 个交易日（可通过 CLI 参数调整）。费率有效区间断裂、批量回填缺失逐柱真实 `available_at` 或缺少真实双边报价时直接返回 `insufficient_data`（退出码 `2`），严禁用合成报价替代 V1 数据。
+- **隔离快照准备、授权声明与只读预检**：
+  - 所有真实研究均通过 `DATA_DIR=<隔离研究目录>` 与线上目录隔离，预先准备已执行 `PRAGMA wal_checkpoint(TRUNCATE)` 并关闭写入连接的独立 SQLite 快照，包含授权 K 线、持久化于 `instruments` 表的完整冻结产品费率/交易规则/开闭市交易日历，以及（V1 所需的）真实非合成银行双边报价。
+  - V1 模式（`--execution-mode bank_quote_v1`）必须在 SQLite 同目录（`<DATA_DIR>/snapshot_manifest.json`）提供授权快照映射声明，缺失或与请求冲突将在预占前拒绝。最小合法声明示例（由授权数据提供方随快照一并交付）：
+    ```json
+    {
+      "snapshot_id": "czbank_m15_v1_202611",
+      "instrument_id": "CZBANK_GOLD",
+      "currency": "CNY",
+      "unit": "g",
+      "allow_short": false,
+      "kline_product": "WG-JDAU",
+      "kline_source": "authorized_m15_kline",
+      "kline_interval": "m15",
+      "quote_product_code": "CZBANK_GOLD",
+      "quote_source_id": "authorized_czbank_rfq"
+    }
+    ```
+  - 先运行 `--preflight-only` 执行严格只读预检（在构造任何可写仓储前分流至 `mode=ro&immutable=1` 只读连接；遇未合并 WAL/SHM 侧文件、缺表、损坏产品配置/登记、缺少显式冻结费率/开闭市规则或缺少授权声明时返回结构化缺项；不建库、不建表、不改权限、不写 WAL/SHM、不触发 JSONL 同步、不创建 `_registry.lock` 或输出目录，也不加载权重或打开任何历史留出报告），仅查登记元数据输出 `evaluation_status`（`planned` / `reusable_consumed` / `blocked`）、`snapshot_id`、`authorized_mapping_digest`、合格交易日数、拟用三折与留出边界、`earliest_allowed_base_cutoff`、预热柱数、估算推理锚点数、按日 V1 RFQ 覆盖缺口与冻结资产证据（就绪返回 `0`，缺失快照或任何缺项返回 `2`）。
+  - 若缺少截止早于最早锚点的 `m15` LoRA 底座对，可在同一隔离 `DATA_DIR` 下执行 `uv run --extra kronos python -m src.apps.clis.train_universal_base --cutoff <earliest_allowed_base_cutoff> --products <product> --intervals m15 --families timesfm kronos --kline-source <source> --seed 42` 离线补训（不依赖线上 `RuntimeDependencies`）；严格日内路径在预检、实际加载与缓存命中前均共用全字节 SHA256 冻结资产核验（TimesFM 校验自包含合并检查点与训练主干血缘，Kronos 校验 LoRA 检查点并强制绑定冻结源码与分词器完整字节，严禁继承活动资产）。
+- **双底座四组配对与报告字段**：启用 `--enable-base-models` 时预算至少为 4（默认 24），阶段 0 使用同一固定 E11 参数与验证折完成 `tabular_only` / `timesfm_only` / `kronos_only` / `both_bases` 四组对照。报告原子写入 `DATA_DIR/fusion_pipeline_search/intraday/`（可通过 `--output-dir` 变更报告输出位置，但留出登记仍固定共享 `DATA_DIR/fusion_pipeline_search/intraday/_registry.json`），包含 `data_evidence`、`intraday_evidence`、`frozen_base_models`（含加载模式、LoRA SHA256、主干/源码/分词器完整摘要与 `is_retrospective_replay`）、`paired_ablation_summary`、`model_integration_signed_off`（使用 `--no-require-interval-training-evidence` 仅作兼容诊断，不签收）、逐折实际有限模型锚点/覆盖率与相对纯表格差值、`holdout` 与压力测试结果、`request_fingerprint` 与 `input_fingerprint`。日内报告不得配置到 `FUSION_PIPELINE_PRESET_REPORTS` 作为线上预设加载。
+- **连续复评、跨进程预占、跨目录恢复与原路径复盘**：首次进入留出前通过跨进程文件锁原子校验重叠并预占区间（登记记录预定 `report_path`），报告原子落盘并回读终盘文件核验身份后才完成登记；若报告已发布但登记写入中断，从另一 `--output-dir` 重试可直接按原路径核验恢复原运行并复用实际路径（无需重跑候选），而仅存预占、报告损坏或身份不符时保留窗口占用并给出明确诊断；未进入留出的拒绝或数据不足报告不消耗窗口；新增至少 20 个未验收合格交易日后自动推进至互不重叠的新留出区间。通过 `FullPipelineExperimentService`（注入隔离 `search_repo` 与 `quote_repo` 并指定 `preset_run_id` 与可选 `replay_fold_index`）可按登记中的实际报告原路径加载，严格复盘标的、品种、来源、行情哈希、冻结 V1 报价池哈希（`query_frozen_pit_series`）与冻结底座身份。退出码保持一致：预检就绪或推荐通过返回 `0`，明确标识 `insufficient_data` 或 `rejected` 返回 `2`，参数错误、依赖或推理异常返回 `1`。

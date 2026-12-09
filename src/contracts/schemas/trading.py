@@ -38,8 +38,12 @@ class BacktestRunRequest(BaseModel):
         description="模型产物目录（可选，留空使用当前在线预测器）",
     )
     allow_cross_source: bool = Field(default=False, description="显式允许跨标的或跨行情来源回测")
-    edge_threshold: float = Field(default=0.001, allow_inf_nan=False, description="开仓净收益门槛")
-    use_lcb_gate: bool = Field(default=True, description="开仓是否要求收益置信下界（LCB）超过门槛")
+    edge_threshold: float | None = Field(
+        default=None,
+        allow_inf_nan=False,
+        description="开仓净收益门槛，缺省继承决策引擎策略",
+    )
+    use_lcb_gate: bool | None = Field(default=None, description="是否使用置信下界开仓门槛，缺省继承决策引擎策略")
     apply_news_risk: bool = Field(default=False, description="历史回测是否启用实时新闻风控拦截")
 
     @model_validator(mode="after")

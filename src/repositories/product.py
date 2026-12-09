@@ -35,10 +35,26 @@ class ProductRepository:
         "GOLD_ACCUMULATION": "CZBANK_GOLD",
     }
 
-    def __init__(self, database_path: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        database_path: str | Path | None = None,
+        *,
+        read_only: bool = False,
+        strict_persisted: bool = False,
+    ) -> None:
         self._configs: dict[str, ProductConfig] = {}
-        self._engine = SQLiteDatabase.create_engine_for_path(database_path) if database_path is not None else None
-        self._init_defaults()
+        self._persisted_ids: set[str] = set()
+        self._strict_persisted = strict_persisted
+        if database_path is not None:
+            self._engine = (
+                SQLiteDatabase.create_readonly_engine_for_path(database_path)
+                if read_only
+                else SQLiteDatabase.create_engine_for_path(database_path)
+            )
+        else:
+            self._engine = None
+        if not strict_persisted:
+            self._init_defaults()
         if self._engine is not None:
             self._load_persisted()
 
@@ -108,7 +124,81 @@ class ProductRepository:
             if row.instrument_id in seen:
                 continue
             seen.add(row.instrument_id)
-            self._configs[row.instrument_id] = ProductConfig.model_validate_json(row.raw_json)
+            raw_obj = json.loads(row.raw_json)
+            if not isinstance(raw_obj, dict):
+                raise ValueError(f"冻结产品规则损坏（{row.instrument_id}）：raw_json 必须为 JSON 对象")
+            if self._strict_persisted:
+                missing_fields: list[str] = []
+                fee_obj = raw_obj.get("fee_rule")
+                if not isinstance(fee_obj, dict):
+                    missing_fields.append("fee_rule")
+                else:
+                    for key in ("buy_fee_rate", "sell_fee_rate", "rule_version"):
+                        if key not in fee_obj:
+                            missing_fields.append(f"fee_rule.{key}")
+                trade_obj = raw_obj.get("trade_rule")
+                if not isinstance(trade_obj, dict):
+                    missing_fields.append("trade_rule")
+                else:
+                    for key in (
+                        "buy_min_grams",
+                        "sell_min_grams",
+                        "liquidate_all_if_le_1g",
+                        "gram_precision",
+                        "rule_version",
+                    ):
+                        if key not in trade_obj:
+                            missing_fields.append(f"trade_rule.{key}")
+                sess_obj = raw_obj.get("session_config")
+                if not isinstance(sess_obj, dict):
+                    missing_fields.append("session_config")
+                else:
+                    for key in (
+                        "timezone",
+                        "week_open_day",
+                        "week_open_hour",
+                        "week_open_minute",
+                        "week_close_day",
+                        "week_close_hour",
+                        "week_close_minute",
+                        "rule_version",
+                    ):
+                        if key not in sess_obj:
+                            missing_fields.append(f"session_config.{key}")
+                if missing_fields:
+                    raise ValueError(
+                        f"冻结产品规则不完整（{row.instrument_id}）：缺少显式冻结字段 {', '.join(missing_fields)}"
+                    )
+            cfg = ProductConfig.model_validate(raw_obj)
+            if cfg.instrument_id != row.instrument_id:
+                raise ValueError(
+                    f"冻结产品规则行与载荷标的不一致（row={row.instrument_id} != json={cfg.instrument_id}）"
+                )
+            if self._strict_persisted:
+                conflicts: list[str] = []
+                if cfg.config_version != row.config_version:
+                    conflicts.append(f"config_version({row.config_version}!={cfg.config_version})")
+                if cfg.venue != row.venue:
+                    conflicts.append(f"venue({row.venue}!={cfg.venue})")
+                if cfg.currency != row.currency:
+                    conflicts.append(f"currency({row.currency}!={cfg.currency})")
+                if cfg.unit != row.unit:
+                    conflicts.append(f"unit({row.unit}!={cfg.unit})")
+                if conflicts:
+                    raise ValueError(f"冻结产品规则行与载荷元数据冲突（{row.instrument_id}）：{', '.join(conflicts)}")
+            self._configs[row.instrument_id] = cfg
+            self._persisted_ids.add(row.instrument_id)
+
+    def has_database(self) -> bool:
+        """返回仓储是否绑定了 SQLite 持久化后端。"""
+        return self._engine is not None
+
+    def has_persisted_config(self, instrument_id: str) -> bool:
+        """检查指定标的是否在 SQLite instruments 表中存在已持久化的冻结产品规则。"""
+        if instrument_id in self._persisted_ids:
+            return True
+        canonical = self.resolve_canonical_id(instrument_id)
+        return canonical in self._persisted_ids
 
     def resolve_canonical_id(self, instrument_id: str) -> str:
         """将存量别名归一化为标准多标的编码（未命中原样返回）。"""
@@ -132,6 +222,7 @@ class ProductRepository:
         self._configs[config.instrument_id] = config
         if self._engine is None:
             return
+        self._persisted_ids.add(config.instrument_id)
         now_utc = datetime.now(UTC).isoformat()
         raw_json = json.dumps(config.model_dump(mode="json"), ensure_ascii=False)
         stmt = insert(InstrumentRecord).values(

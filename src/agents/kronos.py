@@ -413,13 +413,23 @@ class KronosAgent:
         tokenizer_path: str | Path | None = None,
         manifest: dict[str, Any] | None = None,
         kline_loader: KLineLoader | None = None,
+        freeze_assets: bool = False,
     ) -> KronosAgent:
         """构造与线上单例完全隔离的离线实例，避免训练或回测污染全局状态。"""
-        with self._LOCK:
-            self._refresh_missing_assets()
-            resolved_source = source if source is not None else self._source
-            resolved_model = model_path if model_path is not None else self._model_path
-            resolved_tokenizer = tokenizer_path if tokenizer_path is not None else self._tokenizer_path
+        if freeze_assets:
+            if source is None or model_path is None or tokenizer_path is None:
+                raise ValueError("冻结 Kronos 实例必须显式绑定 source、model_path 与 tokenizer_path，禁止继承活动资产")
+            resolved_source: str | Path | None = source
+            resolved_model: str | Path | None = model_path
+            resolved_tokenizer: str | Path | None = tokenizer_path
+            resolver = None
+        else:
+            with self._LOCK:
+                self._refresh_missing_assets()
+                resolved_source = source if source is not None else self._source
+                resolved_model = model_path if model_path is not None else self._model_path
+                resolved_tokenizer = tokenizer_path if tokenizer_path is not None else self._tokenizer_path
+            resolver = self._assets_resolver
         return KronosAgent(
             is_enabled=self._enabled,
             source=resolved_source,
@@ -430,7 +440,7 @@ class KronosAgent:
             model_dir=self._model_dir,
             manifest=manifest if manifest is not None else self._manifest,
             kline_loader=kline_loader if kline_loader is not None else self._kline_loader,
-            assets_resolver=self._assets_resolver,
+            assets_resolver=resolver,
         )
 
     def cache_prediction(self, as_of: datetime, horizon: HoldingPeriod, prediction: ModelPrediction) -> None:

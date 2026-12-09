@@ -25,7 +25,15 @@ class ExternalBarsCLI:
     def run(argv: Sequence[str] | None = None) -> int:
         """执行一次外部行情同步。"""
         parser = argparse.ArgumentParser(description=__doc__)
-        sources: tuple[ExternalBarSource, ...] = ("sge_daily", "dukascopy", "histdata", "macro_daily")
+        sources: tuple[ExternalBarSource, ...] = (
+            "sge_daily",
+            "sge_eastmoney",
+            "sge_fx678",
+            "fx678_gold",
+            "dukascopy",
+            "histdata",
+            "macro_daily",
+        )
         parser.add_argument("--source", action="append", choices=sources, help="可重复指定，缺省同步全部来源")
         parser.add_argument("--start", type=date.fromisoformat, help="显式回填的首日，含此日")
         parser.add_argument("--end", type=date.fromisoformat, help="回填结束日，不含此日")

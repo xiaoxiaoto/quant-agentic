@@ -165,8 +165,11 @@ class GoldUnifiedJointTrainer:
         train_cutoff = all_times[train_end_idx]
         cal_cutoff = all_times[cal_end_idx]
 
-        instruments = sorted({item.instrument_id for item in features})
-        schema = cls._collect_feature_schema(features, instruments)
+        # 仅从训练集时间窗内的快照收集标的词表与特征模式，避免校准/留出集列存在性元数据泄漏
+        train_scope_features = [item for item in features if cls._to_utc(item.decision_at) < train_cutoff]
+        schema_source = train_scope_features or list(features)
+        instruments = sorted({item.instrument_id for item in schema_source})
+        schema = cls._collect_feature_schema(schema_source, instruments)
 
         models_serialized: dict[str, dict[str, str]] = {}
         calibration_payload: dict[str, dict[str, Any]] = {}
@@ -292,5 +295,6 @@ class GoldUnifiedJointTrainer:
             sampling_manifest=sampling_manifest,
             validation_summary=validation_summary,
             lora_adapter_src_dir=lora_adapter_src_dir,
+            input_data_version=coverage.input_data_version,
         )
         return manifest, version_dir

@@ -12,6 +12,7 @@ from src.clients.external_bars import ExternalBarClient
 from src.clients.macro_bars import MacroBarClient
 from src.commons.logging import LogManager
 from src.contracts.domains.market_bar import (
+    FX678_GOLD_PRODUCTS,
     MACRO_DAILY_PRODUCTS,
     ExternalBarResult,
     ExternalBarSource,
@@ -20,6 +21,7 @@ from src.contracts.domains.market_bar import (
     KLineBar,
 )
 from src.repositories.market_bar import MarketBarRepository
+from src.services.market.sge_merge import SgeAu9999BarMerge
 from src.services.market.xauusd_merge import XauusdBarMerge
 
 logger = LogManager.get_logger(__name__)
@@ -85,7 +87,7 @@ class ExternalBarSync:
     ) -> datetime:
         zone = (
             self._SHANGHAI
-            if source == "sge_daily"
+            if source in ("sge_daily", "sge_eastmoney", "sge_fx678")
             else (self._client.histdata_tz() if source == "histdata_bid" else UTC)
         )
         if explicit_start is not None:
@@ -194,11 +196,14 @@ class ExternalBarSync:
         end: date | None,
         result: ExternalBarResult,
     ) -> None:
-        is_sge = source == "sge_daily"
+        is_sge_daily = source == "sge_daily"
+        is_sge_eastmoney = source == "sge_eastmoney"
+        is_sge_fx678 = source == "sge_fx678"
+        is_sge = is_sge_daily or is_sge_eastmoney or is_sge_fx678
         product = "SGE-Au99.99" if is_sge else "WG-XAUUSD"
-        default_start = date(2016, 12, 18) if is_sge else date(2024, 1, 1)
+        default_start = date(2016, 12, 18) if is_sge_daily else date(2024, 1, 1)
         lower = self._start(product, interval, source, start, default_start)
-        # 上金所日线以北京时间、HistData 以纽约固定时区界定起止区间，统一转换到 UTC 后再判断区间是否有效。
+        # 上金所序列以北京时间、HistData 以纽约固定时区界定起止区间，统一转换到 UTC 后再判断区间是否有效。
         upper_zone = self._SHANGHAI if is_sge else (self._client.histdata_tz() if source == "histdata_bid" else UTC)
         upper = datetime.combine(end, time.min, upper_zone).astimezone(UTC) if end else self._now
         upper = min(upper, self._now)
@@ -207,9 +212,31 @@ class ExternalBarSync:
         if lower >= upper:
             return
 
-        if is_sge:
+        if is_sge_daily:
             self._save(
                 self._client.sge(),
+                product=product,
+                source=source,
+                interval=interval,
+                start=lower,
+                end=upper,
+                result=result,
+            )
+            return
+        if is_sge_eastmoney:
+            self._save(
+                self._client.sge_eastmoney(interval),
+                product=product,
+                source=source,
+                interval=interval,
+                start=lower,
+                end=upper,
+                result=result,
+            )
+            return
+        if is_sge_fx678:
+            self._save(
+                self._client.sge_fx678(interval),
                 product=product,
                 source=source,
                 interval=interval,
@@ -261,6 +288,91 @@ class ExternalBarSync:
             result=result,
         )
 
+    def sync_sge_eastmoney(
+        self,
+        intervals: Iterable[str] | None = None,
+        *,
+        start: date | None = None,
+        end: date | None = None,
+    ) -> dict[str, ExternalBarResult]:
+        """按指定周期独立增量同步东方财富上金所 Au99.99 分钟线。"""
+        self._now = datetime.now(UTC)
+        selected = tuple(dict.fromkeys(intervals)) if intervals is not None else self._client.EASTMONEY_MINUTE_INTERVALS
+        reports: dict[str, ExternalBarResult] = {}
+        for interval in selected:
+            report = reports[f"sge_eastmoney/{interval}"] = ExternalBarResult()
+            try:
+                self._sync_sequence("sge_eastmoney", interval, start, end, report)
+            except Exception as exc:
+                report.error = str(exc)
+        updated = [iv for iv in selected if reports[f"sge_eastmoney/{iv}"].error is None]
+        if updated:
+            SgeAu9999BarMerge(self._repository).materialize(updated)
+        return reports
+
+    def sync_sge_fx678(
+        self,
+        intervals: Iterable[str] | None = None,
+        *,
+        start: date | None = None,
+        end: date | None = None,
+    ) -> dict[str, ExternalBarResult]:
+        """按指定周期独立增量同步汇通财经上金所 Au99.99 分钟线。"""
+        self._now = datetime.now(UTC)
+        selected = tuple(dict.fromkeys(intervals)) if intervals is not None else self._client.FX678_MINUTE_INTERVALS
+        reports: dict[str, ExternalBarResult] = {}
+        for interval in selected:
+            report = reports[f"sge_fx678/{interval}"] = ExternalBarResult()
+            try:
+                self._sync_sequence("sge_fx678", interval, start, end, report)
+            except Exception as exc:
+                report.error = str(exc)
+        updated = [iv for iv in selected if reports[f"sge_fx678/{iv}"].error is None]
+        if updated:
+            SgeAu9999BarMerge(self._repository).materialize(updated)
+        return reports
+
+    def sync_fx678_gold(
+        self,
+        products: Iterable[str] | None = None,
+        intervals: Iterable[str] | None = None,
+        *,
+        start: date | None = None,
+        end: date | None = None,
+    ) -> dict[str, ExternalBarResult]:
+        """按汇通财经黄金关联品种目录批量增量同步日线与多周期分钟线。"""
+        self._now = datetime.now(UTC)
+        selected_products = tuple(dict.fromkeys(products)) if products is not None else FX678_GOLD_PRODUCTS
+        selected_intervals = (
+            tuple(dict.fromkeys(intervals)) if intervals is not None else self._client.FX678_GOLD_INTERVALS
+        )
+        reports: dict[str, ExternalBarResult] = {}
+        default_start = date(2020, 1, 1)
+        for product in selected_products:
+            is_china = product.startswith(("SGE-", "SHFE-"))
+            zone = self._SHANGHAI if is_china else UTC
+            upper = datetime.combine(end, time.min, zone).astimezone(UTC) if end else self._now
+            upper = min(upper, self._now)
+            for interval in selected_intervals:
+                report = reports[f"fx678_gold/{product}/{interval}"] = ExternalBarResult()
+                try:
+                    lower = self._start(product, interval, "fx678_gold", start, default_start)
+                    if lower >= upper:
+                        continue
+                    rows = self._client.fx678_gold(product, interval)
+                    self._save(
+                        rows,
+                        product=product,
+                        source="fx678_gold",
+                        interval=interval,
+                        start=lower,
+                        end=upper,
+                        result=report,
+                    )
+                except Exception as exc:
+                    report.error = str(exc)
+        return reports
+
     def run(
         self,
         sources: Iterable[ExternalBarSource],
@@ -272,6 +384,9 @@ class ExternalBarSync:
         self._now = datetime.now(UTC)
         sources_by_type: dict[ExternalBarSource, tuple[ExternalKLineSource, ...]] = {
             "sge_daily": ("sge_daily",),
+            "sge_eastmoney": ("sge_eastmoney",),
+            "sge_fx678": ("sge_fx678",),
+            "fx678_gold": ("fx678_gold",),
             "dukascopy": ("dukascopy_bid", "dukascopy_ask"),
             "histdata": ("histdata_bid",),
             "macro_daily": ("macro_daily",),
@@ -285,6 +400,15 @@ class ExternalBarSync:
                         self._sync_macro_product(product, start, end, report)
                     except Exception as exc:
                         report.error = str(exc)
+                continue
+            if selected == "sge_eastmoney":
+                reports.update(self.sync_sge_eastmoney(start=start, end=end))
+                continue
+            if selected == "sge_fx678":
+                reports.update(self.sync_sge_fx678(start=start, end=end))
+                continue
+            if selected == "fx678_gold":
+                reports.update(self.sync_fx678_gold(start=start, end=end))
                 continue
             for source in sources_by_type[selected]:
                 interval = "day" if source == "sge_daily" else "m1"

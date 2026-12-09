@@ -394,6 +394,7 @@ def test_end_to_end_http_train_reload_backtest_paper_parity_and_reconcile(
                 "kline_source": "sge_daily",
                 "as_of": (k_t0 + timedelta(days=130)).isoformat(),
                 "horizons": ["1d", "1w"],
+                "enable_base_models": False,
                 "num_boost_round": 15,
             },
         )
@@ -411,6 +412,7 @@ def test_end_to_end_http_train_reload_backtest_paper_parity_and_reconcile(
                 "kline_interval": "day",
                 "kline_source": "sge_daily",
                 "horizons": ["1d", "1w"],
+                "enable_base_models": False,
                 "num_boost_round": 15,
                 "auto_promote": False,
             },

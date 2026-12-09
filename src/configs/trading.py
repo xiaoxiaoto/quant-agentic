@@ -2,8 +2,25 @@
 
 from datetime import date
 
-from pydantic import Field
+from pydantic import BaseModel, Field, model_validator
 from pydantic_settings import BaseSettings
+
+
+class DecisionNetReturnPolicy(BaseModel):
+    """多期限净收益仲裁与交易门槛配置。"""
+
+    entry_threshold: float = Field(ge=-0.1, le=0.2, allow_inf_nan=False)
+    exit_threshold: float = Field(ge=-0.2, le=0.05, allow_inf_nan=False)
+    lambda_downside: float = Field(default=0.0, ge=0.0, le=10.0, allow_inf_nan=False)
+    lambda_uncertainty: float = Field(default=0.0, ge=0.0, le=10.0, allow_inf_nan=False)
+    use_lcb_gate: bool = True
+    allow_position_additions: bool = True
+
+    @model_validator(mode="after")
+    def _validate_threshold_order(self) -> "DecisionNetReturnPolicy":
+        if self.exit_threshold > self.entry_threshold:
+            raise ValueError("平仓阈值不得高于开仓阈值")
+        return self
 
 
 class TradingSettings(BaseSettings):
@@ -27,5 +44,6 @@ class TradingSettings(BaseSettings):
     weekly_loss_trigger_pct: float = Field(default=0.03, gt=0.0, lt=1.0, allow_inf_nan=False)
     portfolio_max_gold_exposure_pct: float = Field(default=0.60, gt=0.0, le=1.0, allow_inf_nan=False)
     signal_cooldown_seconds: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    decision_net_return_policy: DecisionNetReturnPolicy | None = None
     trading_holidays: tuple[date, ...] = Field(default=())
     backtest_rfq_delay_seconds: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)

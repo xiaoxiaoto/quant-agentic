@@ -21,6 +21,7 @@ class RuntimeBootstrap:
         if sys.platform != "darwin":
             return
         os.environ.setdefault("OMP_NUM_THREADS", "1")
+        os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
         try:
             importlib.import_module("torch")
             logger.debug("已完成 macOS 原生运行时引导（OMP_NUM_THREADS=1，PyTorch 预加载成功）")

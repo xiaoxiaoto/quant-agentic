@@ -6,16 +6,52 @@ from typing import Literal, NamedTuple
 
 from pydantic import AwareDatetime, BaseModel, Field, FiniteFloat
 
-ExternalBarSource = Literal["sge_daily", "dukascopy", "histdata", "macro_daily"]
-ExternalKLineSource = Literal["sge_daily", "dukascopy_bid", "dukascopy_ask", "histdata_bid", "macro_daily"]
+ExternalBarSource = Literal[
+    "sge_daily",
+    "sge_eastmoney",
+    "sge_fx678",
+    "fx678_gold",
+    "dukascopy",
+    "histdata",
+    "macro_daily",
+]
+ExternalKLineSource = Literal[
+    "sge_daily",
+    "sge_eastmoney",
+    "sge_fx678",
+    "fx678_gold",
+    "dukascopy_bid",
+    "dukascopy_ask",
+    "histdata_bid",
+    "macro_daily",
+]
 XauusdOrigin = Literal["dukascopy_bid", "histdata_bid", "jd_public_kline"]
-KLineSource = Literal["jd_public_kline", "jd_sim_kline", ExternalKLineSource, "xauusd_merged"]
+SgeOrigin = Literal["sge_eastmoney", "sge_fx678", "sge_daily", "jd_public_kline"]
+KLineOrigin = Literal[XauusdOrigin, SgeOrigin]
+KLineSource = Literal["jd_public_kline", "jd_sim_kline", ExternalKLineSource, "xauusd_merged", "sge_merged"]
 SGE_AU9999_PRODUCT = "SGE-Au99.99"
+SGE_MERGED_SOURCE = "sge_merged"
 XAUUSD_PRODUCT = "WG-XAUUSD"
 MACRO_USDCNY_PRODUCT = "MACRO-USDCNY"
 MACRO_DXY_PRODUCT = "MACRO-DXY"
 MACRO_US10Y_PRODUCT = "MACRO-US10Y"
 MACRO_DAILY_PRODUCTS: tuple[str, ...] = (MACRO_USDCNY_PRODUCT, MACRO_DXY_PRODUCT, MACRO_US10Y_PRODUCT)
+FX678_GOLD_PRODUCTS: tuple[str, ...] = (
+    "WG-XAUUSD",
+    "WG-XAGUSD",
+    "WG-XPTUSD",
+    "WG-XPDUSD",
+    "COMEX-GC",
+    "SHFE-AU0",
+    "SGE-Au99.99",
+    "SGE-Au(T+D)",
+    "SGE-mAu(T+D)",
+    "SGE-Au99.95",
+    "SGE-Au100g",
+    "SGE-Ag(T+D)",
+    "SGE-Ag99.99",
+    "SGE-Pt99.95",
+)
 XAUUSD_MERGED_SOURCE = "xauusd_merged"
 XAUUSD_ORIGIN_CODES = {"dukascopy_bid": 1.0, "histdata_bid": 2.0, "jd_public_kline": 3.0}
 
@@ -59,7 +95,7 @@ class KLineBar(BaseModel):
     turnover: FiniteFloat | None = None
     collected_at: AwareDatetime
     available_at: AwareDatetime | None = None
-    origin_source: XauusdOrigin | None = None
+    origin_source: KLineOrigin | None = None
 
 
 class TimeSharingPoint(BaseModel):

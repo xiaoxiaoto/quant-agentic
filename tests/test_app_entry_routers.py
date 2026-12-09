@@ -15,6 +15,7 @@ from main import app
 from src.apps.https.dependencies import from_request
 from src.clients.jd_gold import JDGoldError
 from src.configs.settings import Settings
+from src.configs.trading import DecisionNetReturnPolicy
 from src.contracts.domains.feature import FeatureSet, ModelPrediction
 from src.contracts.domains.product import FeeRule
 from src.contracts.domains.quote import QuoteRaw
@@ -34,6 +35,11 @@ def isolated_runtime(tmp_path: Path) -> Iterator[RuntimeDependencies]:
         Settings(
             data_dir=str(tmp_path),
             timesfm_enabled=False,
+            kronos_enabled=False,
+            kronos_experiment_dir=str(tmp_path / "kronos_experiments"),
+            kronos_dataset_dir=str(tmp_path / "kronos_datasets"),
+            timesfm_experiment_dir=str(tmp_path / "timesfm_experiments"),
+            timesfm_dataset_dir=str(tmp_path / "timesfm_datasets"),
             news_enabled=False,
             live_quotes_enabled=False,
             jd_proactive_auth_enabled=False,
@@ -175,8 +181,10 @@ def test_backtest_route_quotes_file_errors_sanitize_paths_and_handle_oserror(
 def test_backtest_route_enables_lcb_gate_by_default_and_allows_explicit_disable(
     isolated_runtime: RuntimeDependencies,
 ) -> None:
-    """验证 /api/v1/backtest/run 缺省开启 LCB 门禁，且支持显式传 false 关闭。"""
-    assert BacktestRunRequest().use_lcb_gate is True
+    """验证 /api/v1/backtest/run 缺省透传 None 继承决策引擎策略，且支持显式覆盖。"""
+    default_req = BacktestRunRequest()
+    assert default_req.edge_threshold is None
+    assert default_req.use_lcb_gate is None
 
     # 期望净收益高于门槛但 LCB 低于门槛：仅在关闭 LCB 门禁时才会产生开仓成交
     class _LcbGateStubModel:
@@ -227,8 +235,8 @@ def test_backtest_route_enables_lcb_gate_by_default_and_allows_explicit_disable(
     with patch.object(isolated_runtime.backtest, "run", wraps=isolated_runtime.backtest.run) as run_spy:
         default_resp = client.post("/api/v1/backtest/run", json={})
         assert default_resp.status_code == 200
-        assert run_spy.call_args.kwargs["use_lcb_gate"] is True
-        assert run_spy.call_args.kwargs["edge_threshold"] == pytest.approx(BacktestRunRequest().edge_threshold)
+        assert run_spy.call_args.kwargs["use_lcb_gate"] is None
+        assert run_spy.call_args.kwargs["edge_threshold"] is None
         assert run_spy.call_args.kwargs["apply_news_risk"] is False
         assert default_resp.json()["shadow_report"]["total_trades"] == 0
 
@@ -241,6 +249,25 @@ def test_backtest_route_enables_lcb_gate_by_default_and_allows_explicit_disable(
         assert run_spy.call_args.kwargs["edge_threshold"] == pytest.approx(0.002)
         assert run_spy.call_args.kwargs["apply_news_risk"] is True
         assert relaxed_resp.json()["shadow_report"]["total_trades"] > 0
+
+        policy = DecisionNetReturnPolicy(entry_threshold=0.003, exit_threshold=-0.006, use_lcb_gate=False)
+        injected_decision = isolated_runtime.decision.for_backtest(
+            edge_threshold=policy.entry_threshold,
+            exit_threshold=policy.exit_threshold,
+            use_lcb_gate=policy.use_lcb_gate,
+        )
+        with patch.object(isolated_runtime.backtest, "_decision", injected_decision):
+            configured_resp = client.post("/api/v1/backtest/run", json={})
+            assert configured_resp.status_code == 200
+            assert run_spy.call_args.kwargs["edge_threshold"] is None
+            assert run_spy.call_args.kwargs["use_lcb_gate"] is None
+            assert configured_resp.json()["shadow_report"]["total_trades"] > 0
+
+            override_resp = client.post("/api/v1/backtest/run", json={"edge_threshold": 0.004, "use_lcb_gate": True})
+            assert override_resp.status_code == 200
+            assert run_spy.call_args.kwargs["edge_threshold"] == pytest.approx(0.004)
+            assert run_spy.call_args.kwargs["use_lcb_gate"] is True
+            assert override_resp.json()["shadow_report"]["total_trades"] == 0
 
 
 def test_paper_routes_local_and_jd_guard(isolated_runtime: RuntimeDependencies) -> None:
@@ -618,7 +645,7 @@ def test_fusion_pipeline_defaults_and_research_guards(
     body_empty = resp_empty.json()
     assert body_empty["source"] == "builtin_default"
     assert body_empty["preset_report"] is None
-    assert body_empty["defaults"]["horizons"] == ["1d", "1w"]
+    assert body_empty["defaults"]["horizons"] == ["3d"]
 
     # 2. 注入已验收的 SGE_AU9999 推荐报告后，匹配作用域返回 preset_report，不匹配作用域回退内置默认
     as_of = datetime(2026, 11, 26, 7, 30, tzinfo=UTC)

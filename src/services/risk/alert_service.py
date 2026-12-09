@@ -294,6 +294,16 @@ class AlertService:
                 raise
             return alert
 
+    def apply_executed_in_memory(self, alert_id: str, *, executed_at: datetime) -> AlertPayload:
+        """在外部已于同一 SQLite 事务提交提醒已执行状态后，同步更新内存中的提醒状态。"""
+        with self._lock:
+            alert = self._alerts.get(alert_id)
+            if not alert:
+                raise KeyError(f"未找到指定的提醒条目：{alert_id}")
+            alert.state = AlertState.USER_EXECUTED
+            alert.user_executed_at = executed_at
+            return alert
+
     def mark_not_executed(self, alert_id: str) -> AlertPayload:
         """用户标记放弃或未在银行成功下单。"""
         with self._lock:

@@ -115,7 +115,7 @@ describe("BacktestLab", () => {
     fireEvent.change(screen.getByLabelText("模型产物目录"), { target: { value: "models/test" } });
     fireEvent.change(screen.getByLabelText("开仓净收益门槛"), { target: { value: "-0.001" } });
     fireEvent.click(screen.getByLabelText("允许跨标的或跨来源"));
-    fireEvent.click(screen.getByLabelText("启用收益置信下界闸门"));
+    fireEvent.change(screen.getByLabelText("收益置信下界闸门（LCB）"), { target: { value: "disabled" } });
     fireEvent.click(screen.getByLabelText("启用实时新闻风控"));
     fireEvent.click(run);
     expect(screen.queryByRole("alert")).toBeNull();
@@ -133,6 +133,18 @@ describe("BacktestLab", () => {
       use_lcb_gate: false,
       apply_news_risk: true,
     });
+  });
+
+  it("默认留空开仓门槛与 LCB 闸门时继承决策引擎策略（不覆盖传参）", () => {
+    const onRunBacktest = vi.fn();
+    render(<BacktestLab busyAction={null} result={null} onRunBacktest={onRunBacktest} view="parameters" />);
+    fireEvent.click(screen.getByRole("button", { name: "运行回测" }));
+    expect(onRunBacktest).toHaveBeenCalledWith(
+      expect.objectContaining({
+        edge_threshold: undefined,
+        use_lcb_gate: undefined,
+      }),
+    );
   });
   it("开启柱状图 autoSize 并为容器保留显式高度，避免隐藏状态下 window resize 将宽度置为 0", () => {
     const { unmount } = render(

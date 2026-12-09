@@ -10,6 +10,9 @@ Args 示例：{"task": "实现并验证所需改动", "planner": {"agent": "code
 - antigravity（别名 agy）：model 可选 gemini-4-neon、gemini-4-carbon、gemini-4-hydrogen、
   claude-opus-5-5、claude-sonnet-5-5；
   reasoning_effort 可选 low、medium、high、xhigh、max。
+- antigravity-desktop（别名 agy-desktop、desktop、self）：使用当前 Antigravity 桌面端内置的
+  `run_workflow` `agent()` 原语执行；model 可选 inherit、flash_lite、flash、pro；
+  reasoning_effort 固定为 inherit。
 - omp：model 可用 provider/model（如 gemini/gemini-4-neon、openai-codex/gpt-6.2-sol、
   openai-codex/gpt-6.1-terra、antigravity-cli/gemini-4-hydrogen、antigravity-cli/claude-opus-5-5、
   taocheche/tencent-tokenhub-deepseek-v4-flash-0731）或模糊模型名；
@@ -31,7 +34,14 @@ TASK_ID_PATTERN = r"[a-zA-Z0-9_-]{1,100}"
 EFFORTS = {
     "codex": {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"},
     "antigravity": {"low", "medium", "high", "xhigh", "max"},
+    "antigravity-desktop": {"inherit"},
     "omp": {"off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"},
+}
+AGENT_ALIASES = {
+    "agy": "antigravity",
+    "agy-desktop": "antigravity-desktop",
+    "desktop": "antigravity-desktop",
+    "self": "antigravity-desktop",
 }
 AVAILABLE_MODELS = {
     "codex": (
@@ -54,6 +64,12 @@ AVAILABLE_MODELS = {
         "gemini-4-hydrogen",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
+    ),
+    "antigravity-desktop": (
+        "inherit",
+        "flash_lite",
+        "flash",
+        "pro",
     ),
     "omp": (
         "gemini/gemini-4-neon",
@@ -79,16 +95,25 @@ AVAILABLE_MODELS = {
     ),
 }
 DEFAULT_MODELS = {
-    "codex": {"planner": "gpt-6.2-sol", "worker": "gpt-6.2-sol", "review": "gpt-6.2-sol"},
+    # "codex": {"planner": "gpt-6.2-sol", "worker": "gpt-6.2-sol", "review": "gpt-6.2-sol"},
+    "codex": {"planner": "gpt-6.2-astra", "worker": "gpt-6.2-astra", "review": "gpt-6.2-astra"},
     "antigravity": {"planner": "gemini-4-neon", "worker": "gemini-4-hydrogen", "review": "gemini-4-neon"},
+    "antigravity-desktop": {"planner": "inherit", "worker": "inherit", "review": "inherit"},
     "omp": {
         "planner": "gemini/gemini-4-neon",
         "worker": "gemini/gemini-4-neon",
         "review": "gemini/gemini-4-neon",
     },
 }
-DEFAULT_AGENTS = {"planner": "codex", "worker": "antigravity", "review": "codex"}
-DEFAULT_EFFORTS = {"planner": "high", "worker": "high", "review": "medium"}
+DEFAULT_AGENTS = {"planner": "codex", "worker": "antigravity-desktop", "review": "codex"}
+DEFAULT_EFFORTS = {
+    "codex": {"planner": "high", "worker": "high", "review": "medium"},
+    "antigravity": {"planner": "high", "worker": "high", "review": "medium"},
+    "antigravity-desktop": {"planner": "inherit", "worker": "inherit", "review": "inherit"},
+    "omp": {"planner": "high", "worker": "high", "review": "medium"},
+}
+DESKTOP_RETRY_ATTEMPTS = 4
+DESKTOP_RETRY_BASE_DELAY_SECONDS = 5.0
 ROLE_LABELS = {"planner": "规划者", "worker": "执行者", "review": "审查者"}
 
 PLAN_SCHEMA = {
@@ -223,8 +248,8 @@ class RoleConfig:
         if unknown:
             raise ValueError(f"{role} 有未识别的配置项 {sorted(unknown)}")
         engine = config.get("agent", DEFAULT_AGENTS[role])
-        if engine == "agy":
-            engine = "antigravity"
+        if isinstance(engine, str):
+            engine = AGENT_ALIASES.get(engine, engine)
         if not isinstance(engine, str) or engine not in EFFORTS:
             raise ValueError(f"{role}.agent 可选 {', '.join(sorted(EFFORTS))}")
         default_model = DEFAULT_MODELS[engine][role]
@@ -239,6 +264,9 @@ class RoleConfig:
             variant = re.search(r"-(low|medium|high|xhigh|max)$", model)
             if variant:
                 variant_effort = variant[1]
+        elif engine == "antigravity-desktop":
+            if model not in AVAILABLE_MODELS["antigravity-desktop"]:
+                raise ValueError(f"{role}.model 可选 {', '.join(AVAILABLE_MODELS['antigravity-desktop'])}")
         elif engine == "omp":
             variant = re.search(r":(off|minimal|low|medium|high|xhigh|max|auto)$", model)
             if variant:
@@ -246,7 +274,8 @@ class RoleConfig:
                 model = model[: variant.start()]
                 if not model:
                     raise ValueError(f"{role}.model 必须包含模型名称")
-        effort = config.get("reasoning_effort", variant_effort or DEFAULT_EFFORTS[role])
+        default_effort = DEFAULT_EFFORTS[engine][role]
+        effort = config.get("reasoning_effort", variant_effort or default_effort)
         if not isinstance(effort, str) or effort not in EFFORTS[engine]:
             raise ValueError(f"{role}.reasoning_effort 可选 {', '.join(sorted(EFFORTS[engine]))}")
         if variant_effort and effort != variant_effort:
@@ -328,6 +357,7 @@ class RoleSession:
         writable=False,
         sandbox=None,
         session_id=None,
+        role_name=None,
     ):
         self._config = config
         self._binary = binary
@@ -337,6 +367,9 @@ class RoleSession:
         self._writable = writable
         self._sandbox = sandbox
         self._session_id = session_id
+        self._role_name = role_name
+        self._native_agent = None
+        self._desktop_turns = 0
 
     @staticmethod
     async def _run_process(command, workspace, prompt=None):
@@ -553,6 +586,63 @@ class RoleSession:
             raise RuntimeError(f"OMP 未返回符合 Schema 的 JSON 对象\n{''.join(text_parts)[-2500:]}")
         return parsed
 
+    @staticmethod
+    def _is_retryable_desktop_error(error):
+        """判断桌面端内置 Agent 报错是否属于可重试的限流或临时传输异常。"""
+        message = str(error).lower()
+        retry_markers = (
+            "resource_exhausted",
+            "resourceexhausted",
+            "http 429",
+            "code 429",
+            "too many requests",
+            "rate limit",
+            "temporarily unavailable",
+            "http 503",
+            "code 503",
+            "overloaded",
+        )
+        return any(marker in message for marker in retry_markers)
+
+    async def _run_antigravity_desktop(self, prompt, schema_file):
+        """使用 Antigravity 桌面端内置的 run_workflow agent 原语执行单轮结构化调用。"""
+        schema = json.loads(schema_file.read_text(encoding="utf-8"))
+        native_agent_factory = globals().get("agent")
+        if not callable(native_agent_factory):
+            raise RuntimeError("antigravity-desktop 仅支持在 Antigravity 桌面端 run_workflow 环境中运行")
+
+        for attempt in range(1, DESKTOP_RETRY_ATTEMPTS + 1):
+            if self._native_agent is None:
+                self._native_agent = native_agent_factory(
+                    role=self._role_name,
+                    type_name="self",
+                    workspace="inherit",
+                    model=self._config["model"],
+                )
+            try:
+                result = await self._native_agent(prompt, schema)
+                self._desktop_turns += 1
+                break
+            except Exception as error:
+                if not self._is_retryable_desktop_error(error) or attempt >= DESKTOP_RETRY_ATTEMPTS:
+                    raise
+                if self._desktop_turns == 0:
+                    self._native_agent = None
+                delay = DESKTOP_RETRY_BASE_DELAY_SECONDS * (2 ** (attempt - 1))
+                logger = globals().get("log")
+                if callable(logger):
+                    logger(
+                        f"[{self._role_name or 'agent'}] 触发限流/配额波动，"
+                        f"{delay:.0f}s 后进行第 {attempt + 1}/{DESKTOP_RETRY_ATTEMPTS} 次尝试"
+                    )
+                await asyncio.sleep(delay)
+
+        if isinstance(result, str):
+            parsed = self._extract_json_object(result)
+            if isinstance(parsed, dict):
+                return parsed
+        return result
+
     @property
     def session_id(self):
         return self._session_id
@@ -568,7 +658,24 @@ class RoleSession:
         writable=False,
         sandbox=None,
         session_id=None,
+        role_name=None,
     ):
+        if config["agent"] == "antigravity-desktop":
+            if session_id:
+                raise ValueError("antigravity-desktop 不支持通过会话 ID 恢复历史会话")
+            if not callable(globals().get("agent")):
+                raise RuntimeError("antigravity-desktop 仅支持在 Antigravity 桌面端 run_workflow 环境中运行")
+            return cls(
+                config,
+                None,
+                workspace,
+                skip_git_check,
+                images,
+                writable=writable,
+                sandbox=sandbox,
+                session_id=session_id,
+                role_name=role_name,
+            )
         executables = {"codex": "codex", "antigravity": "agy", "omp": "omp"}
         executable = executables[config["agent"]]
         binary = shutil.which(executable)
@@ -592,6 +699,7 @@ class RoleSession:
             writable=writable,
             sandbox=sandbox,
             session_id=session_id,
+            role_name=role_name,
         )
 
     async def run(self, prompt, schema_file, result_file):
@@ -600,6 +708,8 @@ class RoleSession:
             result = await self._run_codex(prompt, schema_file, result_file)
         elif self._config["agent"] == "omp":
             result = await self._run_omp(prompt, schema_file)
+        elif self._config["agent"] == "antigravity-desktop":
+            result = await self._run_antigravity_desktop(prompt, schema_file)
         else:
             result = await self._run_antigravity(prompt, schema_file)
         if not isinstance(result, dict):
@@ -1012,6 +1122,7 @@ class OrchestratorWorkflow:
                     self._skip_git_check,
                     self._images,
                     writable=role == "worker",
+                    role_name=ROLE_LABELS[role],
                 )
             await self._initial_plan(baseline)
             await self._run_steps()

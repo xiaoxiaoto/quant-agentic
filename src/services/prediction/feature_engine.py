@@ -14,6 +14,7 @@ from src.agents.timesfm import TimesFMAgent
 from src.commons.logging import LogManager
 from src.contracts.domains.feature import FeatureSet, HMMRegimeState
 from src.contracts.domains.quote import QuoteRaw
+from src.contracts.domains.timesfm_multifactor import TimesFMForecastDistribution
 from src.contracts.enums.trading import DataQualityState, HoldingPeriod
 from src.services.market.session_calendar import SessionCalendar
 from src.services.prediction.fusion_factors import FusionFactorBuilder
@@ -55,6 +56,7 @@ class FeatureEngine:
         intl_ref_cny: float | None,
         mid_price: float,
         timesfm_return: float | None,
+        timesfm_dist: TimesFMForecastDistribution | None = None,
     ) -> dict[str, float | None]:
         """使用共享 FusionFactorBuilder 构建与融合实验口径完全一致的因果因子字典。"""
         timestamps = [q.quote_at for q in history_quotes]
@@ -72,6 +74,7 @@ class FeatureEngine:
             intl_ref_cny=intl_ref_cny,
             mid_price=mid_price,
             timesfm_forecast_return=timesfm_return,
+            timesfm_dist=timesfm_dist,
             kronos_stats=None,
             hmm_state=hmm_state,
             hmm_n_states=None,
@@ -212,12 +215,18 @@ class FeatureEngine:
 
         # 新闻风险特征
         active_flags = self._news_engine.get_active_risk_flags(ref_dt)
+        timesfm_dist = (
+            self._timesfm.get_cached_distribution(ref_dt, horizon)
+            if timesfm_return is not None and hasattr(self._timesfm, "get_cached_distribution")
+            else None
+        )
         fusion_factors = self._compute_fusion_factors(
             history_quotes,
             spread_pct=spread_pct,
             intl_ref_cny=intl_ref_cny,
             mid_price=mid,
             timesfm_return=timesfm_return,
+            timesfm_dist=timesfm_dist,
         )
 
         return FeatureSet(
@@ -447,12 +456,18 @@ class IncrementalFeatureStream:
         result: dict[HoldingPeriod, FeatureSet] = {}
         for horizon in horizons:
             tf_ret = self._predict_timesfm(horizon, as_of)
+            tf_dist = (
+                self._engine._timesfm.get_cached_distribution(as_of, horizon)
+                if tf_ret is not None and hasattr(self._engine._timesfm, "get_cached_distribution")
+                else None
+            )
             fusion_factors = self._engine._compute_fusion_factors(
                 self._quotes,
                 spread_pct=spread_pct,
                 intl_ref_cny=intl_ref_cny,
                 mid_price=mid,
                 timesfm_return=tf_ret,
+                timesfm_dist=tf_dist,
             )
             result[horizon] = base.model_copy(
                 update={"timesfm_forecast_return": tf_ret, "fusion_factors": fusion_factors}

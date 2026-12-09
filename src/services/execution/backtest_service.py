@@ -166,6 +166,12 @@ class BacktestService:
         if not isinstance(info, dict):
             return None
         horizons = info.get("horizons")
+        raw_top_cutoff = info.get("calibrated_until")
+        if isinstance(raw_top_cutoff, str) and raw_top_cutoff.strip():
+            try:
+                return cls._to_utc(datetime.fromisoformat(raw_top_cutoff))
+            except ValueError:
+                pass
         if not isinstance(horizons, dict):
             return None
         latest: datetime | None = None

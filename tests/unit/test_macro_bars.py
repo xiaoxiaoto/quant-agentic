@@ -78,3 +78,33 @@ def test_macro_client_local_csv_fallback(tmp_path: Path) -> None:
     assert len(rows) == 2
     assert rows[0].close == 7.18
     assert rows[1].close == 7.22
+
+
+def test_macro_client_falls_back_to_fx678_when_primary_fails(tmp_path: Path) -> None:
+    """验证 Frankfurter/FRED 请求失败时自动降级至汇通财经（quote.fx678.com）补齐增量。"""
+    t_nov10 = int(datetime(2026, 11, 9, 16, 0, tzinfo=UTC).timestamp())
+    t_nov11 = int(datetime(2026, 11, 10, 16, 0, tzinfo=UTC).timestamp())
+
+    def _fx678_fallback_transport(request: httpx.Request) -> httpx.Response:
+        if request.url.host in {"api.frankfurter.dev", "fred.stlouisfed.org"}:
+            return httpx.Response(503)
+        if request.url.host == "api-q.fx678img.com":
+            sym = request.url.params.get("symbol")
+            if sym == "USDCNY":
+                return httpx.Response(200, json={"t": [t_nov11, t_nov10], "c": [7.21, 7.19]})
+            if sym == "USD":
+                return httpx.Response(200, json={"t": [t_nov11, t_nov10], "c": [104.8, 104.2]})
+            if sym == "USG10Y":
+                return httpx.Response(200, json={"t": [t_nov11, t_nov10], "c": [4.35, 4.28]})
+        return httpx.Response(404)
+
+    repo = MarketBarRepository(tmp_path / "fx678_macro.sqlite3")
+    with httpx.Client(transport=httpx.MockTransport(_fx678_fallback_transport)) as http:
+        sync = ExternalBarSync(repo, ExternalBarClient(http), macro_client=MacroBarClient(http))
+        reports = sync.run(["macro_daily"], start=date(2026, 11, 10), end=date(2026, 11, 12))
+
+    assert reports[f"macro_daily/{MACRO_USDCNY_PRODUCT}/day"].written["day"] == 2
+    assert reports[f"macro_daily/{MACRO_DXY_PRODUCT}/day"].written["day"] == 2
+    assert reports[f"macro_daily/{MACRO_US10Y_PRODUCT}/day"].written["day"] == 2
+    assert repo.query_klines(MACRO_DXY_PRODUCT, "day", source="macro_daily")[-1].close_price == 104.8
+    assert repo.query_klines(MACRO_US10Y_PRODUCT, "day", source="macro_daily")[-1].close_price == 4.35

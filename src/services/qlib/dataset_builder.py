@@ -246,7 +246,12 @@ class QlibDatasetBuilder:
         for bar in bars:
             if not math.isfinite(bar.close_price) or bar.close_price <= 0:
                 continue
-            ts = self._to_utc(bar.available_at) if bar.available_at else self._to_utc(bar.bar_time) + timedelta(days=1)
+            bar_dt = self._to_utc(bar.bar_time)
+            if bar.available_at is not None:
+                avail = self._to_utc(bar.available_at)
+                ts = avail if avail > bar_dt else bar_dt + timedelta(days=1)
+            else:
+                ts = bar_dt + timedelta(days=1)
             by_ts[ts] = bar.close_price
         pairs = sorted(by_ts.items(), key=operator.itemgetter(0))
         return [p[0] for p in pairs], [p[1] for p in pairs]
@@ -375,7 +380,15 @@ class QlibDatasetBuilder:
         for bar in sorted(bars, key=lambda b: self._to_utc(b.bar_time)):
             bar_dt = self._to_utc(bar.bar_time)
             bar_span = self._KLINE_INTERVAL_DELTAS.get(bar.interval, timedelta(hours=1 if freq == "1h" else 24))
-            bar_end_dt = self._to_utc(bar.available_at) if bar.available_at else bar_dt + bar_span
+            if bar.available_at is not None:
+                avail = self._to_utc(bar.available_at)
+                bar_end_dt = (
+                    max(avail, bar_dt + bar_span)
+                    if bar_span < timedelta(days=1)
+                    else (avail if avail > bar_dt else bar_dt + bar_span)
+                )
+            else:
+                bar_end_dt = bar_dt + bar_span
             # 排除尚未收盘的当期不完整 K 线，并按柱结束时刻查询收盘基差参考价
             if bar_end_dt > now_utc:
                 continue

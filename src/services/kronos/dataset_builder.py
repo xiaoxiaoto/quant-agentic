@@ -275,12 +275,24 @@ class KronosDatasetBuilder:
         deduped = self._dedupe_bars(bars)
         if as_of is not None:
             cutoff = self._to_utc(as_of)
-            deduped = [
-                bar
-                for bar in deduped
-                if self._to_utc(bar.bar_time) <= cutoff
-                and (bar.available_at is None or self._to_utc(bar.available_at) <= cutoff)
-            ]
+            bar_duration = timedelta(minutes=self._FREQ_MINUTES[freq])
+            filtered: list[KLineBar] = []
+            for bar in deduped:
+                bar_dt = self._to_utc(bar.bar_time)
+                if bar_dt > cutoff:
+                    continue
+                if bar.available_at is not None:
+                    avail = self._to_utc(bar.available_at)
+                    effective_avail = (
+                        max(avail, bar_dt + bar_duration)
+                        if bar_duration < timedelta(days=1)
+                        else (avail if avail > bar_dt else bar_dt + bar_duration)
+                    )
+                else:
+                    effective_avail = bar_dt + bar_duration
+                if effective_avail <= cutoff:
+                    filtered.append(bar)
+            deduped = filtered
         if limit is not None:
             return deduped[-limit:]
         return deduped

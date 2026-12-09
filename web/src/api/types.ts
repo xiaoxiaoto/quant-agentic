@@ -260,6 +260,59 @@ export interface ExperimentRunEntry {
   created_at: string;
 }
 
+export type TrainingJobEntry = GoldUnifiedTrainingJob;
+
+export type BaseFactorGroup = "tabular_only" | "timesfm_only" | "kronos_only" | "both_bases";
+
+export type SessionMode = "asia" | "europe" | "us" | "fused";
+
+export type SessionFactorAblation =
+  | "baseline"
+  | "session_tags"
+  | "asia_factors"
+  | "europe_factors"
+  | "us_factors"
+  | "session_stats"
+  | "cross_session_factors"
+  | "drop_asia"
+  | "drop_europe"
+  | "drop_us";
+
+export type IntradayExecutionMode = "proxy_v0" | "bank_quote_v1";
+
+export interface SessionDiagnosticsRow {
+  bucket: string;
+  sample_count: number;
+  decision_count: number;
+  tradable_bar_count: number;
+  tradable_coverage: number;
+  bank_quote_bar_count: number;
+  bank_quote_coverage: number;
+  execution_verified: boolean;
+  avg_spread_pct: number;
+  avg_slippage_bps: number;
+  overnight_gap_count: number;
+  avg_abs_overnight_gap_pct: number;
+  max_abs_overnight_gap_pct: number;
+  observed_bid_ask_bar_count: number;
+  observed_bid_ask_coverage: number;
+  observed_bid_ask_spread_pct?: number | null;
+}
+
+export interface SessionModeDiagnostics {
+  session_mode: SessionMode;
+  session_ablation: SessionFactorAblation;
+  total_bars: number;
+  unique_decision_timestamps: number;
+  duplicate_overlap_timestamps_removed: number;
+  allowed_entry_timestamps: number;
+  execution_verified: boolean;
+  unverified_sessions: string[];
+  by_session: SessionDiagnosticsRow[];
+  observed_bid_ask_spread_pct?: number | null;
+  observed_bid_ask_coverage: number;
+}
+
 export interface FullPipelineExperimentRequest {
   evaluation_mode?: "registered" | "research";
   instrument_id: string;
@@ -271,19 +324,53 @@ export interface FullPipelineExperimentRequest {
   spread_pct?: number;
   enable_hmm?: boolean;
   hmm_n_states?: number;
+  enable_base_models?: boolean;
+  base_factor_group?: BaseFactorGroup;
+  frozen_timesfm_model_id?: string | null;
+  frozen_kronos_model_id?: string | null;
+  require_interval_training_evidence?: boolean;
+  replay_fold_index?: number | null;
+  frozen_fit_end?: number | null;
+  frozen_test_start?: number | null;
+  frozen_test_end?: number | null;
+  kronos_sample_count?: number;
+  base_factor_stride?: number;
   group_dropout_rate?: number;
   num_boost_round?: number;
   learning_rate?: number;
+  training_lookback_bars?: number | null;
+  training_half_life_samples?: number | null;
+  calibration_recent_samples?: number | null;
+  training_cutoff_at?: string | null;
   lambda_downside?: number;
   lambda_uncertainty?: number;
   entry_threshold?: number;
   exit_threshold?: number;
   hmm_switch_prob_threshold?: number;
   hmm_entry_penalty?: number;
+  vol_adaptive_threshold_scale?: number;
+  trailing_stop_vol_mult?: number;
+  take_profit_vol_mult?: number;
+  trailing_stop_vol_scale?: "bar" | "daily_atr";
+  regime_drawdown_gate_pct?: number;
   max_gold_exposure_pct?: number;
   proposed_position_pct?: number;
   other_instruments_exposure_cny?: number;
   cooldown_seconds?: number;
+  max_holding_days?: number | null;
+  intraday_mode?: boolean;
+  session_mode?: SessionMode | null;
+  session_ablation?: SessionFactorAblation | null;
+  include_basis_factors?: boolean;
+  execution_mode?: IntradayExecutionMode;
+  execution_delay_seconds?: number;
+  no_new_entry_before_close_minutes?: number;
+  force_exit_before_close_minutes?: number;
+  max_holding_minutes?: number | null;
+  quote_product_code?: string | null;
+  quote_source_id?: string | null;
+  max_quote_age_seconds?: number;
+  is_programmatic_execution?: boolean;
   seed?: number;
   preset_run_id?: string | null;
   auto_promote?: boolean;
@@ -307,6 +394,16 @@ export interface AblationMetricRow {
   trade_count: number;
   fee_drag_pct: number;
   blocked_by_state_or_risk: number;
+  realized_net_pnl_cny?: number | null;
+  fee_cost_cny?: number | null;
+  slippage_cost_cny?: number | null;
+  turnover_ratio?: number | null;
+  rejected_orders?: number;
+  exit_failures?: number;
+  open_positions_at_boundary?: number;
+  active_trade_days?: number;
+  daily_sharpe_ratio?: number | null;
+  execution_accepted?: boolean;
 }
 
 export interface FullPipelineExperimentReport {
@@ -334,6 +431,9 @@ export interface FullPipelineExperimentReport {
   promoted: boolean;
   factor_coverage?: Record<string, number>;
   effective_request?: FullPipelineExperimentRequest | null;
+  session_mode?: SessionMode | null;
+  session_ablation?: SessionFactorAblation | null;
+  session_diagnostics?: SessionModeDiagnostics | null;
   stages: PipelineStageSummary[];
   ablations: AblationMetricRow[];
   executed_at: string;
@@ -681,8 +781,8 @@ export interface LightGBMBacktestRequest {
   trade_grams?: number;
   dca_step_interval?: number;
   model_dir?: string;
-  edge_threshold?: number;
-  use_lcb_gate?: boolean;
+  edge_threshold?: number | null;
+  use_lcb_gate?: boolean | null;
   apply_news_risk?: boolean;
 }
 

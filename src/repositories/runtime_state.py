@@ -11,7 +11,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from pydantic import ValidationError
-from sqlalchemy import Text, column, delete, desc, func, inspect, select, table, text
+from sqlalchemy import Text, column, delete, desc, func, inspect, or_, select, table, text
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
@@ -267,6 +267,12 @@ class RuntimeStateRepository:
         with SQLiteDatabase.write_session(self._engine) as session:
             self._upsert_order_in_session(session, order, scope=scope)
 
+    def upsert_order_and_alert(self, order: OrderEvent, alert: AlertPayload, *, scope: str = "live") -> None:
+        """在同一 SQLite 写事务中原子写入成交订单并推进提醒状态，避免出现半提交不一致。"""
+        with SQLiteDatabase.write_session(self._engine) as session:
+            self._upsert_order_in_session(session, order, scope=scope)
+            self._upsert_alert_in_session(session, alert)
+
     def save_orders(self, orders: list[OrderEvent], *, scope: str = "live") -> None:
         """批量增量持久化影子账本成交订单列表。"""
         with SQLiteDatabase.write_session(self._engine) as session:
@@ -424,11 +430,26 @@ class RuntimeStateRepository:
             kill_switch = bool(existing.kill_switch_active) if existing is not None else False
             self._save_control_in_session(session, risk_state, kill_switch, signal_at, scope=target_scope)
 
-    def load_news_events(self, *, limit: int | None = None, published_since: datetime | None = None) -> list[NewsEvent]:
-        """读取持久化的新闻风控事件，可按时间或条数限制范围。"""
+    def load_news_events(
+        self,
+        *,
+        limit: int | None = None,
+        published_since: datetime | None = None,
+        available_before: datetime | None = None,
+    ) -> list[NewsEvent]:
+        """读取持久化的新闻风控事件，可按发布下界、PIT 可用上界或条数限制范围。"""
         stmt = select(NewsEventRecord.raw_json)
         if published_since is not None:
             stmt = stmt.where(NewsEventRecord.published_at >= self._format_utc(published_since))
+        if available_before is not None:
+            cutoff_iso = self._format_utc(available_before)
+            stmt = stmt.where(
+                NewsEventRecord.published_at <= cutoff_iso,
+                or_(
+                    NewsEventRecord.available_at.is_(None),
+                    NewsEventRecord.available_at <= cutoff_iso,
+                ),
+            )
         if limit is not None:
             stmt = stmt.order_by(NewsEventRecord.published_at.desc()).limit(limit)
         else:

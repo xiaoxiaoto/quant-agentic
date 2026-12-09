@@ -224,6 +224,14 @@ class GoldUnifiedEvaluator:
     ) -> Stage4EvaluationReport:
         """执行 Stage 4 全量评估并返回是否通过事先锁定的晋升门槛。"""
         cutoff = cls._to_utc(holdout_start_at)
+        raw_cal_cutoff = agent.manifest.split_config.get("cal_cutoff_utc")
+        if isinstance(raw_cal_cutoff, str) and raw_cal_cutoff.strip():
+            cal_cutoff = cls._to_utc(datetime.fromisoformat(raw_cal_cutoff))
+            if cutoff < cal_cutoff:
+                raise ValueError(
+                    f"留出评估起始时间 {cutoff.isoformat()} 早于模型校准截止时刻 "
+                    f"{cal_cutoff.isoformat()}，禁止样本内评估"
+                )
         gate = thresholds or PromotionThresholds()
         pred_fn = cls._make_agent_predictor(agent)
 

@@ -36,18 +36,23 @@ class QuoteRepository:
         *,
         database_path: Path | str | None = None,
         write_jsonl: bool = False,
+        read_only: bool = False,
     ) -> None:
         self._storage_dir = Path(storage_dir)
-        self._write_jsonl = write_jsonl
+        self._write_jsonl = write_jsonl and not read_only
+        self._read_only = read_only
         if self._write_jsonl:
             self._storage_dir.mkdir(parents=True, exist_ok=True)
         self._db_path = (
             Path(database_path) if database_path is not None else self._storage_dir / "quant-agentic.sqlite3"
         )
-        self._engine = SQLiteDatabase.create_engine_for_path(self._db_path)
-        # 已存在的行情表不会由 create_all 补建新索引，此处按需幂等补齐
-        for index in QuantBase.metadata.tables[QuoteRecord.__tablename__].indexes:
-            index.create(self._engine, checkfirst=True)
+        if read_only:
+            self._engine = SQLiteDatabase.create_readonly_engine_for_path(self._db_path)
+        else:
+            self._engine = SQLiteDatabase.create_engine_for_path(self._db_path)
+            # 已存在的行情表不会由 create_all 补建新索引，此处按需幂等补齐
+            for index in QuantBase.metadata.tables[QuoteRecord.__tablename__].indexes:
+                index.create(self._engine, checkfirst=True)
         self._write_lock = Lock()
         self._imported_mtimes: dict[Path, float] = {}
 
@@ -217,9 +222,11 @@ class QuoteRepository:
         valid_only: bool = True,
         *,
         exclude_synthetic: bool = False,
+        sync_jsonl: bool = True,
     ) -> list[QuoteRaw]:
-        """检索时间范围内满足 PIT 约束的行情序列。"""
-        self._sync_jsonl_files()
+        """检索时间范围内满足 PIT 约束的行情序列（只读预检可关闭 sync_jsonl 避免写入副作用）。"""
+        if sync_jsonl and not self._read_only:
+            self._sync_jsonl_files()
         start_str = self._format_utc(start_time)
         end_str = self._format_utc(end_time)
         effective_as_of_str = self._format_utc(as_of or end_time)
@@ -242,6 +249,27 @@ class QuoteRepository:
         with Session(self._engine) as session:
             rows = session.execute(stmt).scalars().all()
         return [self._normalize_quote_tz(QuoteRaw.model_validate_json(raw)) for raw in rows]
+
+    def query_frozen_pit_series(
+        self,
+        start_time: datetime,
+        end_time: datetime,
+        as_of: datetime | None = None,
+        product_code: str = "GOLD_ACCUMULATION",
+        valid_only: bool = True,
+        *,
+        exclude_synthetic: bool = True,
+    ) -> list[QuoteRaw]:
+        """对已冻结 SQLite 报价库执行纯只读 PIT 查询，不触发 JSONL 同步写入。"""
+        return self.query_pit_series(
+            start_time=start_time,
+            end_time=end_time,
+            as_of=as_of,
+            product_code=product_code,
+            valid_only=valid_only,
+            exclude_synthetic=exclude_synthetic,
+            sync_jsonl=False,
+        )
 
     def iter_replay(
         self,

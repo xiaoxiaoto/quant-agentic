@@ -120,7 +120,7 @@ class GoldUnifiedPipelineService:
         if self._market_bars is None:
             raise RuntimeError("未配置行情仓储或自定义训练执行器，无法消费队列任务")
         cutoff = job.created_at
-        bars = self._market_bars.query_klines_as_of(
+        bars, input_version = self._market_bars.query_klines_as_of_with_version(
             "WG-XAUUSD",
             "day",
             as_of_cutoff=cutoff,
@@ -145,7 +145,7 @@ class GoldUnifiedPipelineService:
             as_of_cutoff=cutoff,
             snapshot_id=request.snapshot_id,
             min_clean_bars=20,
-        )
+        ).model_copy(update={"input_data_version": input_version})
         return self.run_training_job(
             job.job_id,
             request=request,
@@ -189,12 +189,53 @@ class GoldUnifiedPipelineService:
         """由消费者锁持有者调用，回收遗留 running 任务并仅清理具备归属证据且未登记的孤立目录。"""
         recovered = self._repo.recover_stale_running_job_entries(current_pid=current_pid)
         for entry in recovered:
+            if entry.job_type != "gold_unified_train":
+                continue
             version_id = self.derive_version_id(entry.job_id)
             version_dir = self._version_root_dir / version_id
             if version_dir.exists() and self._has_persisted_dir_ownership(entry, version_dir):
                 self._cleanup_unregistered_version_dir(entry.job_id)
         self._needs_recovery = False
         return len(recovered)
+
+    def execute_tracked_job[T](
+        self,
+        *,
+        job_type: str,
+        request_json: str,
+        action: Callable[[], T],
+        result_serializer: Callable[[T], str] | None = None,
+    ) -> T:
+        """在统一持久化训练任务表与单并发配额下执行长任务，记录运行态与终态并支持崩溃恢复。"""
+        job_id = f"job_{datetime.now(UTC):%Y%m%d%H%M%S}_{uuid.uuid4().hex[:6]}"
+        self._repo.create_job_if_idle(
+            job_id=job_id,
+            job_type=job_type,
+            request_json=request_json,
+        )
+        claimed = self._repo.claim_job_for_execution(job_id, pid=os.getpid())
+        try:
+            result = action()
+        except Exception as exc:
+            self._finalize_job_failure(
+                job_id,
+                error=str(exc),
+                expected_pid=claimed.pid,
+                expected_updated_at=claimed.updated_at,
+            )
+            raise
+        serialized: str | None = None
+        if result_serializer is not None:
+            serialized = result_serializer(result)
+        elif hasattr(result, "model_dump_json"):
+            serialized = str(result.model_dump_json())  # type: ignore[attr-defined]
+        self._repo.update_job(
+            job_id,
+            status="succeeded",
+            progress=1.0,
+            result_json=serialized,
+        )
+        return result
 
     def submit_training_job(self, request: GoldUnifiedTrainRequest) -> TrainingJobEntry:
         """提交单并发研究训练任务；原子检查 queued/running 状态防止并行堆积与 OOM。"""

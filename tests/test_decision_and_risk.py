@@ -34,7 +34,7 @@ def test_decision_data_quality_invalid_abstains() -> None:
 
 def test_decision_event_lock_abstains() -> None:
     news_eng = NewsRiskEngine()
-    now_dt = datetime.now(UTC)
+    now_dt = datetime(2026, 3, 3, 10, 0, tzinfo=UTC)
     news_eng.register_macro_event(
         MacroCalendarEvent(
             event_id="fomc_1",
@@ -59,6 +59,51 @@ def test_decision_event_lock_abstains() -> None:
     dec = engine.evaluate_decision(good_quote, {}, snap)
     assert dec.action == DecisionAction.ABSTAIN
     assert "EVENT_LOCK" in dec.risk_flags
+
+
+def test_net_return_policy_uses_long_horizon_and_risk_adjusted_entry() -> None:
+    trade_time = datetime(2026, 3, 3, 10, tzinfo=UTC)
+    quote = QuoteRaw(
+        quote_id="q_multi_window",
+        source_id="src",
+        bid_price=600.0,
+        ask_price=600.5,
+        quote_at=trade_time,
+        received_at=trade_time,
+        is_tradable=True,
+    )
+    predictions = {
+        horizon: ModelPrediction(
+            horizon=horizon,
+            expected_net_return=expected,
+            net_return_lcb=lcb,
+            uncertainty=uncertainty,
+            win_probability=0.6,
+        )
+        for horizon, expected, lcb, uncertainty in (
+            (HoldingPeriod.W1, 0.004, 0.003, 0.003),
+            (HoldingPeriod.W2, 0.012, 0.002, 0.008),
+            (HoldingPeriod.M1, 0.020, -0.015, 0.020),
+        )
+    }
+    account = AccountSnapshot(cash_available=50_000.0)
+    engine = DecisionEngine(
+        edge_threshold=0.0035, use_lcb_gate=False, fusion_risk_weights=(0.5, 0.5), allow_position_additions=False
+    )
+    decision = engine.evaluate_decision(quote, predictions, account)
+    assert decision.horizon_primary == HoldingPeriod.W2
+    assert decision.action == DecisionAction.HOLD
+
+    derived = engine.for_backtest(edge_threshold=0.0025)
+    decision = derived.evaluate_decision(quote, predictions, account)
+    assert decision.horizon_primary == HoldingPeriod.W2
+    assert decision.action == DecisionAction.BUY
+    assert "EDGE_EXCEEDS_THRESHOLD_RISK_ADJUSTED_0.0030" in decision.reason_codes
+
+    invested = AccountSnapshot(cash_available=50_000.0, gold_total_g=2.0, gold_available_g=2.0)
+    decision = derived.evaluate_decision(quote, predictions, invested)
+    assert decision.action == DecisionAction.HOLD
+    assert "POSITION_ADDITIONS_DISABLED" in decision.reason_codes
 
 
 def test_decision_buy_and_sell_signals() -> None:

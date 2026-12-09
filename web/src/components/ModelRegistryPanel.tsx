@@ -2,15 +2,20 @@ import { ArrowUpCircle, Database, FlaskConical, Play, RefreshCw, RotateCcw, Shie
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
 import type {
+  BaseFactorGroup,
   ExperimentRunEntry,
   FullPipelineDefaultsResponse,
   FullPipelineExperimentReport,
   FullPipelineExperimentRequest,
   HoldingPeriod,
+  IntradayExecutionMode,
   ModelFamily,
   ModelRegistryEntry,
   ModelStage,
   ModelStatusResponse,
+  SessionFactorAblation,
+  SessionMode,
+  TrainingJobEntry,
 } from "../api/types";
 import { formatBeijingTime } from "../quotes";
 import { parseZonedTimestamp, ZONED_TIMESTAMP_EXAMPLE } from "./researchParameters";
@@ -32,6 +37,55 @@ const HORIZON_OPTIONS_BY_INTERVAL: Record<"day" | "m60" | "m15", HoldingPeriod[]
   day: ["1d", "3d", "1w", "2w", "1m"],
   m60: ["1h", "4h", "1d", "3d", "1w"],
   m15: ["1h", "4h", "1d", "3d", "1w"],
+};
+
+const BASE_FACTOR_GROUP_OPTIONS: { value: BaseFactorGroup; label: string }[] = [
+  { value: "both_bases", label: "双底座融合（TimesFM + Kronos）" },
+  { value: "timesfm_only", label: "仅 TimesFM 底座" },
+  { value: "kronos_only", label: "仅 Kronos 底座" },
+  { value: "tabular_only", label: "纯表格基线（关闭底座）" },
+];
+
+const SESSION_MODE_OPTIONS: { value: "" | SessionMode; label: string }[] = [
+  { value: "", label: "留空（历史兼容口径）" },
+  { value: "asia", label: "亚盘 (asia)" },
+  { value: "europe", label: "欧盘 (europe)" },
+  { value: "us", label: "美盘 (us)" },
+  { value: "fused", label: "三盘融合 (fused)" },
+];
+
+const SESSION_ABLATION_OPTIONS: { value: "" | SessionFactorAblation; label: string }[] = [
+  { value: "", label: "按盘型自动匹配" },
+  { value: "baseline", label: "原基线（不含盘段因子）" },
+  { value: "session_tags", label: "仅含盘段标记" },
+  { value: "asia_factors", label: "含亚盘时段因子" },
+  { value: "europe_factors", label: "含欧盘时段因子" },
+  { value: "us_factors", label: "含美盘时段因子" },
+  { value: "session_stats", label: "含全盘段统计因子" },
+  { value: "cross_session_factors", label: "含跨盘与完整盘段因子" },
+  { value: "drop_asia", label: "融合模式剔除亚盘因子" },
+  { value: "drop_europe", label: "融合模式剔除欧盘因子" },
+  { value: "drop_us", label: "融合模式剔除美盘因子" },
+];
+
+const EXECUTION_MODE_OPTIONS: { value: IntradayExecutionMode; label: string }[] = [
+  { value: "proxy_v0", label: "proxy_v0（代理价研究回放）" },
+  { value: "bank_quote_v1", label: "bank_quote_v1（银行双边报价复验）" },
+];
+
+const SESSION_BUCKET_LABELS: Record<string, string> = {
+  asia: "亚盘",
+  europe: "欧盘",
+  us: "美盘",
+  eu_us_overlap: "欧美重叠",
+  off_session: "休市外",
+};
+
+const JOB_STATUS_STYLE: Record<string, string> = {
+  queued: "border-white/15 bg-white/5 text-slate-300",
+  running: "border-sky-400/35 bg-sky-400/12 text-sky-200",
+  succeeded: "border-emerald-400/35 bg-emerald-400/12 text-emerald-200",
+  failed: "border-rose-400/35 bg-rose-400/12 text-rose-200",
 };
 
 const EXPERIMENT_NUMBERS = [
@@ -59,6 +113,10 @@ const EXPERIMENT_NUMBERS = [
       { key: "lambda_uncertainty", label: "不确定性惩罚系数", min: 0, max: 10 },
       { key: "entry_threshold", label: "开仓阈值", min: -0.1, max: 0.2 },
       { key: "exit_threshold", label: "退出阈值", min: -0.2, max: 0.05 },
+      { key: "vol_adaptive_threshold_scale", label: "波动率自适应阈值缩放", min: 0, max: 5 },
+      { key: "trailing_stop_vol_mult", label: "动态追踪止损倍数", min: 0, max: 20 },
+      { key: "take_profit_vol_mult", label: "动态止盈倍数", min: 0, max: 30 },
+      { key: "regime_drawdown_gate_pct", label: "滚动回撤门控阈值", min: 0, max: 0.5 },
       { key: "cooldown_seconds", label: "冷却时长（秒）", ariaLabel: "冷却时长", min: 0, max: 31536000 },
     ],
   },
@@ -91,23 +149,38 @@ function buildFallbackDefaults(
     kline_interval: interval,
     kline_source: null,
     as_of: null,
-    horizons: interval === "day" ? ["1d", "1w"] : ["4h", "1d"],
+    horizons: interval === "day" ? ["3d"] : ["4h", "1d"],
     spread_pct: 0.002,
     enable_hmm: true,
     hmm_n_states: 3,
+    enable_base_models: true,
+    base_factor_group: "both_bases",
+    kronos_sample_count: 8,
+    base_factor_stride: 1,
     group_dropout_rate: 0.15,
     num_boost_round: 80,
     learning_rate: 0.03,
-    lambda_downside: 0.5,
-    lambda_uncertainty: 0.5,
+    lambda_downside: 0.0,
+    lambda_uncertainty: 0.0,
     entry_threshold: 0.0,
-    exit_threshold: -0.0025,
+    exit_threshold: -0.004,
     hmm_switch_prob_threshold: 0.35,
-    hmm_entry_penalty: 0.002,
+    hmm_entry_penalty: 0.0,
+    vol_adaptive_threshold_scale: 0.0,
+    trailing_stop_vol_mult: 0.0,
+    take_profit_vol_mult: 0.0,
+    trailing_stop_vol_scale: "bar",
+    regime_drawdown_gate_pct: 0.0,
     max_gold_exposure_pct: 0.6,
     proposed_position_pct: 0.5,
     other_instruments_exposure_cny: 0.0,
     cooldown_seconds: 86400,
+    max_holding_days: null,
+    intraday_mode: false,
+    session_mode: null,
+    session_ablation: null,
+    include_basis_factors: true,
+    execution_mode: "proxy_v0",
     seed: 42,
     preset_run_id: null,
     auto_promote: false,
@@ -155,6 +228,7 @@ export function ModelRegistryPanel({ onNotify, view = "all" }: ModelRegistryPane
   const [status, setStatus] = useState<ModelStatusResponse | null>(null);
   const [entries, setEntries] = useState<ModelRegistryEntry[]>([]);
   const [experiments, setExperiments] = useState<ExperimentRunEntry[]>([]);
+  const [trainingJobs, setTrainingJobs] = useState<TrainingJobEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -191,7 +265,7 @@ export function ModelRegistryPanel({ onNotify, view = "all" }: ModelRegistryPane
     setLoading(true);
     setLoadError(null);
     try {
-      const [modelStatus, registryList, expList] = await Promise.all([
+      const [modelStatus, registryList, expList, jobsList] = await Promise.all([
         api.getModelStatus(signal),
         api.listModelRegistry(
           {
@@ -209,11 +283,13 @@ export function ModelRegistryPanel({ onNotify, view = "all" }: ModelRegistryPane
           },
           signal,
         ),
+        api.listTrainingJobs(20, signal).catch(() => []),
       ]);
       if (signal?.aborted) return;
       setStatus(modelStatus);
       setEntries(registryList);
       setExperiments(expList);
+      setTrainingJobs(Array.isArray(jobsList) ? jobsList : []);
     } catch (err) {
       if (signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) return;
       setLoadError(err instanceof Error ? err.message : "读取 SQLite 模型注册表失败");
@@ -345,10 +421,38 @@ export function ModelRegistryPanel({ onNotify, view = "all" }: ModelRegistryPane
       kline_source: expForm.kline_source?.trim() || null,
       as_of: expForm.as_of?.trim() || null,
       preset_run_id: expForm.preset_run_id?.trim() || null,
-      auto_promote: expForm.evaluation_mode === "research" ? false : Boolean(expForm.auto_promote),
+      session_mode: expForm.session_mode || null,
+      session_ablation: expForm.session_ablation || null,
+      max_holding_days:
+        expForm.max_holding_days === null || expForm.max_holding_days === undefined || Number.isNaN(expForm.max_holding_days)
+          ? null
+          : expForm.max_holding_days,
+      auto_promote: expForm.evaluation_mode === "research" || expForm.intraday_mode ? false : Boolean(expForm.auto_promote),
     };
     if (payload.evaluation_mode === "research" && (!payload.kline_source || !payload.as_of)) {
       onNotify("error", "严格研究模式需要单一 K 线来源和带时区的快照截止时间。");
+      return;
+    }
+    if (payload.intraday_mode) {
+      if (payload.evaluation_mode !== "research") {
+        onNotify("error", "日内研究模式仅支持严格研究复盘（research）。");
+        return;
+      }
+      if (payload.kline_interval === "day") {
+        onNotify("error", "日内研究模式仅支持分钟级周期（m15 或 m60）。");
+        return;
+      }
+      if (payload.horizons.some((h) => h !== "1h" && h !== "4h")) {
+        onNotify("error", "日内研究模式仅允许 1h / 4h 持有期。");
+        return;
+      }
+    }
+    if (
+      payload.max_holding_days !== null &&
+      payload.max_holding_days !== undefined &&
+      (!Number.isInteger(payload.max_holding_days) || payload.max_holding_days < 1 || payload.max_holding_days > 365)
+    ) {
+      onNotify("error", "最长持仓自然日须为 1 至 365 的整数。");
       return;
     }
     if (payload.as_of && parseZonedTimestamp(payload.as_of) === null) {
@@ -584,6 +688,117 @@ export function ModelRegistryPanel({ onNotify, view = "all" }: ModelRegistryPane
                 />
                 启用因果 HMM 体制
               </label>
+              <div className="grid gap-2.5 sm:grid-cols-2">
+                <label className="inline-flex items-center gap-1.5 text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={expForm.enable_base_models ?? true}
+                    onChange={(e) => setExpForm((prev) => ({ ...prev, enable_base_models: e.target.checked }))}
+                  />
+                  启用通用底座因子（TimesFM / Kronos LoRA）
+                </label>
+                <label className="research-field">
+                  底座因子消融组
+                  <select
+                    className="field"
+                    disabled={expForm.enable_base_models === false}
+                    value={expForm.base_factor_group ?? "both_bases"}
+                    onChange={(e) =>
+                      setExpForm((prev) => ({ ...prev, base_factor_group: e.target.value as BaseFactorGroup }))
+                    }
+                  >
+                    {BASE_FACTOR_GROUP_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="research-field">
+                  盘型模式
+                  <select
+                    className="field"
+                    value={expForm.session_mode ?? ""}
+                    onChange={(e) =>
+                      setExpForm((prev) => ({
+                        ...prev,
+                        session_mode: (e.target.value || null) as SessionMode | null,
+                      }))
+                    }
+                  >
+                    {SESSION_MODE_OPTIONS.map((opt) => (
+                      <option key={opt.value || "default"} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="research-field">
+                  盘段因子消融
+                  <select
+                    className="field"
+                    value={expForm.session_ablation ?? ""}
+                    onChange={(e) =>
+                      setExpForm((prev) => ({
+                        ...prev,
+                        session_ablation: (e.target.value || null) as SessionFactorAblation | null,
+                      }))
+                    }
+                  >
+                    {SESSION_ABLATION_OPTIONS.map((opt) => (
+                      <option key={opt.value || "auto"} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="inline-flex items-center gap-1.5 text-slate-300">
+                  <input
+                    type="checkbox"
+                    disabled={!expForm.session_mode}
+                    checked={expForm.include_basis_factors ?? true}
+                    onChange={(e) => setExpForm((prev) => ({ ...prev, include_basis_factors: e.target.checked }))}
+                  />
+                  包含境内外基差因子
+                </label>
+                <label className="inline-flex items-center gap-1.5 text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(expForm.intraday_mode)}
+                    onChange={(e) => {
+                      const intraday = e.target.checked;
+                      setExpForm((prev) => ({
+                        ...prev,
+                        intraday_mode: intraday,
+                        evaluation_mode: intraday ? "research" : prev.evaluation_mode,
+                        auto_promote: intraday ? false : prev.auto_promote,
+                      }));
+                    }}
+                  />
+                  启用日内同日平仓研究模式（仅 m15/m60 + 1h/4h）
+                </label>
+                {expForm.intraday_mode && (
+                  <label className="research-field">
+                    日内执行回放模式
+                    <select
+                      className="field"
+                      value={expForm.execution_mode ?? "proxy_v0"}
+                      onChange={(e) =>
+                        setExpForm((prev) => ({
+                          ...prev,
+                          execution_mode: e.target.value as IntradayExecutionMode,
+                        }))
+                      }
+                    >
+                      {EXECUTION_MODE_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+              </div>
             </fieldset>}
             {showReport && <fieldset>
               <legend className="mb-2 text-slate-400">运行与验收</legend>
@@ -664,6 +879,46 @@ export function ModelRegistryPanel({ onNotify, view = "all" }: ModelRegistryPane
               固定随机种子
               <input className="field" type="number" value={42} readOnly />
             </label>}
+            {(view === "all" || view === "decision") && (
+              <fieldset className="grid gap-2.5 sm:grid-cols-2">
+                <legend className="mb-2 text-slate-400">动态风控与持仓上限</legend>
+                <label className="research-field">
+                  止损止盈波动率尺度
+                  <select
+                    className="field"
+                    value={expForm.trailing_stop_vol_scale ?? "bar"}
+                    onChange={(e) =>
+                      setExpForm((prev) => ({
+                        ...prev,
+                        trailing_stop_vol_scale: e.target.value as "bar" | "daily_atr",
+                      }))
+                    }
+                  >
+                    <option value="bar">bar（柱级波幅）</option>
+                    <option value="daily_atr">daily_atr（因果日级 ATR）</option>
+                  </select>
+                </label>
+                <label className="research-field">
+                  最长持仓自然日（留空不限）
+                  <input
+                    className="field"
+                    type="number"
+                    min={1}
+                    max={365}
+                    step={1}
+                    placeholder="留空不限"
+                    value={expForm.max_holding_days ?? ""}
+                    onChange={(event) => {
+                      const raw = event.target.value.trim();
+                      setExpForm((previous) => ({
+                        ...previous,
+                        max_holding_days: raw === "" ? null : Number(raw),
+                      }));
+                    }}
+                  />
+                </label>
+              </fieldset>
+            )}
           </div>
           <div className="mt-4">
               <button
@@ -705,6 +960,8 @@ export function ModelRegistryPanel({ onNotify, view = "all" }: ModelRegistryPane
                   {pipelineReport.kline_source ? ` · 来源 ${pipelineReport.kline_source}` : ""}
                   {pipelineReport.as_of ? ` · 截止 ${pipelineReport.as_of}` : ""}
                   {pipelineReport.data_hash ? ` · 行情哈希 ${pipelineReport.data_hash.slice(0, 12)}` : ""}
+                  {pipelineReport.session_mode ? ` · 盘型 ${pipelineReport.session_mode}` : ""}
+                  {pipelineReport.session_ablation ? ` (${pipelineReport.session_ablation})` : ""}
                 </div>
                 {pipelineReport.preset_verification_status === "invalidated" && (
                   <span className="rounded border border-rose-400/35 bg-rose-400/12 px-2 py-0.5 text-[10px] text-rose-200">
@@ -807,13 +1064,103 @@ export function ModelRegistryPanel({ onNotify, view = "all" }: ModelRegistryPane
                         {(row.win_rate * 100).toFixed(0)}% / {row.trade_count}
                       </td>
                       <td className="py-2 text-right font-mono tabular-nums text-slate-400">
-                        {row.fee_drag_pct.toFixed(2)}% / {row.blocked_by_state_or_risk}
+                        <div>
+                          {row.fee_drag_pct.toFixed(2)}% / {row.blocked_by_state_or_risk}
+                        </div>
+                        {(row.realized_net_pnl_cny !== null && row.realized_net_pnl_cny !== undefined) ||
+                        row.execution_accepted === false ? (
+                          <div className="mt-0.5 text-[10px]">
+                            {row.realized_net_pnl_cny !== null && row.realized_net_pnl_cny !== undefined
+                              ? `净利 ¥${row.realized_net_pnl_cny.toFixed(2)}`
+                              : ""}
+                            {row.turnover_ratio !== null && row.turnover_ratio !== undefined
+                              ? ` · 换手 ${row.turnover_ratio.toFixed(2)}x`
+                              : ""}
+                            {row.execution_accepted === false ? (
+                              <span className="ml-1 text-rose-300">未过执行验收</span>
+                            ) : null}
+                          </div>
+                        ) : null}
                       </td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
+
+            {pipelineReport.session_diagnostics && (
+              <div className="space-y-2 rounded border border-white/10 bg-white/3 p-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-medium text-slate-100">
+                    盘型与分盘执行诊断（{pipelineReport.session_diagnostics.session_mode} ·{" "}
+                    {pipelineReport.session_diagnostics.session_ablation}）
+                  </div>
+                  <span
+                    className={`inline-flex rounded border px-2 py-0.5 text-[11px] ${
+                      pipelineReport.session_diagnostics.execution_verified
+                        ? "border-emerald-400/35 bg-emerald-400/12 text-emerald-200"
+                        : "border-amber-300/35 bg-amber-300/12 text-amber-200"
+                    }`}
+                  >
+                    {pipelineReport.session_diagnostics.execution_verified ? "真实银行报价已验证" : "代理研究 / 执行未验证"}
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px] text-slate-400">
+                  <span>唯一决策时点：{pipelineReport.session_diagnostics.unique_decision_timestamps}</span>
+                  <span>重叠去重：{pipelineReport.session_diagnostics.duplicate_overlap_timestamps_removed}</span>
+                  <span>允许入场时点：{pipelineReport.session_diagnostics.allowed_entry_timestamps}</span>
+                  {pipelineReport.session_diagnostics.unverified_sessions.length > 0 && (
+                    <span className="text-amber-200">
+                      未验证盘段：{pipelineReport.session_diagnostics.unverified_sessions.join(", ")}
+                    </span>
+                  )}
+                </div>
+                {pipelineReport.session_diagnostics.by_session.length > 0 && (
+                  <div className="overflow-x-auto">
+                    <table className="w-full min-w-[640px] text-left text-[11px]">
+                      <thead>
+                        <tr className="border-b border-white/10 text-slate-400">
+                          <th className="py-1.5 pr-3 font-medium">分桶</th>
+                          <th className="py-1.5 pr-3 text-right font-medium">样本 / 决策</th>
+                          <th className="py-1.5 pr-3 text-right font-medium">可交易覆盖</th>
+                          <th className="py-1.5 pr-3 text-right font-medium">银行报价覆盖</th>
+                          <th className="py-1.5 pr-3 text-right font-medium">平均点差</th>
+                          <th className="py-1.5 text-right font-medium">验证状态</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/8">
+                        {pipelineReport.session_diagnostics.by_session.map((bucket) => (
+                          <tr key={bucket.bucket}>
+                            <td className="py-1.5 pr-3 text-slate-200">
+                              {SESSION_BUCKET_LABELS[bucket.bucket] ?? bucket.bucket}
+                            </td>
+                            <td className="py-1.5 pr-3 text-right font-mono tabular-nums text-slate-300">
+                              {bucket.sample_count} / {bucket.decision_count}
+                            </td>
+                            <td className="py-1.5 pr-3 text-right font-mono tabular-nums text-slate-300">
+                              {(bucket.tradable_coverage * 100).toFixed(1)}%
+                            </td>
+                            <td className="py-1.5 pr-3 text-right font-mono tabular-nums text-slate-300">
+                              {(bucket.bank_quote_coverage * 100).toFixed(1)}%
+                            </td>
+                            <td className="py-1.5 pr-3 text-right font-mono tabular-nums text-slate-300">
+                              {(bucket.avg_spread_pct * 100).toFixed(3)}%
+                            </td>
+                            <td className="py-1.5 text-right font-mono">
+                              {bucket.execution_verified ? (
+                                <span className="text-emerald-300">已验证</span>
+                              ) : (
+                                <span className="text-amber-200">未验证</span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
       </section>
@@ -997,6 +1344,58 @@ export function ModelRegistryPanel({ onNotify, view = "all" }: ModelRegistryPane
                     </tr>
                   );
                 })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* 全模型统一持久化训练任务（全局单并发） */}
+      <section className="surface p-5 sm:p-6" aria-labelledby="unified-training-jobs-title" hidden={!showRegistry}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 id="unified-training-jobs-title" className="section-heading">
+            全模型训练任务记录（全局单并发）
+          </h2>
+          <span className="font-mono text-[11px] text-slate-400">
+            覆盖 LightGBM / TimesFM / 融合实验 / 黄金联合
+          </span>
+        </div>
+        {trainingJobs.length === 0 ? (
+          <p className="mt-3 border-t border-white/10 pt-3 text-sm text-slate-400">暂无持久化训练任务记录。</p>
+        ) : (
+          <div className="mt-3 overflow-x-auto border-t border-white/10 pt-3">
+            <table className="w-full min-w-[680px] text-left text-xs">
+              <thead>
+                <tr className="border-b border-white/10 text-slate-400">
+                  <th className="py-2 pr-3 font-medium">任务 ID</th>
+                  <th className="py-2 pr-3 font-medium">任务类型</th>
+                  <th className="py-2 pr-3 font-medium">状态</th>
+                  <th className="py-2 pr-3 font-medium">进度</th>
+                  <th className="py-2 pr-3 font-medium">产物目录 / 错误</th>
+                  <th className="py-2 text-right font-medium">更新时间</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-white/8">
+                {trainingJobs.map((job) => (
+                  <tr key={job.job_id}>
+                    <td className="py-2 pr-3 font-mono text-slate-100">{job.job_id}</td>
+                    <td className="py-2 pr-3 font-mono text-slate-300">{job.job_type}</td>
+                    <td className="py-2 pr-3">
+                      <span
+                        className={`inline-flex rounded border px-2 py-0.5 text-[11px] ${JOB_STATUS_STYLE[job.status] ?? JOB_STATUS_STYLE.queued}`}
+                      >
+                        {job.status}
+                      </span>
+                    </td>
+                    <td className="py-2 pr-3 tabular-nums text-slate-300">{Math.round(job.progress * 100)}%</td>
+                    <td className="py-2 pr-3 font-mono text-[11px] text-slate-400">
+                      {job.error ? <span className="text-rose-300">{job.error}</span> : (job.artifact_dir ?? "—")}
+                    </td>
+                    <td className="py-2 text-right tabular-nums text-slate-400">
+                      {formatBeijingTime(job.updated_at)}
+                    </td>
+                  </tr>
+                ))}
               </tbody>
             </table>
           </div>

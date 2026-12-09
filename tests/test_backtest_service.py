@@ -119,9 +119,9 @@ def test_backtest_gating_news_isolation_and_oos_warmup(tmp_path: Path) -> None:
     from src.services.risk.news_risk import NewsRiskEngine
 
     assert QlibTrainRequest().lgb_reg_alpha == 0.0
-    assert QlibTrainRequest().lgb_reg_lambda == 1.0
+    assert QlibTrainRequest().lgb_reg_lambda == 5.0
     assert QlibBacktestRequest().lgb_reg_alpha == 0.0
-    assert QlibBacktestRequest().lgb_reg_lambda == 1.0
+    assert QlibBacktestRequest().lgb_reg_lambda == 5.0
 
     quotes = _make_quotes(12)
     calibrated_until = quotes[4].quote_at
@@ -226,6 +226,33 @@ def test_backtest_gating_news_isolation_and_oos_warmup(tmp_path: Path) -> None:
             product_code="GOLD_ACCUMULATION",
             end_time=calibrated_until,
         )
+
+
+def test_backtest_enforces_fusion_calibration_cutoff(tmp_path: Path) -> None:
+    from src.contracts.domains.feature import FeatureSet, ModelPrediction
+    from src.contracts.enums.trading import HoldingPeriod
+
+    cutoff = datetime(2026, 1, 1, tzinfo=UTC)
+
+    class _FusionModel:
+        def get_model_info(self) -> dict[str, object]:
+            return {"backend": "fusion", "horizons": ["1d", "1w"], "calibrated_until": cutoff.isoformat()}
+
+        def predict(self, features: FeatureSet, horizon: HoldingPeriod) -> ModelPrediction:
+            raise AssertionError("校准截止前不得调用模型推理")
+
+    service = BacktestService(
+        quotes=QuoteRepository(storage_dir=tmp_path),
+        feature_engine=FeatureEngine(),
+        predictor=ModelPredictor(model=_FusionModel()),
+        decision_engine=DecisionEngine(),
+        risk_engine=RiskEngine(),
+        fee_rule=FeeRule(),
+    )
+    with pytest.raises(ValueError, match="样本内回测"):
+        service.run(start_time=cutoff)
+    with pytest.raises(ValueError, match="样本外区间内无有效行情数据"):
+        service.run(end_time=cutoff)
 
 
 def test_warmup_adapter_normalizes_mixed_naive_and_aware_timestamps() -> None:

@@ -31,3 +31,7 @@ class KronosDatasetError(ValueError):
 
 class KronosTrainingError(RuntimeError):
     """Kronos 依赖不可用、模型加载、推理或微调失败时抛出的领域异常。"""
+
+
+class BaseModelUnavailableError(ValueError):
+    """缺少满足时间与 LoRA 约束的通用底座，或底座产物校验失败时抛出的领域异常。"""

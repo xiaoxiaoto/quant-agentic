@@ -266,7 +266,15 @@ class TimesFMDatasetBuilder:
         for bar in sorted(bars, key=lambda b: self._to_utc(b.bar_time)):
             bar_dt = self._to_utc(bar.bar_time)
             span = self._KLINE_DELTAS.get(bar.interval, timedelta(hours=1 if freq == "1h" else 24))
-            end_dt = self._to_utc(bar.available_at) if bar.available_at else bar_dt + span
+            if bar.available_at is not None:
+                avail = self._to_utc(bar.available_at)
+                end_dt = (
+                    max(avail, bar_dt + span)
+                    if span < timedelta(days=1)
+                    else (avail if avail > bar_dt else bar_dt + span)
+                )
+            else:
+                end_dt = bar_dt + span
             if end_dt > now_utc:
                 continue
             close = bar.close_price

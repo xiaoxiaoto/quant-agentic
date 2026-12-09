@@ -37,6 +37,9 @@ kronos = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
+[tool.pyright]
+exclude = ["data", ".venv", "**/__pycache__", "web"]
+
 [dependency-groups]
 dev = [
     "httpx>=0.28.1",

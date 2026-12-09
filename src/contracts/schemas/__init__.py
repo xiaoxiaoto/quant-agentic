@@ -238,3 +238,15 @@ from src.contracts.schemas.trading import (
 from src.contracts.schemas.trading import (
     PaperStepRequest as PaperStepRequest,
 )
+from src.contracts.schemas.universal_base import (
+    BaseFamily as BaseFamily,
+)
+from src.contracts.schemas.universal_base import (
+    BaseInterval as BaseInterval,
+)
+from src.contracts.schemas.universal_base import (
+    UniversalBaseTrainReport as UniversalBaseTrainReport,
+)
+from src.contracts.schemas.universal_base import (
+    UniversalBaseTrainRequest as UniversalBaseTrainRequest,
+)

@@ -76,7 +76,8 @@ class XauusdBarMerge:
     def _can_replace(self, existing: KLineBar | None, source: XauusdOrigin) -> bool:
         if existing is None or existing.origin_source is None:
             return True
-        return self._SOURCE_PRIORITY[source] > self._SOURCE_PRIORITY[existing.origin_source]
+        existing_priority = self._SOURCE_PRIORITY.get(existing.origin_source, -1)  # type: ignore[arg-type]
+        return self._SOURCE_PRIORITY[source] > existing_priority
 
     def _collect_daily_window(
         self,
@@ -262,7 +263,11 @@ class XauusdBarMerge:
 
         bars = (by_date[session] for session in sorted(by_date))
         selected = [
-            bar for bar in bars if (start is None or bar.bar_time >= start) and (end is None or bar.bar_time <= end)
+            bar
+            for bar in bars
+            if (start is None or bar.bar_time >= start)
+            and (end is None or bar.bar_time <= end)
+            and (bar.available_at is None or bar.available_at <= now)
         ]
         return selected if limit is None else selected[-limit:]
 
@@ -281,9 +286,10 @@ class XauusdBarMerge:
         *,
         start_time: datetime | None = None,
         end_time: datetime | None = None,
+        as_of: datetime | None = None,
         limit: int | None = 500,
     ) -> list[KLineBar]:
-        """按周期与时间范围返回合并行情及原始来源。"""
+        """按周期与时间范围返回合并行情及原始来源，支持显式 as_of PIT 截断。"""
         if limit is not None:
             if limit < 0:
                 raise ValueError("limit 不能为负数")
@@ -294,8 +300,9 @@ class XauusdBarMerge:
         if start_utc is not None and end_utc is not None and start_utc > end_utc:
             return []
         now = datetime.now(UTC)
+        cutoff = min(self._to_utc(as_of), now) if as_of is not None else now
         if interval == "day":
-            return self._daily(start_utc, end_utc, limit, now)
+            return self._daily(start_utc, end_utc, limit, cutoff)
         if interval in self._MINUTES:
-            return self._intraday(interval, start_utc, end_utc, limit, now)
+            return self._intraday(interval, start_utc, end_utc, limit, cutoff)
         raise ValueError("XAUUSD 合并行情仅支持 m1、m5、m15、m30、m60、day")

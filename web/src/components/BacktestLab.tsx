@@ -26,14 +26,15 @@ const BACKTEST_NUMBER_FIELDS = [
   { key: "initial_cash", label: "初始资金（元）", value: "100000", step: "any", min: 0 },
   { key: "trade_grams", label: "单笔克重", value: "2", step: "any", min: 0 },
   { key: "dca_step_interval", label: "定投步长", value: "5", step: 1, min: 1 },
-  { key: "edge_threshold", label: "开仓净收益门槛", value: "0.001", step: "any" },
+  { key: "edge_threshold", label: "开仓净收益门槛", value: "", step: "any", placeholder: "留空继承决策引擎策略" },
 ] as const;
 
 const BACKTEST_FLAGS = [
   { key: "allow_cross_source", label: "允许跨标的或跨来源" },
-  { key: "use_lcb_gate", label: "启用收益置信下界闸门" },
   { key: "apply_news_risk", label: "启用实时新闻风控" },
 ] as const;
+
+type LcbGateMode = "inherit" | "enabled" | "disabled";
 
 export function BacktestLab({ busyAction, result, onRunBacktest, view = "all" }: BacktestLabProps) {
   const [fields, setFields] = useState<Record<string, string>>(() => Object.fromEntries([
@@ -42,9 +43,9 @@ export function BacktestLab({ busyAction, result, onRunBacktest, view = "all" }:
   ]));
   const [flags, setFlags] = useState(() => ({
     allow_cross_source: false,
-    use_lcb_gate: true,
     apply_news_risk: false,
   }));
+  const [lcbGateMode, setLcbGateMode] = useState<LcbGateMode>("inherit");
   const [error, setError] = useState<string | null>(null);
   const showForm = view === "all" || view === "parameters";
   const showResult = view === "all" || view === "result";
@@ -167,6 +168,7 @@ export function BacktestLab({ busyAction, result, onRunBacktest, view = "all" }:
       trade_grams: grams,
       dca_step_interval: fields.dca_step_interval === "" ? undefined : Number(fields.dca_step_interval),
       edge_threshold: fields.edge_threshold === "" ? undefined : Number(fields.edge_threshold),
+      use_lcb_gate: lcbGateMode === "inherit" ? undefined : lcbGateMode === "enabled",
       ...flags,
     });
   };
@@ -194,11 +196,24 @@ export function BacktestLab({ busyAction, result, onRunBacktest, view = "all" }:
                 type="number"
                 step={step}
                 min={"min" in constraints ? constraints.min : undefined}
+                placeholder={"placeholder" in constraints ? constraints.placeholder : undefined}
                 value={fields[key]}
                 onChange={(event) => setFields({ ...fields, [key]: event.target.value })}
               />
             </label>
           ))}
+          <label className="research-field">
+            收益置信下界闸门（LCB）
+            <select
+              className="field"
+              value={lcbGateMode}
+              onChange={(event) => setLcbGateMode(event.target.value as LcbGateMode)}
+            >
+              <option value="inherit">继承决策引擎策略（默认）</option>
+              <option value="enabled">强制启用</option>
+              <option value="disabled">强制关闭</option>
+            </select>
+          </label>
         </fieldset>
         <fieldset className="flex flex-wrap gap-3 text-xs text-slate-200">
           <legend className="mb-2 text-slate-400">来源与风控</legend>

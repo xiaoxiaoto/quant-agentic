@@ -130,26 +130,57 @@ def test_verify_file_integrity(tmp_path: Path) -> None:
 
 
 def test_latest_excludes_rejected_quote(tmp_path: Path) -> None:
-    from src.services.market.quote_recorder import QuoteRecorder
+    from src.contracts.enums.trading import DataQualityState
 
     now = datetime(2026, 3, 2, tzinfo=UTC)
-    recorder = QuoteRecorder(tmp_path)
-    recorder.record("good", "s", 600.0, 600.5, now, True, now=now)
-    recorder.record("bad", "s", -1.0, 600.5, now, True, now=now)
+    repo = QuoteRepository(tmp_path)
+    repo.save_quote(
+        QuoteRaw(
+            quote_id="good",
+            source_id="s",
+            bid_price=600.0,
+            ask_price=600.5,
+            quote_at=now,
+            received_at=now,
+            available_at=now,
+            is_tradable=True,
+            quality_state=DataQualityState.NORMAL,
+        )
+    )
+    repo.save_quote(
+        QuoteRaw(
+            quote_id="bad",
+            source_id="s",
+            bid_price=-1.0,
+            ask_price=600.5,
+            quote_at=now,
+            received_at=now,
+            available_at=None,
+            is_tradable=True,
+            quality_state=DataQualityState.ANOMALY,
+        )
+    )
     latest = QuoteRepository(tmp_path).get_latest_as_of(now)
     assert latest is not None
     assert latest.quote_id == "good"
 
 
-def test_recorder_hash_verifies_all_record_fields(tmp_path: Path) -> None:
+def test_record_hash_verifies_all_record_fields(tmp_path: Path) -> None:
     import json
-
-    from src.services.market.quote_recorder import QuoteRecorder
 
     now = datetime(2026, 3, 2, tzinfo=UTC)
     repo = QuoteRepository(tmp_path, write_jsonl=True)
-    QuoteRecorder(tmp_path, repository=repo).record(
-        "q", "s", 600.0, 600.5, now, True, raw_payload='{"bid":600}', now=now
+    repo.save_quote(
+        QuoteRaw(
+            quote_id="q",
+            source_id="s",
+            bid_price=600.0,
+            ask_price=600.5,
+            quote_at=now,
+            received_at=now,
+            available_at=now,
+            is_tradable=True,
+        )
     )
     path = next(tmp_path.glob("*.jsonl"))
     assert repo.verify_file_integrity(path) == (1, 0)

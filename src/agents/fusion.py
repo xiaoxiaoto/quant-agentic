@@ -24,6 +24,7 @@ from scipy.special import expit
 
 from src.commons.logging import LogManager
 from src.contracts.domains.feature import FactorSnapshot, FeatureSet, ModelPrediction
+from src.contracts.domains.model_registry import FusionBarFeatureSource
 from src.contracts.enums.trading import HoldingPeriod
 
 logger = LogManager.get_logger(__name__)
@@ -62,6 +63,19 @@ class FusionModelAgent:
 
         self._model_dir = directory
         self._manifest: dict[str, Any] = manifest
+        source = manifest.get("bar_feature_source")
+        self._bar_feature_source = None if source is None else FusionBarFeatureSource.model_validate(source)
+        if self._bar_feature_source is not None and (
+            self._bar_feature_source.hmm_model_id is not None
+            and self._bar_feature_source.hmm_model_id not in self.parent_model_ids
+        ):
+            raise ValueError("融合模型行情因子绑定的 HMM 必须属于产物底座血缘")
+        if (
+            self._bar_feature_source is not None
+            and (base_spec := self._bar_feature_source.base_factors) is not None
+            and not {base_spec.timesfm_model_id, base_spec.kronos_model_id}.issubset(self.parent_model_ids)
+        ):
+            raise ValueError("融合模型行情因子绑定的 TimesFM / Kronos 底座必须属于产物底座血缘")
         self._features: list[str] = [str(name) for name in features]
         self._models: dict[HoldingPeriod, tuple[lgb.Booster, lgb.Booster, dict[str, Any]]] = {}
         for h_key, entry in horizons.items():
@@ -185,6 +199,11 @@ class FusionModelAgent:
             raise ValueError("推理时间必须晚于模型校准标签结束时间")
 
     @classmethod
+    def calibration_start_index(cls, sample_count: int) -> int:
+        """返回按时间切分训练与独立校准区间的边界。"""
+        return min(max(8, int(sample_count * 0.75)), sample_count - 3)
+
+    @classmethod
     def train_and_export(
         cls,
         *,
@@ -203,6 +222,8 @@ class FusionModelAgent:
         seed: int = 42,
         data_cutoff_at: datetime | None = None,
         calibrated_until: datetime | None = None,
+        calibration_recent_samples: int | None = None,
+        training_half_life_samples: int | None = None,
         extra_metadata: Mapping[str, Any] | None = None,
     ) -> tuple[Path, str]:
         """按持有期训练融合 LightGBM（Return + Profit），执行时间切分校准并导出带校验和产物。"""
@@ -210,6 +231,10 @@ class FusionModelAgent:
             raise ValueError("融合训练特征列表不能为空")
         if not samples_by_horizon:
             raise ValueError("融合训练样本集合不能为空")
+        if calibration_recent_samples is not None and calibration_recent_samples < 16:
+            raise ValueError("近期收益校准至少需要 16 条样本")
+        if training_half_life_samples is not None and training_half_life_samples < 16:
+            raise ValueError("训练样本权重半衰期至少需要 16 条样本")
         directory = Path(output_dir)
         directory.mkdir(parents=True, exist_ok=True)
         logger.info(
@@ -229,9 +254,7 @@ class FusionModelAgent:
             y = np.asarray(y_all, dtype=np.float64)
             if x.ndim != 2 or x.shape[1] != len(feat_list) or len(y) != x.shape[0] or len(y) < 12:
                 raise ValueError(f"持有期 {horizon.value} 训练样本维度无效或样本量不足（至少 12 条）")
-            split_idx = max(8, int(len(y) * 0.75))
-            if split_idx >= len(y) - 2:
-                split_idx = len(y) - 3
+            split_idx = cls.calibration_start_index(len(y))
             purged_count = 0
             if sample_timestamps_by_horizon is not None and horizon in sample_timestamps_by_horizon:
                 sample_times, label_available_times = sample_timestamps_by_horizon[horizon]
@@ -255,22 +278,39 @@ class FusionModelAgent:
                 horizon_trained_until = None
                 horizon_cal_until = None
             x_cal, y_cal = x[split_idx:], y[split_idx:]
+            if calibration_recent_samples is not None:
+                if len(y_cal) < 16:
+                    raise ValueError(f"持有期 {horizon.value} 的成熟校准样本不足 16 条")
+                x_cal, y_cal = x_cal[-calibration_recent_samples:], y_cal[-calibration_recent_samples:]
             x_train_drop = cls._apply_feature_group_dropout(
                 x_train, feat_list, dropout_rate=group_dropout_rate, seed=seed
             )
+            weights = (
+                np.exp2(-np.arange(len(y_train) - 1, -1, -1, dtype=np.float64) / training_half_life_samples)
+                if training_half_life_samples is not None
+                else None
+            )
 
             lgb_threads = 1 if sys.platform == "darwin" else 2
+            # 针对大规模重叠标签的日内样本（>=2000）采用更强浅树与叶子正则化，抑制单日噪声过拟合
+            is_large_intraday = len(y_train) >= 2000
+            tree_max_depth = 2 if is_large_intraday else 5
+            tree_num_leaves = 4 if is_large_intraday else 15
+            tree_min_leaf = (
+                max(20, min(100, len(y_train) // 100)) if is_large_intraday else max(4, min(20, len(y_train) // 4))
+            )
+            tree_lambda_l2 = 5.0 if is_large_intraday else 1.0
             reg_params = {
                 "objective": "huber",
                 "learning_rate": learning_rate,
-                "num_leaves": 15,
-                "max_depth": 5,
-                "min_data_in_leaf": max(4, min(20, len(y_train) // 4)),
+                "num_leaves": tree_num_leaves,
+                "max_depth": tree_max_depth,
+                "min_data_in_leaf": tree_min_leaf,
                 "feature_fraction": 0.8,
                 "bagging_fraction": 0.8,
                 "bagging_freq": 1,
                 "lambda_l1": 0.1,
-                "lambda_l2": 1.0,
+                "lambda_l2": tree_lambda_l2,
                 "num_threads": lgb_threads,
                 "seed": seed,
                 "verbose": -1,
@@ -278,7 +318,7 @@ class FusionModelAgent:
             ds_params = {"num_threads": lgb_threads, "verbose": -1}
             reg = lgb.train(
                 reg_params,
-                lgb.Dataset(x_train_drop, label=y_train, params=ds_params),
+                lgb.Dataset(x_train_drop, label=y_train, weight=weights, params=ds_params),
                 num_boost_round=num_boost_round,
             )
 
@@ -287,28 +327,29 @@ class FusionModelAgent:
             clf_params = {
                 "objective": "binary",
                 "learning_rate": learning_rate,
-                "num_leaves": 15,
-                "max_depth": 5,
-                "min_data_in_leaf": max(4, min(20, len(y_train) // 4)),
+                "num_leaves": tree_num_leaves,
+                "max_depth": tree_max_depth,
+                "min_data_in_leaf": tree_min_leaf,
                 "feature_fraction": 0.8,
                 "bagging_fraction": 0.8,
                 "bagging_freq": 1,
                 "lambda_l1": 0.1,
-                "lambda_l2": 1.0,
+                "lambda_l2": tree_lambda_l2,
                 "num_threads": lgb_threads,
                 "seed": seed,
                 "verbose": -1,
             }
             clf = lgb.train(
                 clf_params,
-                lgb.Dataset(x_train_drop, label=y_bin_train, params=ds_params),
+                lgb.Dataset(x_train_drop, label=y_bin_train, weight=weights, params=ds_params),
                 num_boost_round=num_boost_round,
             )
 
             cal_pred = np.asarray(reg.predict(x_cal, num_threads=lgb_threads), dtype=np.float64)
             residuals = y_cal - cal_pred
+            net_return_bias = float(np.median(residuals)) if calibration_recent_samples is not None else 0.0
             alpha = 1.0 - confidence_level
-            conformal_q = float(np.quantile(residuals, alpha))
+            conformal_q = float(np.quantile(residuals - net_return_bias, alpha))
             residual_std = max(float(np.std(residuals)), 1e-5)
 
             cal_logits = np.asarray(clf.predict(x_cal, raw_score=True, num_threads=lgb_threads), dtype=np.float64)
@@ -328,6 +369,7 @@ class FusionModelAgent:
                 "classifier_file": clf_filename,
                 "conformal_q": round(conformal_q, 6),
                 "residual_std": round(residual_std, 6),
+                "net_return_bias": round(net_return_bias, 6),
                 "platt_a": round(platt_a, 6),
                 "platt_b": round(platt_b, 6),
                 "train_samples": int(len(y_train)),
@@ -364,6 +406,8 @@ class FusionModelAgent:
             "data_cutoff_at": cls._to_utc(data_cutoff_at).isoformat() if data_cutoff_at else None,
             "calibrated_until": resolved_calibrated_until.isoformat(),
             "calibrated_until_source": cal_source,
+            "calibration_recent_samples": calibration_recent_samples,
+            "training_half_life_samples": training_half_life_samples,
             "horizons": horizons_meta,
         }
         if extra_metadata:
@@ -376,6 +420,11 @@ class FusionModelAgent:
         checksum_path.write_text(json.dumps(checksums, ensure_ascii=False, indent=2), encoding="utf-8")
         overall_sha = hashlib.sha256(json.dumps(checksums, sort_keys=True).encode("utf-8")).hexdigest()
         return directory, overall_sha
+
+    @property
+    def bar_feature_source(self) -> FusionBarFeatureSource | None:
+        """返回与产物绑定的行情因子口径。"""
+        return self._bar_feature_source
 
     @property
     def parent_model_ids(self) -> list[str]:
@@ -398,7 +447,9 @@ class FusionModelAgent:
         reg, clf, entry = self._models[horizon]
         vec = self._vectorize(factors)
         lgb_threads = 1 if sys.platform == "darwin" else 2
-        expected = float(np.asarray(reg.predict(vec, num_threads=lgb_threads), dtype=np.float64)[0])
+        expected = float(np.asarray(reg.predict(vec, num_threads=lgb_threads), dtype=np.float64)[0]) + float(
+            entry.get("net_return_bias", 0.0)
+        )
         raw_logit = float(np.asarray(clf.predict(vec, raw_score=True, num_threads=lgb_threads), dtype=np.float64)[0])
         platt_a = float(entry["platt_a"])
         platt_b = float(entry["platt_b"])
@@ -429,8 +480,8 @@ class FusionModelAgent:
         )
 
     def predict_snapshot(self, snapshot: FactorSnapshot) -> ModelPrediction:
-        """直接消费 FactorSnapshot 执行融合推理。"""
-        return self.predict_from_factors(snapshot.factors, snapshot.horizon)
+        """直接消费 FactorSnapshot 执行融合推理，并透传快照时刻接受样本外时间门禁校验。"""
+        return self.predict_from_factors(snapshot.factors, snapshot.horizon, as_of=snapshot.as_of)
 
     def predict(
         self,

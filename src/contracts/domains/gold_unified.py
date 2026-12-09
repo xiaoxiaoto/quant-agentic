@@ -46,6 +46,7 @@ class DataCoverageMatrix(BaseModel):
     as_of_cutoff: AwareDatetime
     items: list[SeriesCoverageItem] = Field(default_factory=list)
     gaps: list[str] = Field(default_factory=list)
+    input_data_version: dict[str, str | int | None] = Field(default_factory=dict)
 
 
 class UnifiedFeatureSnapshot(BaseModel):
@@ -110,14 +111,6 @@ class GoldUnifiedHorizonForecast(BaseModel):
     is_executable_net_return: bool = False
     calibrated: bool = False
     calibration_note: str = ""
-
-
-class GoldUnifiedPredictionRequest(BaseModel):
-    """黄金联合模型统一推理请求契约。"""
-
-    instrument_id: str = Field(min_length=1)
-    as_of: AwareDatetime
-    horizons: list[HoldingPeriod] = Field(default_factory=lambda: list(GOLD_UNIFIED_HORIZONS))
 
 
 class GoldUnifiedPredictionResponse(BaseModel):
@@ -192,4 +185,5 @@ class GoldUnifiedManifest(BaseModel):
     split_config: dict[str, str | int | float] = Field(default_factory=dict)
     sampling_manifest: dict[str, dict[str, float | int]] = Field(default_factory=dict)
     validation_summary: dict[str, float | int | str | bool | None] = Field(default_factory=dict)
+    input_data_version: dict[str, str | int | None] = Field(default_factory=dict)
     created_at: AwareDatetime

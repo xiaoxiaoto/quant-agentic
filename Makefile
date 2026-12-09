@@ -1,4 +1,4 @@
-.PHONY: dev backtest paper live train qlib-status qlib-export qlib-train qlib-au9999-export qlib-au9999-train qlib-au9999-backtest qlib-au9999-signal timesfm-status timesfm-prepare timesfm-train timesfm-backtest timesfm-pipeline web-install web-dev web-build web-test lint format typecheck arch-check test check-all
+.PHONY: dev backtest paper live train base-train qlib-status qlib-export qlib-train qlib-au9999-export qlib-au9999-train qlib-au9999-backtest qlib-au9999-signal timesfm-status timesfm-prepare timesfm-train timesfm-backtest timesfm-pipeline web-install web-dev web-build web-test lint format typecheck arch-check test check-all
 
 dev:
 	OMP_NUM_THREADS=1 uv run uvicorn main:app --reload --port 8000
@@ -14,6 +14,9 @@ live:
 
 train:
 	uv run python -m src.apps.clis.train
+
+base-train:
+	OMP_NUM_THREADS=1 uv run python -m src.apps.clis.train_universal_base $(ARGS)
 
 qlib-status:
 	uv run python -m src.apps.clis.qlib_research status

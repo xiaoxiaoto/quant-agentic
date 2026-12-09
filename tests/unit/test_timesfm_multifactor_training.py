@@ -248,7 +248,7 @@ def test_backbone_finetune_tiny_torch_end_to_end(tmp_path: Path, monkeypatch: py
     )
 
     rt = _runtime(tmp_path, tiny_eval)
-    _seed_quotes(rt, count=210)
+    _seed_quotes(rt, count=300)
     prep = rt.timesfm_pipeline.prepare_dataset(
         TimesFMPrepareRequest(
             source_mode="quotes",

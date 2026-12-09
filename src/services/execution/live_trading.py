@@ -17,7 +17,6 @@ from src.commons.logging import LogManager
 from src.contracts.domains.account import AccountSnapshot, BankStatementItem, OrderEvent, ReconciliationReport
 from src.contracts.domains.alert import AlertPayload
 from src.contracts.domains.execution import BatchOrderInstruction, LiveStepResult
-from src.contracts.domains.feature import ModelPrediction
 from src.contracts.domains.quote import QuoteRaw
 from src.contracts.domains.reference_quote import ReferenceQuote
 from src.contracts.enums.trading import (
@@ -25,7 +24,6 @@ from src.contracts.enums.trading import (
     AlertState,
     DataQualityState,
     DecisionAction,
-    HoldingPeriod,
     OrderState,
     RiskState,
     TradeDirection,
@@ -34,6 +32,7 @@ from src.repositories.database import SQLiteDatabase
 from src.repositories.quote import QuoteRepository
 from src.repositories.runtime_state import RuntimeStateRepository
 from src.services.decision.decision_engine import DecisionEngine
+from src.services.decision.strategy_evaluation import StrategyEvaluationService
 from src.services.execution.execution_adapter import ExecutionAdapter
 from src.services.execution.reconciliation import ReconciliationService
 from src.services.execution.shadow_ledger import ShadowLedger
@@ -75,6 +74,7 @@ class LiveTradingService:
         timesfm_enabled: bool = False,
         timesfm_context_length: int = 512,
         portfolio_max_gold_exposure_pct: float = 0.60,
+        strategy_eval: StrategyEvaluationService | None = None,
     ) -> None:
         self._lock = RLock()
         self._quotes = quotes
@@ -97,6 +97,13 @@ class LiveTradingService:
         self._timesfm_enabled = timesfm_enabled
         self._timesfm_context_length = timesfm_context_length
         self._portfolio_max_gold_exposure_pct = portfolio_max_gold_exposure_pct
+        self._strategy_eval = strategy_eval or StrategyEvaluationService(
+            feature_engine=feature_engine,
+            predictor=predictor,
+            decision_engine=decision_engine,
+            risk_engine=risk_engine,
+            portfolio_max_gold_exposure_pct=portfolio_max_gold_exposure_pct,
+        )
         self._risk_state: RiskState = RiskState.NORMAL
         self._last_reconciliation: ReconciliationReport | None = None
         self._last_signal_at: datetime | None = None
@@ -553,62 +560,40 @@ class LiveTradingService:
             else self._load_history_for_quote(target_quote, as_of=now)
         )
         basis_ref_cny = self._resolve_basis_ref_cny(now)
-        feats = self._features.extract_features(history, intl_ref_cny=basis_ref_cny, as_of=now)
-        if self._timesfm_enabled and feats.timesfm_forecast_return is None:
+        features_by_horizon = self._strategy_eval.extract_features_for_horizons(
+            quote=target_quote,
+            history=history,
+            as_of=now,
+            basis_ref_cny=basis_ref_cny,
+        )
+        if self._timesfm_enabled and any(f.timesfm_forecast_return is None for f in features_by_horizon.values()):
             raise RuntimeError("TimesFM 未生成有效特征，请检查模型状态与连续小时行情")
 
-        pred = self._predictor.predict(feats, horizon=HoldingPeriod.W1)
-        preds: dict[HoldingPeriod, ModelPrediction] = {HoldingPeriod.W1: pred}
-
         snap = self._ledger.take_snapshot(now)
-        raw_dec = self._decision.evaluate_decision(
+        daily_pnl, weekly_pnl = self._ledger.compute_period_pnl(now, target_quote.bid_price)
+        eval_res = self._strategy_eval.evaluate_from_features(
             quote=target_quote,
-            predictions=preds,
+            features_by_horizon=features_by_horizon,
             account=snap,
             target_buy_grams=trade_grams,
             as_of=now,
             last_signal_at=last_signal_at,
-            allow_research_quote=is_reference_estimated,
-        )
-        if is_reference_estimated:
-            if "REFERENCE_ESTIMATED_QUOTE" not in raw_dec.risk_flags:
-                raw_dec.risk_flags.append("REFERENCE_ESTIMATED_QUOTE")
-            if reference_missing_source_time and "REFERENCE_SOURCE_TIME_MISSING" not in raw_dec.risk_flags:
-                raw_dec.risk_flags.append("REFERENCE_SOURCE_TIME_MISSING")
-
-        daily_pnl, weekly_pnl = self._ledger.compute_period_pnl(now, target_quote.bid_price)
-        approved_dec, next_risk_state, violations = self._risk.check_decision(
-            decision=raw_dec,
-            account=snap,
-            current_ask_price=target_quote.ask_price,
-            current_bid_price=target_quote.bid_price,
             risk_state=current_risk_state,
             daily_pnl=daily_pnl,
             weekly_pnl=weekly_pnl,
+            allow_research_quote=is_reference_estimated,
         )
-        if approved_dec.action == DecisionAction.BUY:
-            current_gold_val = snap.gold_total_g * target_quote.bid_price
-            total_equity = snap.cash_available + current_gold_val
-            proposed_delta_cny = abs(approved_dec.delta_g) * target_quote.ask_price
-            ok_exp, _ratio, exp_violation = self._risk.check_portfolio_exposure(
-                instrument_exposures_cny={product_code: current_gold_val},
-                proposed_delta_cny=proposed_delta_cny,
-                total_equity_cny=total_equity,
-                max_gold_exposure_pct=self._portfolio_max_gold_exposure_pct,
-            )
-            if not ok_exp and exp_violation is not None:
-                violations.append(exp_violation)
-                approved_dec = approved_dec.model_copy(
-                    update={
-                        "action": DecisionAction.ABSTAIN,
-                        "delta_g": 0.0,
-                        "target_inventory_g": snap.gold_total_g,
-                        "risk_flags": [*approved_dec.risk_flags, exp_violation],
-                        "reason_codes": [*approved_dec.reason_codes, "VETOED_BY_PORTFOLIO_EXPOSURE_GATE"],
-                    }
-                )
-        if is_reference_estimated and "REFERENCE_ESTIMATED_QUOTE" not in approved_dec.risk_flags:
-            approved_dec.risk_flags.append("REFERENCE_ESTIMATED_QUOTE")
+        pred = eval_res.primary_prediction
+        raw_dec = eval_res.raw_decision
+        approved_dec = eval_res.approved_decision
+        next_risk_state = eval_res.next_risk_state
+        violations = list(eval_res.risk_violations)
+        if is_reference_estimated:
+            for dec_item in (raw_dec, approved_dec):
+                if "REFERENCE_ESTIMATED_QUOTE" not in dec_item.risk_flags:
+                    dec_item.risk_flags.append("REFERENCE_ESTIMATED_QUOTE")
+                if reference_missing_source_time and "REFERENCE_SOURCE_TIME_MISSING" not in dec_item.risk_flags:
+                    dec_item.risk_flags.append("REFERENCE_SOURCE_TIME_MISSING")
 
         alert: AlertPayload | None = None
         with self._lock:
@@ -769,6 +754,40 @@ class LiveTradingService:
                 assert filled_grams is not None
                 assert filled_price is not None
                 client_order_id = f"live_{alert_id}"
+                if self._state_store is not None:
+                    state_store = self._state_store
+                    updated_alert = alert.model_copy(
+                        update={"state": AlertState.USER_EXECUTED, "user_executed_at": now_dt}
+                    )
+                    persisted_atomically = False
+
+                    def _atomic_persist(order_event: OrderEvent) -> None:
+                        nonlocal persisted_atomically
+                        state_store.upsert_order_and_alert(order_event, updated_alert, scope="live")
+                        persisted_atomically = True
+
+                    if alert.action == DecisionAction.BUY:
+                        self._ledger.record_buy(
+                            client_order_id=client_order_id,
+                            grams=filled_grams,
+                            price=filled_price,
+                            fee=fee,
+                            bank_order_id=bank_order_id,
+                            persist_callback=_atomic_persist,
+                        )
+                    elif alert.action == DecisionAction.SELL:
+                        self._ledger.record_sell(
+                            client_order_id=client_order_id,
+                            grams=filled_grams,
+                            price=filled_price,
+                            fee=fee,
+                            bank_order_id=bank_order_id,
+                            persist_callback=_atomic_persist,
+                        )
+                    if persisted_atomically:
+                        return self._alerts.apply_executed_in_memory(alert_id, executed_at=now_dt)
+                    return self._alerts.mark_executed(alert_id, current_time=now_dt)
+
                 if alert.action == DecisionAction.BUY:
                     self._ledger.record_buy(
                         client_order_id=client_order_id,
@@ -786,14 +805,7 @@ class LiveTradingService:
                         bank_order_id=bank_order_id,
                     )
 
-            try:
-                return self._alerts.mark_executed(alert_id, current_time=now_dt)
-            except Exception:
-                if has_fill:
-                    self._risk_state = RiskState.HALT_RECONCILE
-                    self._execution.trigger_kill_switch("ALERT_PERSIST_INCONSISTENCY")
-                    self._persist_control()
-                raise
+            return self._alerts.mark_executed(alert_id, current_time=now_dt)
 
     async def fetch_jd_holdings(self) -> JsonValue:
         """查询京东实盘账户黄金持仓明细。"""
