@@ -183,6 +183,17 @@ export interface LiveStepResult {
 
 export type Evaluation = { at: string; result: LiveStepResult } | { at: string; error: string };
 
+export interface RiskFlagDetail {
+  flag: string;
+  kind: "news" | "macro" | "system";
+  event_id?: string | null;
+  event_type?: string | null;
+  title: string;
+  summary?: string | null;
+  severity?: number | null;
+  published_at?: string | null;
+}
+
 export interface JDSimQuantSummary {
   conclusion: string;
   raw_action: string | null;
@@ -196,6 +207,7 @@ export interface JDSimQuantSummary {
   uncertainty: number | null;
   reason_codes: string[];
   risk_flags: string[];
+  risk_flag_details?: RiskFlagDetail[];
   risk_violations: string[];
   quote_id: string | null;
 }

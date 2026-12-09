@@ -8,6 +8,7 @@ import type {
   LiveStatusResponse,
   NewsOverviewResponse,
   ReferenceProduct,
+  RiskFlagDetail,
 } from "../api/types";
 import { formatBeijingTime, londonSpread, quoteBasis } from "../quotes";
 import { AlertsPanel } from "./AlertsPanel";
@@ -86,6 +87,91 @@ const ACTION_LABELS: Record<string, string> = {
   HOLD: "观望",
   ABSTAIN: "弃权",
 };
+
+const DECISION_REASON_LABELS: Record<string, string> = {
+  NEWS_RISK_ACTIVE: "高危资讯风控拦截",
+  EVENT_LOCK_ACTIVE: "宏观日程锁定",
+  MARKET_NOT_TRADABLE: "当前行情不可交易",
+  MARKET_CLOSED: "非交易时段",
+  SPREAD_ANOMALY_EXCEEDED: "点差异常超限",
+  NO_VALID_PREDICTIONS: "无有效预测结果",
+  POSITION_ADDITIONS_DISABLED: "当前禁止加仓",
+  BLOCKED_BY_WEEKEND_RISK_WINDOW: "周末风控窗口禁入",
+  NO_SIGNIFICANT_EDGE: "预期收益优势不足",
+  SIGNAL_COOLDOWN_ACTIVE: "信号冷却期限制",
+};
+
+const RISK_FLAG_LABELS: Record<string, string> = {
+  EVENT_LOCK: "宏观日程锁定",
+  DATA_QUALITY_BREACH: "行情数据质量异常",
+  OUTSIDE_TRADING_SESSION: "非交易时段",
+  SPREAD_ANOMALY: "点差异常",
+  WEEKEND_RISK_WINDOW: "周末风控窗口",
+  COOLDOWN_ACTIVE: "信号冷却中",
+};
+
+const NEWS_TYPE_LABELS: Record<string, string> = {
+  GEOPOLITICAL: "地缘政治",
+  MONETARY: "货币政策",
+  MACRO: "宏观经济",
+  MARKET: "市场行情",
+  GENERAL: "综合资讯",
+};
+
+function formatDecisionReason(code: string): string {
+  if (DECISION_REASON_LABELS[code]) return DECISION_REASON_LABELS[code];
+  if (code.startsWith("DATA_QUALITY_FAIL_")) return `行情数据异常（${code.slice("DATA_QUALITY_FAIL_".length)}）`;
+  if (code.startsWith("EDGE_EXCEEDS_THRESHOLD_")) return "预期净收益超过开仓门槛";
+  if (code.startsWith("EXIT_DUE_TO_NEGATIVE_HOLD_OUTLOOK_")) return "持有预期转弱触发退出";
+  return RISK_REASONS[code] ?? code;
+}
+
+function resolveRiskFlagItems(
+  flags: string[],
+  details: RiskFlagDetail[] | undefined,
+  newsOverview: NewsOverviewResponse | null,
+): Array<{ flag: string; badge: string | null; title: string; summary: string | null }> {
+  const detailMap = new Map<string, RiskFlagDetail>();
+  for (const item of details ?? []) {
+    detailMap.set(item.flag, item);
+  }
+  const newsByFlag = new Map<string, NewsOverviewResponse["news_events"][number]>();
+  for (const ev of newsOverview?.news_events ?? []) {
+    for (const rf of ev.risk_flags) {
+      newsByFlag.set(rf, ev);
+    }
+  }
+  return flags.map((flag) => {
+    const detail = detailMap.get(flag);
+    if (detail && detail.kind === "news") {
+      const badge = detail.event_type ? (NEWS_TYPE_LABELS[detail.event_type] ?? detail.event_type) : "资讯风控";
+      const summary = detail.summary && detail.summary.trim() && detail.summary.trim() !== detail.title.trim()
+        ? detail.summary.trim()
+        : null;
+      return { flag, badge, title: detail.title, summary };
+    }
+    if (detail && detail.kind === "macro") {
+      return {
+        flag,
+        badge: "宏观日程",
+        title: detail.title,
+        summary: detail.summary ?? null,
+      };
+    }
+    const matchedNews = newsByFlag.get(flag);
+    if (matchedNews) {
+      const badge = NEWS_TYPE_LABELS[matchedNews.event_type] ?? matchedNews.event_type;
+      const summary = matchedNews.summary && matchedNews.summary.trim() && matchedNews.summary.trim() !== matchedNews.title.trim()
+        ? matchedNews.summary.trim()
+        : null;
+      return { flag, badge, title: matchedNews.title, summary };
+    }
+    if (flag === "EVENT_LOCK" && newsOverview?.lock_reason) {
+      return { flag, badge: "宏观日程", title: newsOverview.lock_reason, summary: null };
+    }
+    return { flag, badge: null, title: RISK_FLAG_LABELS[flag] ?? flag, summary: null };
+  });
+}
 
 function LatestEvaluation({ evaluation }: { evaluation: Evaluation | null }) {
   if (!evaluation) return <p className="text-sm text-slate-400">尚未运行评估。</p>;
@@ -433,17 +519,52 @@ export function OverviewView({
                     </div>
                   </dl>
                   {(jdSimAutoStatus.last_quant_summary.reason_codes.length > 0 ||
-                    jdSimAutoStatus.last_quant_summary.risk_flags.length > 0) && (
-                    <p className="break-words text-[11px] text-slate-400">
-                      {jdSimAutoStatus.last_quant_summary.reason_codes.length > 0 &&
-                        `依据：${jdSimAutoStatus.last_quant_summary.reason_codes.join("、")}`}
-                      {jdSimAutoStatus.last_quant_summary.reason_codes.length > 0 &&
-                        jdSimAutoStatus.last_quant_summary.risk_flags.length > 0 &&
-                        " ｜ "}
-                      {jdSimAutoStatus.last_quant_summary.risk_flags.length > 0 &&
-                        `风控标签：${jdSimAutoStatus.last_quant_summary.risk_flags.join("、")}`}
-                    </p>
-                  )}
+                    jdSimAutoStatus.last_quant_summary.risk_flags.length > 0) && (() => {
+                    const reasonTexts = jdSimAutoStatus.last_quant_summary.reason_codes.map(formatDecisionReason);
+                    const flagItems = resolveRiskFlagItems(
+                      jdSimAutoStatus.last_quant_summary.risk_flags,
+                      jdSimAutoStatus.last_quant_summary.risk_flag_details,
+                      newsOverview,
+                    );
+                    return (
+                      <div className="space-y-1.5 border-t border-white/10 pt-2 text-[11px]">
+                        {reasonTexts.length > 0 && (
+                          <p className="break-words text-slate-300">
+                            <span className="text-slate-400">依据：</span>
+                            {reasonTexts.join("、")}
+                          </p>
+                        )}
+                        {flagItems.length > 0 && (
+                          <div className="space-y-1">
+                            <p className="text-slate-400">触发风控：</p>
+                            <ul className="space-y-1">
+                              {flagItems.map((item) => (
+                                <li
+                                  key={item.flag}
+                                  title={item.flag}
+                                  className="rounded border border-amber-400/20 bg-amber-500/[0.06] px-2 py-1 text-slate-200"
+                                >
+                                  <div className="flex flex-wrap items-baseline gap-1.5">
+                                    {item.badge && (
+                                      <span className="shrink-0 rounded bg-amber-400/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-200">
+                                        {item.badge}
+                                      </span>
+                                    )}
+                                    <span className="break-words font-medium text-slate-100">{item.title}</span>
+                                  </div>
+                                  {item.summary && (
+                                    <p className="mt-0.5 line-clamp-2 break-words text-[10px] leading-relaxed text-slate-400">
+                                      {item.summary}
+                                    </p>
+                                  )}
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
               )}
               {jdSimAutoStatus.last_message && (

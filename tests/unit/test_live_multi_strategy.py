@@ -298,3 +298,84 @@ def test_jd_sim_auto_trader_status_exposes_quant_summary_and_conclusion() -> Non
     assert summary["expected_cost"] == 0.006
     assert summary["uncertainty"] == 0.0049
     assert summary["reason_codes"] == ["NO_SIGNIFICANT_EDGE"]
+
+
+def test_jd_sim_auto_trader_exposes_news_risk_flag_details() -> None:
+    """京东模拟盘自动守护摘要应将新闻风控标签解析为标题与摘要明细。"""
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from src.contracts.domains.account import AccountSnapshot
+    from src.contracts.domains.decision import Decision
+    from src.contracts.domains.event import NewsEvent
+    from src.contracts.domains.execution import PaperStepResult
+    from src.services.execution.jd_sim_runner import JDSimAutoTrader
+    from src.services.risk.news_risk import NewsRiskEngine
+
+    now = datetime.now(UTC)
+    news_risk = NewsRiskEngine()
+    flags = news_risk.ingest_news(
+        NewsEvent(
+            event_id="jd_news_739673391",
+            title="美联储释放鹰派信号，市场下调年内降息预期",
+            content="美联储会议纪要显示通胀黏性仍存。",
+            summary="通胀黏性导致降息预期降温，短线压制金价。",
+            source="jd_news",
+            published_at=now,
+            event_type="MONETARY",
+            severity=0.85,
+            confidence=0.9,
+        )
+    )
+    assert flags == ["NEWS_RISK_MONETARY_jd_news_739673391"]
+
+    dec = Decision(
+        decision_id="dec_sim_news_001",
+        decision_at=now,
+        action=DecisionAction.ABSTAIN,
+        delta_g=0.0,
+        target_inventory_g=0.0,
+        horizon_primary=HoldingPeriod.W1,
+        reason_codes=["NEWS_RISK_ACTIVE"],
+        risk_flags=flags,
+    )
+    step_result = PaperStepResult(
+        as_of=now,
+        product_code="GOLD_ACCUMULATION",
+        quote_id="q_sim_002",
+        prediction=None,
+        raw_decision=dec,
+        approved_decision=dec,
+        risk_violations=[],
+        snapshot=AccountSnapshot(
+            as_of=now,
+            cash_available=100000.0,
+            cash_frozen=0.0,
+            gold_total_g=0.0,
+            gold_available_g=0.0,
+            gold_frozen_g=0.0,
+        ),
+        message="京东模拟盘评估完成，决策动作：ABSTAIN",
+    )
+    paper_mock = MagicMock()
+    paper_mock.step_jd = AsyncMock(return_value=step_result)
+    trader = JDSimAutoTrader(
+        paper_mock,
+        enabled=True,
+        interval_seconds=60.0,
+        product_code="GOLD_ACCUMULATION",
+        trade_grams=2.0,
+        news_risk=news_risk,
+    )
+
+    asyncio.run(trader.run_once())
+    summary = trader.status()["last_quant_summary"]
+    assert isinstance(summary, dict)
+    assert summary["risk_flags"] == ["NEWS_RISK_MONETARY_jd_news_739673391"]
+    details = summary["risk_flag_details"]
+    assert isinstance(details, list)
+    assert len(details) == 1
+    assert details[0]["kind"] == "news"
+    assert details[0]["event_type"] == "MONETARY"
+    assert details[0]["title"] == "美联储释放鹰派信号，市场下调年内降息预期"
+    assert details[0]["summary"] == "通胀黏性导致降息预期降温，短线压制金价。"

@@ -181,6 +181,58 @@ class NewsRiskEngine:
             candidates = self._high_risk_items[start_idx:end_idx]
             return self._active_flags(candidates, now, locked)
 
+    def describe_risk_flags(
+        self,
+        flags: Iterable[str],
+        current_time: datetime | None = None,
+    ) -> list[dict[str, object]]:
+        """将风控标签解析为包含标题、摘要与分类的结构化明细，便于前端直接展示关键信息。"""
+        flag_list = [flag for flag in flags if flag]
+        if not flag_list:
+            return []
+        now = current_time or self._now()
+        with self._lock:
+            news_by_flag: dict[str, NewsEvent] = {}
+            for item in self._high_risk_items:
+                for rf in item.risk_flags:
+                    news_by_flag[rf] = item
+            for item in self._active_news_events.values():
+                for rf in item.risk_flags:
+                    news_by_flag.setdefault(rf, item)
+            active_macro = next((ev for ev in self._macro_events if self._is_event_active(ev, now)), None)
+            _, lock_reason = self._event_lock_status(self._macro_events, now)
+
+        details: list[dict[str, object]] = []
+        for flag in flag_list:
+            matched_news = news_by_flag.get(flag)
+            if matched_news is not None:
+                details.append(
+                    {
+                        "flag": flag,
+                        "kind": "news",
+                        "event_id": matched_news.event_id,
+                        "event_type": matched_news.event_type,
+                        "title": matched_news.title,
+                        "summary": matched_news.summary,
+                        "severity": matched_news.severity,
+                        "published_at": matched_news.published_at.isoformat(),
+                    }
+                )
+            elif flag == "EVENT_LOCK":
+                details.append(
+                    {
+                        "flag": flag,
+                        "kind": "macro",
+                        "event_id": active_macro.event_id if active_macro is not None else None,
+                        "event_type": "MACRO",
+                        "title": active_macro.event_name if active_macro is not None else "重大宏观日程锁定",
+                        "summary": lock_reason,
+                    }
+                )
+            else:
+                details.append({"flag": flag, "kind": "system", "title": flag})
+        return details
+
     def stored_overview(
         self, now: datetime, limit: int
     ) -> tuple[bool, str | None, list[str], list[NewsEvent], list[MacroCalendarEvent]]:

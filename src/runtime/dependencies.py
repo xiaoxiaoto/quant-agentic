@@ -482,6 +482,7 @@ class RuntimeDependencies:
             product_code=settings.jd_sim_auto_trade_product_code or settings.default_product_code,
             trade_grams=settings.jd_sim_auto_trade_grams or settings.default_trade_grams,
             bank=settings.jd_sim_auto_trade_bank,
+            news_risk=self.news,
         )
         live_aux_strategies = self._build_live_auxiliary_strategies(settings, fee_rule)
         self.live = LiveTradingService(

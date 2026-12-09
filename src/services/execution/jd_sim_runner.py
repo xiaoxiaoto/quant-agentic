@@ -9,6 +9,7 @@ from src.commons.logging import LogManager
 from src.contracts.domains.execution import PaperStepResult
 from src.contracts.enums.trading import DecisionAction
 from src.services.execution.paper_trading import PaperTradingService
+from src.services.risk.news_risk import NewsRiskEngine
 
 logger = LogManager.get_logger(__name__)
 
@@ -26,8 +27,10 @@ class JDSimAutoTrader:
         product_code: str,
         trade_grams: float,
         bank: str = "CZB",
+        news_risk: NewsRiskEngine | None = None,
     ) -> None:
         self._paper = paper
+        self._news_risk = news_risk
         self._enabled = enabled
         self._interval = interval_seconds
         self._product_code = product_code
@@ -71,6 +74,13 @@ class JDSimAutoTrader:
         else:
             conclusion = f"最终结论：{result.message or '暂无可执行交易信号'}"
 
+        risk_flags = list(app_dec.risk_flags) if app_dec is not None else []
+        risk_flag_details = (
+            self._news_risk.describe_risk_flags(risk_flags, current_time=result.as_of)
+            if self._news_risk is not None and risk_flags
+            else []
+        )
+
         return {
             "conclusion": conclusion,
             "raw_action": raw_dec.action.value if raw_dec is not None else None,
@@ -99,7 +109,8 @@ class JDSimAutoTrader:
                 pred.uncertainty if pred is not None else (app_dec.uncertainty if app_dec is not None else None)
             ),
             "reason_codes": list(app_dec.reason_codes) if app_dec is not None else [],
-            "risk_flags": list(app_dec.risk_flags) if app_dec is not None else [],
+            "risk_flags": risk_flags,
+            "risk_flag_details": risk_flag_details,
             "risk_violations": list(result.risk_violations),
             "quote_id": result.quote_id,
         }

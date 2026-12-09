@@ -364,4 +364,93 @@ describe("Code Review 回归测试", () => {
     expect(screen.getByText("黄金行情")).toBeTruthy();
     expect(screen.getByText("信号与待办")).toBeTruthy();
   });
+
+  it("OverviewView 将新闻风控依据与标签展示为中文说明与资讯标题摘要", () => {
+    vi.spyOn(api, "getTimeSharing").mockResolvedValue([]);
+    vi.spyOn(api, "getJdPaperTrades").mockResolvedValue({
+      trade_date: "2026-12-09",
+      is_complete: true,
+      incomplete_reasons: [],
+      pages_fetched: 1,
+      skipped_unrecognized: 0,
+      trades: [],
+    });
+
+    render(
+      <OverviewView
+        liveStatus={null}
+        jdSimAutoStatus={{
+          enabled: true,
+          running: true,
+          interval_seconds: 60,
+          product_code: "GOLD_ACCUMULATION",
+          trade_grams: 2.0,
+          bank: "CZB",
+          run_count: 3,
+          trade_count: 0,
+          last_run_at: "2026-12-09T07:30:00Z",
+          last_status: "evaluated",
+          last_message: "京东模拟盘评估完成，决策动作：ABSTAIN",
+          last_error: null,
+          last_quant_summary: {
+            conclusion: "最终结论：弃权不操作（ABSTAIN），暂不下单",
+            raw_action: "ABSTAIN",
+            approved_action: "ABSTAIN",
+            delta_g: 0,
+            horizon: "1w",
+            expected_net_return: 0.0204,
+            net_return_lcb: -0.0565,
+            win_probability: 0.33,
+            expected_cost: null,
+            uncertainty: 0.0477,
+            reason_codes: ["NEWS_RISK_ACTIVE"],
+            risk_flags: ["NEWS_RISK_MONETARY_jd_news_739673391"],
+            risk_flag_details: [
+              {
+                flag: "NEWS_RISK_MONETARY_jd_news_739673391",
+                kind: "news",
+                event_id: "jd_news_739673391",
+                event_type: "MONETARY",
+                title: "美联储释放鹰派信号，市场下调年内降息预期",
+                summary: "通胀黏性导致降息预期降温，短线压制金价。",
+                severity: 0.85,
+              },
+            ],
+            risk_violations: [],
+            quote_id: "q_001",
+          },
+        }}
+        jdHoldings={null}
+        jdHoldingsMessage={null}
+        holdingsConfirmedAt={null}
+        liveFailed={false}
+        quotesFailed={false}
+        newsOverview={null}
+        products={[]}
+        quoteStatuses={[]}
+        alerts={[]}
+        alertsLoaded={true}
+        alertsFailed={false}
+        evaluation={null}
+        focusAlertId={null}
+        onAlertFocused={vi.fn()}
+        busyAction={null}
+        onNavigate={vi.fn()}
+        onEvaluateLive={vi.fn()}
+        onConfirmAlert={vi.fn()}
+        onDeclineAlert={vi.fn()}
+        onExecuteAlert={vi.fn(async () => true)}
+        onReconcileJd={vi.fn()}
+        onStepPaper={vi.fn()}
+        onRefresh={vi.fn()}
+        refreshing={false}
+      />
+    );
+
+    expect(screen.getByText(/高危资讯风控拦截/)).toBeTruthy();
+    expect(screen.getByText("货币政策")).toBeTruthy();
+    expect(screen.getByText("美联储释放鹰派信号，市场下调年内降息预期")).toBeTruthy();
+    expect(screen.getByText("通胀黏性导致降息预期降温，短线压制金价。")).toBeTruthy();
+    expect(screen.queryByText(/NEWS_RISK_MONETARY_jd_news_739673391/)).toBeNull();
+  });
 });
