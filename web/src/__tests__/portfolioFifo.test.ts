@@ -56,4 +56,33 @@ describe("computeFifoOrders", () => {
     expect(enriched[2].lotStatus).toBe("UNFILLED");
     expect(enriched[2].remainingGrams).toBe(0);
   });
+
+  it("支持部分成交订单（PARTIALLY_FILLED）按实际成交克重参与 FIFO 持仓核算", () => {
+    const orders: OrderEvent[] = [
+      makeOrder({
+        client_order_id: "b_partial",
+        direction: "BUY",
+        order_type: "LIMIT",
+        requested_grams: 10,
+        filled_grams: 4,
+        limit_price: 605,
+        execution_price: 600,
+        state: "PARTIALLY_FILLED",
+      }),
+      makeOrder({
+        client_order_id: "s_partial",
+        direction: "SELL",
+        requested_grams: 2,
+        filled_grams: 1.5,
+        execution_price: 620,
+        state: "PARTIALLY_FILLED",
+      }),
+    ];
+
+    const enriched = computeFifoOrders(orders, 610);
+    expect(enriched[0].lotStatus).toBe("PARTIAL");
+    expect(enriched[0].remainingGrams).toBeCloseTo(2.5, 6);
+    expect(enriched[0].lotPnl).toBeCloseTo(25, 6);
+    expect(enriched[1].lotStatus).toBe("SELL");
+  });
 });

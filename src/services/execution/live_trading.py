@@ -93,6 +93,7 @@ class LiveTradingService:
         portfolio_max_gold_exposure_pct: float = 0.60,
         strategy_eval: StrategyEvaluationService | None = None,
         auxiliary_strategies: Sequence[LiveAuxiliaryStrategy] = (),
+        quote_max_age_seconds: float | None = None,
     ) -> None:
         self._lock = RLock()
         self._quotes = quotes
@@ -115,6 +116,7 @@ class LiveTradingService:
         self._timesfm_enabled = timesfm_enabled
         self._timesfm_context_length = timesfm_context_length
         self._portfolio_max_gold_exposure_pct = portfolio_max_gold_exposure_pct
+        self._quote_max_age_seconds = quote_max_age_seconds
         self._strategy_eval = strategy_eval or StrategyEvaluationService(
             feature_engine=feature_engine,
             predictor=predictor,
@@ -667,6 +669,7 @@ class LiveTradingService:
             as_of=now,
             product_code=product_code,
             exclude_synthetic=True,
+            max_age_seconds=self._quote_max_age_seconds,
         )
         is_reference_estimated = False
         reference_missing_source_time = False

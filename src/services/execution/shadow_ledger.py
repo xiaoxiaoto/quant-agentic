@@ -128,6 +128,8 @@ class ShadowLedger:
                         bank_order_id=order.bank_order_id,
                         timestamp=order.bank_event_at or order.received_at,
                         order_type=order.order_type,
+                        requested_grams=order.requested_grams,
+                        limit_price=order.limit_price,
                     )
                 else:
                     self.record_sell(
@@ -139,6 +141,8 @@ class ShadowLedger:
                         timestamp=order.bank_event_at or order.received_at,
                         order_type=order.order_type,
                         allow_interest_shortfall=True,
+                        requested_grams=order.requested_grams,
+                        limit_price=order.limit_price,
                     )
                 if is_jd_history and not jd_anchored:
                     jd_prefix.append(order)
@@ -217,6 +221,9 @@ class ShadowLedger:
         timestamp: datetime | None = None,
         order_type: str = "MARKET",
         persist_callback: Callable[[OrderEvent], None] | None = None,
+        *,
+        requested_grams: float | None = None,
+        limit_price: float | None = None,
     ) -> OrderEvent:
         """记录一笔买入成交并更新持仓与摊薄成本。"""
         with self._lock:
@@ -261,16 +268,18 @@ class ShadowLedger:
             self._gold_total_g = self._round_gold(new_total_g)
             self._gold_available_g = self._round_gold(self._gold_available_g + g_dec)
 
+            effective_requested = requested_grams if requested_grams is not None else grams
             event = OrderEvent(
                 client_order_id=client_order_id,
                 bank_order_id=bank_order_id,
                 order_type=order_type,
                 direction=TradeDirection.BUY,
-                requested_grams=grams,
+                requested_grams=effective_requested,
+                limit_price=limit_price,
                 filled_grams=grams,
                 execution_price=price,
                 fee=float(fee_dec),
-                state=OrderState.FILLED,
+                state=OrderState.PARTIALLY_FILLED if grams < effective_requested - 1e-9 else OrderState.FILLED,
                 bank_event_at=dt,
                 received_at=dt,
             )
@@ -303,6 +312,9 @@ class ShadowLedger:
         order_type: str = "MARKET",
         allow_interest_shortfall: bool = False,
         persist_callback: Callable[[OrderEvent], None] | None = None,
+        *,
+        requested_grams: float | None = None,
+        limit_price: float | None = None,
     ) -> OrderEvent:
         """记录一笔卖出成交并核算已实现盈亏。"""
         with self._lock:
@@ -356,16 +368,18 @@ class ShadowLedger:
             if self._gold_total_g == Decimal("0.0"):
                 self._cost_basis_per_g = None
 
+            effective_requested = requested_grams if requested_grams is not None else grams
             event = OrderEvent(
                 client_order_id=client_order_id,
                 bank_order_id=bank_order_id,
                 order_type=order_type,
                 direction=TradeDirection.SELL,
-                requested_grams=grams,
+                requested_grams=effective_requested,
+                limit_price=limit_price,
                 filled_grams=grams,
                 execution_price=price,
                 fee=float(fee_dec),
-                state=OrderState.FILLED,
+                state=OrderState.PARTIALLY_FILLED if grams < effective_requested - 1e-9 else OrderState.FILLED,
                 bank_event_at=dt,
                 received_at=dt,
             )

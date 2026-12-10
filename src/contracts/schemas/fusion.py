@@ -443,6 +443,14 @@ class FullPipelineExperimentRequest(BaseModel):
         default=False,
         description="是否启用宏观与跨品种联动防御因子（MACRO-DXY、MACRO-US10Y、WG-XAGUSD 金银比，严格 PIT 匹配）",
     )
+    extra_factor_names: list[str] = Field(
+        default_factory=list,
+        description="按盘型显式启用的 RSI 扩展因果因子名称列表（留空则不注入扩展因子）",
+    )
+    excluded_factor_names: list[str] = Field(
+        default_factory=list,
+        description="留一法或消融阶段显式剔除的因子名称列表（留空则不剔除）",
+    )
     max_gold_exposure_pct: float = Field(
         default=0.60, gt=0.0, le=1.0, allow_inf_nan=False, description="组合总黄金敞口上限"
     )

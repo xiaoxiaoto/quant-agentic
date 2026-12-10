@@ -7,8 +7,10 @@
 
 import hashlib
 import math
+import operator
 import re
 import uuid
+from collections import deque
 from datetime import UTC, date, datetime, timedelta
 from threading import RLock
 from zoneinfo import ZoneInfo
@@ -35,6 +37,7 @@ from src.contracts.enums.trading import (
     RiskState,
     TradeDirection,
 )
+from src.repositories.market_bar import MarketBarRepository
 from src.repositories.quote import QuoteRepository
 from src.repositories.runtime_state import RuntimeStateRepository
 from src.services.decision.decision_engine import DecisionEngine
@@ -174,6 +177,9 @@ class PaperTradingService:
         portfolio_max_gold_exposure_pct: float = 0.60,
         state_store: RuntimeStateRepository | None = None,
         strategy_eval: StrategyEvaluationService | None = None,
+        market_bars: MarketBarRepository | None = None,
+        quote_max_age_seconds: float | None = None,
+        execution_delay_seconds: float = 0.0,
     ) -> None:
         self._quotes = quotes
         self._ledger = ledger
@@ -193,6 +199,9 @@ class PaperTradingService:
         self._timesfm_context_length = timesfm_context_length
         self._portfolio_max_gold_exposure_pct = portfolio_max_gold_exposure_pct
         self._state_store = state_store
+        self._market_bars = market_bars
+        self._quote_max_age_seconds = quote_max_age_seconds
+        self._execution_delay_seconds = max(0.0, execution_delay_seconds)
         self._paper_scope = "paper"
         self._jd_paper_scope = "paper_jd"
         self._step_lock = RLock()
@@ -212,6 +221,8 @@ class PaperTradingService:
             if self._state_store is not None
             else RiskState.NORMAL
         )
+        # 京东远程模拟盘权益打点序列（UTC 时间, 权益），用于核算日/周亏损熔断所需的区间盈亏
+        self._jd_equity_marks: list[tuple[datetime, float]] = []
         self._strategy_eval = strategy_eval or StrategyEvaluationService(
             feature_engine=feature_engine,
             predictor=predictor,
@@ -239,32 +250,78 @@ class PaperTradingService:
     def _now(self) -> datetime:
         return datetime.now(UTC)
 
+    def _compute_jd_period_pnl(self, snap: AccountSnapshot, mark_price: float, as_of: datetime) -> tuple[float, float]:
+        """记录京东远程模拟盘当前权益打点，并按权益差核算当日（北京时间）与近 7 日区间盈亏。
+
+        基准取区间起点前最后一个打点；区间起点前无打点（如进程刚启动）时退化为区间内最早打点。
+        """
+        equity = snap.cash_available + snap.cash_frozen + snap.gold_total_g * mark_price
+        as_of_utc = as_of.astimezone(UTC) if as_of.tzinfo is not None else as_of.replace(tzinfo=UTC)
+        if not math.isfinite(equity):
+            return 0.0, 0.0
+        self._jd_equity_marks.append((as_of_utc, equity))
+        self._jd_equity_marks.sort(key=operator.itemgetter(0))
+        retain_after = as_of_utc - timedelta(days=8)
+        self._jd_equity_marks = [m for m in self._jd_equity_marks if m[0] >= retain_after]
+        visible = [m for m in self._jd_equity_marks if m[0] <= as_of_utc]
+
+        def _baseline(start: datetime) -> float:
+            before = [value for ts, value in visible if ts <= start]
+            if before:
+                return before[-1]
+            return next(value for ts, value in visible if ts >= start)
+
+        day_start = (
+            as_of_utc.astimezone(self._SHANGHAI_TZ).replace(hour=0, minute=0, second=0, microsecond=0).astimezone(UTC)
+        )
+        week_start = as_of_utc - timedelta(days=7)
+        return round(equity - _baseline(day_start), 2), round(equity - _baseline(week_start), 2)
+
     @staticmethod
     def _visible_at(quote: QuoteRaw) -> datetime:
         return max(quote.quote_at, quote.received_at, quote.available_at or quote.received_at)
 
     def _resolve_local_quote(self, *, product_code: str, as_of: datetime) -> QuoteRaw | None:
         """优先读取真实双边报价；开启合成桥接开关时与实时参考价比较新旧，谁更新使用谁。"""
-        real_quote = self._quotes.get_latest_as_of(as_of=as_of, product_code=product_code, exclude_synthetic=True)
+        real_quote = self._quotes.get_latest_as_of(
+            as_of=as_of,
+            product_code=product_code,
+            exclude_synthetic=True,
+            max_age_seconds=self._quote_max_age_seconds,
+        )
         if not self._synthetic_quote_enabled:
             return real_quote
 
-        synthetic_quote = self._quotes.get_latest_as_of(as_of=as_of, product_code=product_code, exclude_synthetic=False)
+        synthetic_quote = self._quotes.get_latest_as_of(
+            as_of=as_of,
+            product_code=product_code,
+            exclude_synthetic=False,
+            max_age_seconds=self._quote_max_age_seconds,
+        )
         if synthetic_quote is not None and not synthetic_quote.is_synthetic:
             synthetic_quote = None
 
         if self._live_quotes is not None:
             ref = self._live_quotes.latest(self._synthetic_reference_product)
+            # 仅允许质量正常且具备源时间的参考价合成双边报价，陈旧、缺口与异常参考价一律排除
             if (
                 ref is not None
                 and ref.unit == "CNY/g"
                 and ref.price > 0
-                and ref.quality_state != DataQualityState.ANOMALY
+                and ref.quality_state == DataQualityState.NORMAL
+                and ref.quote_at is not None
             ):
                 ref_visible = ref.available_at or ref.received_at
                 ref_visible_utc = ref_visible.astimezone(UTC) if ref_visible.tzinfo else ref_visible.replace(tzinfo=UTC)
+                ref_quote_utc = (
+                    ref.quote_at.astimezone(UTC) if ref.quote_at.tzinfo else ref.quote_at.replace(tzinfo=UTC)
+                )
                 as_of_utc = as_of.astimezone(UTC) if as_of.tzinfo else as_of.replace(tzinfo=UTC)
-                if ref_visible_utc <= as_of_utc:
+                within_age = (
+                    self._quote_max_age_seconds is None
+                    or (as_of_utc - ref_quote_utc).total_seconds() <= self._quote_max_age_seconds
+                )
+                if ref_visible_utc <= as_of_utc and within_age:
                     candidate = self.build_synthetic_quote(
                         ref,
                         product_code=product_code,
@@ -281,6 +338,74 @@ class PaperTradingService:
         if self._visible_at(synthetic_quote) > self._visible_at(real_quote):
             return synthetic_quote
         return real_quote
+
+    def _quote_age_seconds(self, quote: QuoteRaw, as_of: datetime) -> float:
+        """计算决策时点相对报价源时间的时效（秒）。"""
+        quote_utc = quote.quote_at.astimezone(UTC) if quote.quote_at.tzinfo else quote.quote_at.replace(tzinfo=UTC)
+        as_of_utc = as_of.astimezone(UTC) if as_of.tzinfo else as_of.replace(tzinfo=UTC)
+        return (as_of_utc - quote_utc).total_seconds()
+
+    def _is_quote_stale(self, quote: QuoteRaw, as_of: datetime) -> bool:
+        """判断报价是否超过决策时效上限（行情断流后的陈旧报价不得进入决策与成交）。"""
+        if self._quote_max_age_seconds is None:
+            return False
+        return self._quote_age_seconds(quote, as_of) > self._quote_max_age_seconds
+
+    @staticmethod
+    def _estimate_latency_drift_pct(history: list[QuoteRaw], delay_seconds: float) -> float:
+        """按近期中间价对数收益估计单位秒方差，折算执行延迟窗口内一倍标准差的不利漂移比例。"""
+        if delay_seconds <= 0.0:
+            return 0.0
+        points: list[tuple[datetime, float]] = []
+        for item in history[-121:]:
+            mid = (item.bid_price + item.ask_price) / 2.0
+            if not math.isfinite(mid) or mid <= 0.0:
+                continue
+            ts = item.quote_at.astimezone(UTC) if item.quote_at.tzinfo else item.quote_at.replace(tzinfo=UTC)
+            points.append((ts, mid))
+        points.sort(key=operator.itemgetter(0))
+        squared_sum = 0.0
+        elapsed_sum = 0.0
+        for (prev_ts, prev_mid), (cur_ts, cur_mid) in zip(points, points[1:], strict=False):
+            elapsed = (cur_ts - prev_ts).total_seconds()
+            if elapsed <= 0.0:
+                continue
+            squared_sum += math.log(cur_mid / prev_mid) ** 2
+            elapsed_sum += elapsed
+        if elapsed_sum <= 0.0:
+            return 0.0
+        return round(math.sqrt(squared_sum / elapsed_sum * delay_seconds), 8)
+
+    def _select_execution_quotes(
+        self,
+        target_quote: QuoteRaw,
+        *,
+        history: list[QuoteRaw],
+        eligible_at: datetime,
+    ) -> tuple[list[QuoteRaw], bool, float]:
+        """优先选择延迟后到达的新报价（allow_prior_quote=False）；无后续报价时回退至决策报价并计入波动漂移。"""
+        if self._execution_delay_seconds > 0.0:
+            window_s = self._quote_max_age_seconds if self._quote_max_age_seconds is not None else 60.0
+            window_end = eligible_at + timedelta(seconds=window_s)
+            candidates = self._quotes.query_pit_series(
+                start_time=target_quote.quote_at,
+                end_time=window_end,
+                as_of=window_end,
+                product_code=target_quote.product_code,
+                exclude_synthetic=not target_quote.is_synthetic,
+            )
+            eligible_utc = eligible_at.astimezone(UTC) if eligible_at.tzinfo else eligible_at.replace(tzinfo=UTC)
+            future_quotes = [
+                q
+                for q in candidates
+                if q.source_id == target_quote.source_id
+                and q.quote_id != target_quote.quote_id
+                and self._visible_at(q) >= eligible_utc
+            ]
+            if future_quotes:
+                return future_quotes, False, 0.0
+        drift_pct = self._estimate_latency_drift_pct(history, self._execution_delay_seconds)
+        return [target_quote], True, drift_pct
 
     def _resolve_basis_ref_cny(self, as_of: datetime) -> float | None:
         """读取最新 CNY/g 基准参考价（默认上金所 Au99.99）以计算内外盘基差特征。"""
@@ -314,6 +439,78 @@ class PaperTradingService:
         filtered = [q for q in history if q.source_id == quote.source_id and q.quote_id != quote.quote_id]
         filtered.append(quote)
         return filtered
+
+    def _resolve_regime_drawdown_state(
+        self,
+        quote: QuoteRaw,
+        *,
+        as_of: datetime,
+    ) -> tuple[float | None, bool]:
+        """按严格因果方式计算当前滚动回撤比例与回滞锁定状态，与全链路评估器口径对齐。"""
+        gate_pct = self._decision.regime_drawdown_gate_pct
+        if gate_pct <= 0.0:
+            return None, False
+
+        lookback_days = self._decision.regime_drawdown_lookback_days
+        as_of_utc = as_of.astimezone(UTC) if as_of.tzinfo is not None else as_of.replace(tzinfo=UTC)
+        # 向前多取缓冲窗口用于预热回滞锁状态，重启后无需额外持久化表即可保持严格一致。
+        warmup_start = as_of_utc - timedelta(days=max(lookback_days * 3, 90))
+        points: list[tuple[datetime, float]] = []
+
+        if self._market_bars is not None:
+            for ref_product in (self._synthetic_reference_product, self._basis_reference_product):
+                if not ref_product:
+                    continue
+                bars = self._market_bars.query_klines_as_of(
+                    ref_product,
+                    "day",
+                    as_of_cutoff=as_of_utc,
+                    start_time=warmup_start,
+                    limit=500,
+                )
+                if bars:
+                    for bar in bars:
+                        ts = bar.bar_time
+                        ts_utc = ts.astimezone(UTC) if ts.tzinfo is not None else ts.replace(tzinfo=UTC)
+                        if bar.close_price > 0.0:
+                            points.append((ts_utc, float(bar.close_price)))
+                    break
+
+        quote_mid = (quote.ask_price + quote.bid_price) / 2.0
+        if math.isfinite(quote_mid) and quote_mid > 0.0:
+            quote_ts = quote.quote_at
+            quote_ts_utc = quote_ts.astimezone(UTC) if quote_ts.tzinfo is not None else quote_ts.replace(tzinfo=UTC)
+            points.append((max(quote_ts_utc, as_of_utc), quote_mid))
+
+        if not points:
+            return None, False
+
+        points.sort(key=operator.itemgetter(0))
+        window = timedelta(days=max(1, lookback_days))
+        dq: deque[tuple[datetime, float]] = deque()
+        reentry_threshold = gate_pct * self._decision.regime_drawdown_reentry_ratio
+        force_exit = self._decision.regime_drawdown_force_exit
+        in_lock = False
+        curr_dd = 0.0
+
+        for ts_utc, price in points:
+            cutoff = ts_utc - window
+            while dq and dq[0][0] < cutoff:
+                dq.popleft()
+            while dq and dq[-1][1] <= price:
+                dq.pop()
+            dq.append((ts_utc, price))
+            peak = dq[0][1]
+            curr_dd = max(0.0, (peak - price) / peak) if peak > 0.0 else 0.0
+            if force_exit:
+                if curr_dd >= gate_pct:
+                    in_lock = True
+                elif curr_dd <= reentry_threshold:
+                    in_lock = False
+            else:
+                in_lock = curr_dd >= gate_pct
+
+        return round(curr_dd, 6), in_lock
 
     @staticmethod
     def _unwrap_jd_payload(payload: JsonValue) -> dict[str, JsonValue]:
@@ -790,7 +987,11 @@ class PaperTradingService:
         spread_pct: float = 0.002,
         as_of: datetime | None = None,
     ) -> QuoteRaw:
-        """将 CNY/g 单边参考价按配置点差合成为仅限模拟盘使用的双边报价。"""
+        """将 CNY/g 单边参考价按配置点差合成为仅限模拟盘使用的双边报价。
+
+        合成报价继承参考价的数据质量状态，仅当参考价为 NORMAL 且具备源时间时才标记为可成交，
+        避免陈旧（STALE）或缺口（GAP）参考价被“洗白”为正常可成交报价。
+        """
         if reference.unit != "CNY/g":
             raise ValueError(f"仅支持 CNY/g 单位的参考行情合成双边报价，当前单位：{reference.unit}")
         half = spread_pct / 2.0
@@ -808,6 +1009,9 @@ class PaperTradingService:
             as_of_utc = as_of.astimezone(UTC) if as_of.tzinfo else as_of.replace(tzinfo=UTC)
             if source_utc > as_of_utc or received_utc > as_of_utc:
                 raise ValueError("参考行情时间晚于回放时间点，禁止构造前视合成报价")
+        quality_state = reference.quality_state
+        if reference.quote_at is None and quality_state == DataQualityState.NORMAL:
+            quality_state = DataQualityState.GAP
         return QuoteRaw(
             quote_id=f"syn_{reference.product_code}_{reference.quote_id}",
             source_id=f"SYNTHETIC_{reference.product_code}",
@@ -817,10 +1021,10 @@ class PaperTradingService:
             quote_at=source_time,
             received_at=effective_received,
             available_at=effective_received,
-            is_tradable=True,
+            is_tradable=quality_state == DataQualityState.NORMAL,
             is_synthetic=True,
             payload_hash=reference.payload_hash,
-            quality_state=DataQualityState.NORMAL,
+            quality_state=quality_state,
         )
 
     def step_local(
@@ -851,6 +1055,18 @@ class PaperTradingService:
                     snapshot=self._ledger.take_snapshot(now),
                     message=f"未找到标的 {product_code} 在当前时点可用的 PIT 报价，跳过本次模拟步骤",
                 )
+            if self._is_quote_stale(target_quote, now):
+                return PaperStepResult(
+                    as_of=now,
+                    product_code=target_quote.product_code,
+                    quote_id=target_quote.quote_id,
+                    risk_violations=["STALE_DECISION_QUOTE"],
+                    snapshot=self._ledger.take_snapshot(now),
+                    message=(
+                        f"报价 {target_quote.quote_id} 距决策时点 {self._quote_age_seconds(target_quote, now):.0f}s，"
+                        f"超过 {self._quote_max_age_seconds:.0f}s 时效上限（疑似行情断流），跳过本次模拟步骤"
+                    ),
+                )
 
             history = self._load_history_for_quote(target_quote, as_of=now)
             basis_ref_cny = self._resolve_basis_ref_cny(now)
@@ -871,6 +1087,7 @@ class PaperTradingService:
 
             snap = self._ledger.take_snapshot(now)
             daily_pnl, weekly_pnl = self._ledger.compute_period_pnl(now, target_quote.bid_price)
+            rolling_dd, dd_locked = self._resolve_regime_drawdown_state(target_quote, as_of=now)
             eval_res = self._strategy_eval.evaluate_from_features(
                 quote=target_quote,
                 features_by_horizon=features_by_horizon,
@@ -882,6 +1099,8 @@ class PaperTradingService:
                 daily_pnl=daily_pnl,
                 weekly_pnl=weekly_pnl,
                 apply_portfolio_exposure_gate=True,
+                rolling_drawdown_pct=rolling_dd,
+                drawdown_locked=dd_locked,
             )
             pred = eval_res.primary_prediction
             raw_dec = eval_res.raw_decision
@@ -905,7 +1124,10 @@ class PaperTradingService:
                     direction=direction,
                 )
                 existing_order = self._execution.query_order(client_order_id)
-                if existing_order is not None and existing_order.state == OrderState.FILLED:
+                if existing_order is not None and existing_order.state in (
+                    OrderState.FILLED,
+                    OrderState.PARTIALLY_FILLED,
+                ):
                     order = existing_order
                     fill = RFQFillResult(
                         fill_id=f"fill_idem_{existing_order.client_order_id}",
@@ -960,18 +1182,25 @@ class PaperTradingService:
                             direction=direction,
                             grams=abs(approved_dec.delta_g),
                         )
+                    eligible_at = now + timedelta(seconds=self._execution_delay_seconds)
+                    exec_quotes, use_prior_quote, latency_drift_pct = self._select_execution_quotes(
+                        target_quote,
+                        history=history,
+                        eligible_at=eligible_at,
+                    )
                     rfq_req = RFQRequest(
                         request_id=client_order_id,
                         direction=direction,
                         grams=abs(approved_dec.delta_g),
                         decision_time=now,
-                        eligible_at=now,
+                        eligible_at=eligible_at,
                         is_programmatic=True,
+                        latency_drift_pct=latency_drift_pct,
                     )
                     fill = self._rfq.simulate_execution(
                         rfq_req,
-                        candidate_quotes=[target_quote],
-                        allow_prior_quote=True,
+                        candidate_quotes=exec_quotes,
+                        allow_prior_quote=use_prior_quote,
                     )
                     try:
                         order = self._execution.process_fill(client_order_id=client_order_id, fill_result=fill)
@@ -985,9 +1214,14 @@ class PaperTradingService:
                         order = self._execution.process_fill(client_order_id=client_order_id, fill_result=fill)
                     if fill.is_filled:
                         self._ledger.mark_to_market(target_quote.bid_price)
+                        partial_tag = (
+                            f"（部分成交 {fill.filled_grams}/{rfq_req.grams}g，剩余撤销）"
+                            if fill.filled_grams < rfq_req.grams
+                            else ""
+                        )
                         message = (
                             f"本地模拟成交：{direction.value} {fill.filled_grams}g @ {fill.filled_price}，"
-                            f"手续费 {fill.fee_cny} 元"
+                            f"手续费 {fill.fee_cny} 元{partial_tag}"
                         )
                     else:
                         message = f"本地模拟未成交：{fill.rejection_reason or 'UNKNOWN'}"
@@ -1021,12 +1255,13 @@ class PaperTradingService:
         *,
         direction: TradeDirection,
         grams: float,
+        limit_price: float | None = None,
         product_code: str = "GOLD_ACCUMULATION",
         quote: QuoteRaw | None = None,
         as_of: datetime | None = None,
         client_order_id: str | None = None,
     ) -> tuple[OrderEvent, RFQFillResult]:
-        """手动提交一笔本地影子模拟盘委托并按当前 PIT 报价撮合；支持调用方请求级幂等键。"""
+        """手动提交一笔本地影子模拟盘委托并按当前 PIT 报价撮合；支持限价与调用方请求级幂等键。"""
         now = as_of or self._now()
         if client_order_id is not None:
             normalized_id = (
@@ -1050,29 +1285,45 @@ class PaperTradingService:
         target_quote = quote or self._resolve_local_quote(product_code=product_code, as_of=now)
         if target_quote is None:
             raise ValueError(f"未找到标的 {product_code} 的可用 PIT 报价，无法完成本地模拟撮合")
+        if self._is_quote_stale(target_quote, now):
+            raise ValueError(
+                f"报价 {target_quote.quote_id} 距当前时点 {self._quote_age_seconds(target_quote, now):.0f}s，"
+                f"超过 {self._quote_max_age_seconds:.0f}s 时效上限（疑似行情断流），无法完成本地模拟撮合"
+            )
 
         logger.info(
-            "提交本地影子模拟盘手动委托 order_id=%s product=%s direction=%s grams=%.4f",
+            "提交本地影子模拟盘手动委托 order_id=%s product=%s direction=%s grams=%.4f limit_price=%s",
             normalized_id,
             product_code,
             direction.value,
             grams,
+            limit_price,
         )
         self._execution.submit_order(
             client_order_id=normalized_id,
             direction=direction,
             grams=grams,
+            limit_price=limit_price,
         )
-        # 以实际下单时点为决策和可执行时间，RFQ 引擎将按该时点校验报价是否过期
+        history = self._load_history_for_quote(target_quote, as_of=now)
+        eligible_at = now + timedelta(seconds=self._execution_delay_seconds)
+        exec_quotes, use_prior_quote, latency_drift_pct = self._select_execution_quotes(
+            target_quote,
+            history=history,
+            eligible_at=eligible_at,
+        )
+        # 按模拟执行延迟推进可执行时点：优先使用延迟后新报价，无后续报价时沿用决策报价并计入波动漂移
         rfq_req = RFQRequest(
             request_id=normalized_id,
             direction=direction,
             grams=grams,
             decision_time=now,
-            eligible_at=now,
+            eligible_at=eligible_at,
             is_programmatic=False,
+            limit_price=limit_price,
+            latency_drift_pct=latency_drift_pct,
         )
-        fill = self._rfq.simulate_execution(rfq_req, candidate_quotes=[target_quote], allow_prior_quote=True)
+        fill = self._rfq.simulate_execution(rfq_req, candidate_quotes=exec_quotes, allow_prior_quote=use_prior_quote)
         order = self._execution.process_fill(client_order_id=normalized_id, fill_result=fill)
         if fill.is_filled:
             self._ledger.mark_to_market(target_quote.bid_price)
@@ -1320,6 +1571,18 @@ class PaperTradingService:
                 snapshot=empty_snap,
                 message=f"未找到标的 {product_code} 在当前时点可用的 PIT 报价，跳过本次京东模拟盘步骤",
             )
+        if self._is_quote_stale(target_quote, now):
+            return PaperStepResult(
+                as_of=now,
+                product_code=target_quote.product_code,
+                quote_id=target_quote.quote_id,
+                risk_violations=["STALE_DECISION_QUOTE"],
+                snapshot=empty_snap,
+                message=(
+                    f"报价 {target_quote.quote_id} 距决策时点 {self._quote_age_seconds(target_quote, now):.0f}s，"
+                    f"超过 {self._quote_max_age_seconds:.0f}s 时效上限（疑似行情断流），跳过本次京东模拟盘步骤"
+                ),
+            )
 
         account_payload = await self._jd_gold.trade.get_or_init_sim_account(account_type=account_type)
         overview_payload = await self._jd_gold.trade.get_sim_trade_overview(account_type=account_type)
@@ -1356,6 +1619,8 @@ class PaperTradingService:
                 if stored_sig is not None:
                     self._jd_last_signal_at = stored_sig
 
+            jd_daily_pnl, jd_weekly_pnl = self._compute_jd_period_pnl(snap, target_quote.bid_price, now)
+            rolling_dd, dd_locked = self._resolve_regime_drawdown_state(target_quote, as_of=now)
             eval_res = self._strategy_eval.evaluate_from_features(
                 quote=target_quote,
                 features_by_horizon=features_by_horizon,
@@ -1364,9 +1629,11 @@ class PaperTradingService:
                 as_of=now,
                 last_signal_at=self._jd_last_signal_at,
                 risk_state=self._jd_risk_state,
-                daily_pnl=0.0,
-                weekly_pnl=0.0,
+                daily_pnl=jd_daily_pnl,
+                weekly_pnl=jd_weekly_pnl,
                 apply_portfolio_exposure_gate=True,
+                rolling_drawdown_pct=rolling_dd,
+                drawdown_locked=dd_locked,
             )
             pred = eval_res.primary_prediction
             raw_dec = eval_res.raw_decision

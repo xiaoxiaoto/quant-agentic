@@ -727,12 +727,30 @@ export interface OrderEvent {
   order_type: string;
   direction: "BUY" | "SELL" | string;
   requested_grams: number;
+  limit_price?: number | null;
   filled_grams: number | null;
   execution_price: number | null;
   fee: number | null;
   state: string;
   bank_event_at?: string | null;
   received_at: string | null;
+}
+
+export interface RFQFillResult {
+  fill_id: string;
+  request_id: string;
+  is_filled: boolean;
+  filled_price: number | null;
+  filled_grams: number;
+  fee_cny: number;
+  slippage_cny: number;
+  filled_at: string | null;
+  rejection_reason: string | null;
+}
+
+export interface LocalPaperOrderResponse {
+  order: OrderEvent;
+  fill: RFQFillResult;
 }
 
 export interface JDHoldingItem {

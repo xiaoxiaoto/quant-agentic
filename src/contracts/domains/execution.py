@@ -37,6 +37,15 @@ class RFQRequest(BaseModel):
         default=False,
         description="是否为程序化自动执行（False 为人工确认路径）",
     )
+    limit_price: float | None = Field(
+        default=None,
+        description="可选委托限价（买单上限或卖单下限，元/克）",
+    )
+    latency_drift_pct: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="执行延迟窗口内按已实现波动率折算的额外不利价格漂移比例",
+    )
 
 
 class RFQFillResult(BaseModel):

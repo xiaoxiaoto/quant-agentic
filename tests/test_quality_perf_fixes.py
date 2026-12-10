@@ -173,14 +173,14 @@ def test_manual_paper_order_rejects_stale_quote_and_uses_submission_time(tmp_pat
         old_quote = _quote("q_jan", jan)
         runtime.quotes.save_quote(old_quote)
 
-        _, stale_fill = runtime.paper.submit_local_order(direction=TradeDirection.BUY, grams=1.0, as_of=nov)
-        assert stale_fill.is_filled is False
+        with pytest.raises(ValueError, match="未找到标的 GOLD_ACCUMULATION 的可用 PIT 报价"):
+            runtime.paper.submit_local_order(direction=TradeDirection.BUY, grams=1.0, as_of=nov)
 
         fresh_quote = _quote("q_nov", nov - timedelta(seconds=5))
         runtime.quotes.save_quote(fresh_quote)
         _, fresh_fill = runtime.paper.submit_local_order(direction=TradeDirection.BUY, grams=1.0, as_of=nov)
         assert fresh_fill.is_filled is True
-        assert fresh_fill.filled_at == nov
+        assert fresh_fill.filled_at == nov + timedelta(seconds=runtime.settings.paper_execution_delay_seconds)
     finally:
         asyncio.run(runtime.close())
 

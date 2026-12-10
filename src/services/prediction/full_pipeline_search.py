@@ -2403,6 +2403,30 @@ class FullPipelineSearchService:
         return -1e18
 
     @staticmethod
+    def compute_regime_balanced_score(
+        *,
+        per_fold_returns_pct: Sequence[float],
+        per_fold_max_drawdowns_pct: Sequence[float],
+        per_fold_trading_days: Sequence[int] | None = None,
+        drawdown_soft_cap_pct: float = 5.0,
+    ) -> float:
+        """计算体制平衡滚动综合得分：兼顾中位折、最差折与均值折 Calmar，并惩罚超限回撤。"""
+        if not per_fold_returns_pct or len(per_fold_returns_pct) != len(per_fold_max_drawdowns_pct):
+            return -1e18
+        fold_calmars: list[float] = []
+        for idx, (ret_pct, dd_pct) in enumerate(zip(per_fold_returns_pct, per_fold_max_drawdowns_pct, strict=True)):
+            days = per_fold_trading_days[idx] if per_fold_trading_days and idx < len(per_fold_trading_days) else 29
+            ann_ret = float(ret_pct) * (252.0 / max(int(days), 1))
+            calmar = ann_ret / max(float(dd_pct), 1.0)
+            fold_calmars.append(max(-30.0, min(30.0, calmar)))
+        med_c = float(statistics.median(fold_calmars))
+        min_c = min(fold_calmars)
+        mean_c = float(statistics.fmean(fold_calmars))
+        worst_dd = max(float(d) for d in per_fold_max_drawdowns_pct)
+        dd_excess_penalty = 0.50 * max(0.0, worst_dd - drawdown_soft_cap_pct)
+        return round(0.40 * med_c + 0.35 * min_c + 0.25 * mean_c - dd_excess_penalty, 4)
+
+    @staticmethod
     def validate_v1_quote_window_coverage(
         *,
         bars: Sequence[KLineBar],

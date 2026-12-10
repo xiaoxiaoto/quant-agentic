@@ -52,7 +52,7 @@ class ExecutionAdapter:
             if order.bank_order_id is not None:
                 self._id_mapping[order.bank_order_id] = order.client_order_id
             if (
-                order.state == OrderState.FILLED
+                order.state in (OrderState.FILLED, OrderState.PARTIALLY_FILLED)
                 and order.filled_grams is not None
                 and order.execution_price is not None
             ):
@@ -188,7 +188,12 @@ class ExecutionAdapter:
                 if self._fills[client_order_id] != fill_result:
                     raise ValueError("终态订单收到冲突成交回报")
                 return order.model_copy(deep=True)
-            if order.state in (OrderState.FILLED, OrderState.REJECTED, OrderState.CANCELED):
+            if order.state in (
+                OrderState.FILLED,
+                OrderState.PARTIALLY_FILLED,
+                OrderState.REJECTED,
+                OrderState.CANCELED,
+            ):
                 raise ValueError("终态订单不得再次成交")
 
             now_dt = self._now()
@@ -197,9 +202,25 @@ class ExecutionAdapter:
                 self._fills[client_order_id] = fill_result.model_copy(deep=True)
                 return order.model_copy(deep=True)
 
-            if fill_result.filled_grams != order.requested_grams:
-                raise ValueError("成交克重必须与全量委托一致")
+            if not isfinite(fill_result.filled_grams) or fill_result.filled_grams <= 0:
+                raise ValueError("成交克重必须为正且有限")
+            if fill_result.filled_grams > order.requested_grams + 1e-9:
+                raise ValueError("成交克重不得超过委托克重")
+
+            # 限价单核验：买单成交价不得高于限价，卖单成交价不得低于限价
+            if order.limit_price is not None and (
+                (order.direction == TradeDirection.BUY and fill_result.filled_price > order.limit_price)
+                or (order.direction == TradeDirection.SELL and fill_result.filled_price < order.limit_price)
+            ):
+                order.state = OrderState.REJECTED
+                self._fills[client_order_id] = fill_result.model_copy(
+                    update={"is_filled": False, "filled_grams": 0.0, "rejection_reason": "LIMIT_PRICE_NOT_MET"},
+                    deep=True,
+                )
+                return order.model_copy(deep=True)
+
             event_at = fill_result.filled_at or now_dt
+            is_partial = fill_result.filled_grams < order.requested_grams - 1e-9
 
             # 同步记录至本地影子账本
             if order.direction == TradeDirection.BUY:
@@ -210,6 +231,9 @@ class ExecutionAdapter:
                     fee=fill_result.fee_cny,
                     bank_order_id=order.bank_order_id,
                     timestamp=event_at,
+                    order_type=order.order_type,
+                    requested_grams=order.requested_grams,
+                    limit_price=order.limit_price,
                 )
             else:
                 self._ledger.record_sell(
@@ -219,9 +243,12 @@ class ExecutionAdapter:
                     fee=fill_result.fee_cny,
                     bank_order_id=order.bank_order_id,
                     timestamp=event_at,
+                    order_type=order.order_type,
+                    requested_grams=order.requested_grams,
+                    limit_price=order.limit_price,
                 )
 
-            order.state = OrderState.FILLED
+            order.state = OrderState.PARTIALLY_FILLED if is_partial else OrderState.FILLED
             order.filled_grams = fill_result.filled_grams
             order.execution_price = fill_result.filled_price
             order.fee = fill_result.fee_cny

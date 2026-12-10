@@ -78,6 +78,7 @@ def _make_settings(
         kronos_enabled=False,
         news_enabled=False,
         live_quotes_enabled=False,
+        paper_execution_delay_seconds=0.0,
         jd_proactive_auth_enabled=False,
         predictor_backend=predictor_backend,  # type: ignore[arg-type]
         lightgbm_model_dir=lightgbm_model_dir,

@@ -218,9 +218,9 @@ def test_synthetic_paper_quote_bridge_isolated_from_live(tmp_path: Path) -> None
         product_code="GOLD_ACCUMULATION",
         bid_price=600.0,
         ask_price=601.0,
-        quote_at=now - timedelta(days=2),
-        received_at=now - timedelta(days=2),
-        available_at=now - timedelta(days=2),
+        quote_at=now - timedelta(seconds=10),
+        received_at=now - timedelta(seconds=10),
+        available_at=now - timedelta(seconds=10),
         is_tradable=True,
         is_synthetic=False,
     )

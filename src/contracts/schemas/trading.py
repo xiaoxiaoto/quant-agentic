@@ -105,6 +105,11 @@ class PaperOrderRequest(BaseModel):
     product_code: str | None = Field(default=None, min_length=1, description="本地模拟盘产品编码")
     bank: str = Field(default="CZB", min_length=1, description="京东模拟盘银行代码")
     grams: PositiveFloat | None = Field(default=None, allow_inf_nan=False, description="委托克重（克）")
+    limit_price: PositiveFloat | None = Field(
+        default=None,
+        allow_inf_nan=False,
+        description="可选委托限价（元/克，仅本地模拟盘生效，留空按市价成交）",
+    )
     amount: PositiveFloat | None = Field(default=None, allow_inf_nan=False, description="买入金额（仅 jd 引擎）")
     ratio: PositiveFloat | None = Field(default=None, allow_inf_nan=False, description="卖出比例（仅 jd 引擎）")
     confirm: bool = Field(default=False, description="向京东模拟盘下单时的显式确认开关")

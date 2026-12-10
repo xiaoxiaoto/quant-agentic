@@ -29,11 +29,15 @@ class RFQExecutionEngine:
         max_quote_age_seconds: float = 60.0,
         manual_delay_drift_rate: float = 0.0002,
         prog_delay_drift_rate: float = 0.00005,
+        max_fill_grams: float | None = None,
     ) -> None:
+        if max_fill_grams is not None and (not isfinite(max_fill_grams) or max_fill_grams <= 0):
+            raise ValueError("单笔最大可成交克重必须为正且有限")
         self._fee_rule = fee_rule or FeeRule()
         self._max_quote_age_s = max_quote_age_seconds
         self._manual_drift = manual_delay_drift_rate
         self._prog_drift = prog_delay_drift_rate
+        self._max_fill_grams = max_fill_grams
 
     def _now(self) -> datetime:
         return datetime.now(UTC)
@@ -69,10 +73,12 @@ class RFQExecutionEngine:
         self,
         base_price: float,
         is_programmatic: bool,
+        latency_drift_pct: float = 0.0,
     ) -> float:
-        """根据执行路径情景估计延迟漂移与滑点偏差。"""
+        """根据执行路径情景与执行延迟窗口波动率估计不利漂移与滑点偏差。"""
         drift_rate = self._prog_drift if is_programmatic else self._manual_drift
-        slippage = base_price * drift_rate
+        extra_drift = max(latency_drift_pct, 0.0) if isfinite(latency_drift_pct) else 0.0
+        slippage = base_price * (drift_rate + extra_drift)
         return round(slippage, 4)
 
     def simulate_execution(
@@ -89,6 +95,8 @@ class RFQExecutionEngine:
         """
         if not isfinite(request.grams) or request.grams <= 0:
             raise ValueError("请求克重必须为正且有限")
+        if request.limit_price is not None and (not isfinite(request.limit_price) or request.limit_price <= 0):
+            raise ValueError("委托限价必须为正且有限")
         if request.eligible_at < request.decision_time:
             raise ValueError("可成交时间不得早于决策时间")
         fill_id = f"fill_{uuid.uuid4().hex[:10]}"
@@ -134,7 +142,7 @@ class RFQExecutionEngine:
 
         # 3. 计算实际成交价（客户买入看 ask_price，客户卖出看 bid_price）
         base_price = target_quote.ask_price if request.direction == TradeDirection.BUY else target_quote.bid_price
-        slippage = self._estimate_slippage(base_price, request.is_programmatic)
+        slippage = self._estimate_slippage(base_price, request.is_programmatic, request.latency_drift_pct)
 
         if request.direction == TradeDirection.BUY:
             final_price = base_price + slippage
@@ -144,7 +152,29 @@ class RFQExecutionEngine:
             fee_rate = self._fee_rule.sell_fee_rate
 
         final_price = round(final_price, 4)
-        total_trade_amount = Decimal(str(request.grams)) * Decimal(str(final_price))
+
+        # 4. 限价约束核验：买单成交价不得高于限价，卖单成交价不得低于限价
+        if request.limit_price is not None:
+            if request.direction == TradeDirection.BUY and final_price > request.limit_price:
+                return RFQFillResult(
+                    fill_id=fill_id,
+                    request_id=request.request_id,
+                    is_filled=False,
+                    rejection_reason="LIMIT_PRICE_NOT_MET",
+                )
+            if request.direction == TradeDirection.SELL and final_price < request.limit_price:
+                return RFQFillResult(
+                    fill_id=fill_id,
+                    request_id=request.request_id,
+                    is_filled=False,
+                    rejection_reason="LIMIT_PRICE_NOT_MET",
+                )
+
+        # 5. 容量上限约束：配置了单笔最大可成交克重时按部分成交、剩余撤销处理
+        filled_grams = request.grams
+        if self._max_fill_grams is not None and request.grams > self._max_fill_grams:
+            filled_grams = float(Decimal(str(self._max_fill_grams)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
+        total_trade_amount = Decimal(str(filled_grams)) * Decimal(str(final_price))
         fee_cny = float((total_trade_amount * Decimal(str(fee_rate))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
         return RFQFillResult(
@@ -152,7 +182,7 @@ class RFQExecutionEngine:
             request_id=request.request_id,
             is_filled=True,
             filled_price=final_price,
-            filled_grams=request.grams,
+            filled_grams=filled_grams,
             fee_cny=fee_cny,
             slippage_cny=slippage,
             filled_at=max(self._visible_at(target_quote), request.eligible_at),

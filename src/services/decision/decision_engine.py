@@ -41,6 +41,10 @@ class DecisionEngine:
         exit_threshold: float = -0.005,
         fusion_risk_weights: tuple[float, float] | None = None,
         allow_position_additions: bool = True,
+        regime_drawdown_gate_pct: float = 0.0,
+        regime_drawdown_force_exit: bool = False,
+        regime_drawdown_reentry_ratio: float = 0.5,
+        regime_drawdown_lookback_days: int = 28,
     ) -> None:
         self._fee_rule: FeeRule | None = fee_rule
         self._calculator = CostCalculator(fee_rule)
@@ -54,6 +58,10 @@ class DecisionEngine:
         self._cooldown_seconds: float = max(0.0, cooldown_seconds)
         self._use_lcb_gate: bool = use_lcb_gate
         self._max_spread_pct: float = max(0.0, max_spread_pct)
+        self._regime_drawdown_gate_pct: float = max(0.0, regime_drawdown_gate_pct)
+        self._regime_drawdown_force_exit: bool = regime_drawdown_force_exit
+        self._regime_drawdown_reentry_ratio: float = min(1.0, max(0.0, regime_drawdown_reentry_ratio))
+        self._regime_drawdown_lookback_days: int = max(1, regime_drawdown_lookback_days)
 
     def _now(self) -> datetime:
         return datetime.now(UTC)
@@ -77,6 +85,26 @@ class DecisionEngine:
         """返回持仓退出净收益比较阈值。"""
         return self._exit_th
 
+    @property
+    def regime_drawdown_gate_pct(self) -> float:
+        """返回牛熊拐点滚动回撤门控阈值（0 表示禁用）。"""
+        return self._regime_drawdown_gate_pct
+
+    @property
+    def regime_drawdown_force_exit(self) -> bool:
+        """返回触发回撤门控时是否对已持仓主动平仓并启用回滞锁。"""
+        return self._regime_drawdown_force_exit
+
+    @property
+    def regime_drawdown_reentry_ratio(self) -> float:
+        """返回回撤门控回滞解除比例。"""
+        return self._regime_drawdown_reentry_ratio
+
+    @property
+    def regime_drawdown_lookback_days(self) -> int:
+        """返回回撤门控滚动高点统计自然日数。"""
+        return self._regime_drawdown_lookback_days
+
     def for_backtest(
         self,
         *,
@@ -98,6 +126,10 @@ class DecisionEngine:
             exit_threshold=self._exit_th if exit_threshold is None else exit_threshold,
             fusion_risk_weights=self._fusion_risk_weights,
             allow_position_additions=self._allow_position_additions,
+            regime_drawdown_gate_pct=self._regime_drawdown_gate_pct,
+            regime_drawdown_force_exit=self._regime_drawdown_force_exit,
+            regime_drawdown_reentry_ratio=self._regime_drawdown_reentry_ratio,
+            regime_drawdown_lookback_days=self._regime_drawdown_lookback_days,
         )
 
     def is_in_cooldown(self, as_of: datetime, last_signal_at: datetime | None) -> bool:
@@ -119,6 +151,8 @@ class DecisionEngine:
         last_signal_at: datetime | None = None,
         *,
         allow_research_quote: bool = False,
+        rolling_drawdown_pct: float | None = None,
+        drawdown_locked: bool = False,
     ) -> Decision:
         """执行完整分层决策流水线并生成不可变决策指令契约。"""
         dec_id = f"dec_{uuid.uuid4().hex[:12]}"
@@ -191,14 +225,44 @@ class DecisionEngine:
         delta_g = 0.0
         target_inv = account.gold_total_g
 
-        # 开仓条件：按配置使用置信下界 LCB 或期望净收益覆盖门槛阈值，且不在周末禁入窗口
+        dd_blocked = False
+        if self._regime_drawdown_gate_pct > 0.0:
+            if self._regime_drawdown_force_exit:
+                if rolling_drawdown_pct is not None and rolling_drawdown_pct >= self._regime_drawdown_gate_pct:
+                    dd_blocked = True
+                elif (
+                    rolling_drawdown_pct is not None
+                    and rolling_drawdown_pct <= self._regime_drawdown_gate_pct * self._regime_drawdown_reentry_ratio
+                ):
+                    dd_blocked = False
+                else:
+                    dd_blocked = drawdown_locked
+            elif rolling_drawdown_pct is not None:
+                dd_blocked = rolling_drawdown_pct >= self._regime_drawdown_gate_pct
+        if dd_blocked:
+            risk_flags.append("REGIME_DRAWDOWN_GATE_ACTIVE")
+
+        # 开仓条件：按配置使用置信下界 LCB 或期望净收益覆盖门槛阈值，且不在周末禁入窗口与回撤门控锁定内
         entry_metric = primary_pred.net_return_lcb if self._use_lcb_gate else primary_pred.expected_net_return
         metric_tag = "LCB" if self._use_lcb_gate else "EXPECTED"
         if fusion_score is not None and fusion_score < entry_metric:
             entry_metric = fusion_score
             metric_tag = "RISK_ADJUSTED"
-        if entry_metric > self._edge_th:
-            if account.gold_total_g > 0.0 and not self._allow_position_additions:
+        dd_tag = f"{rolling_drawdown_pct:.4f}" if rolling_drawdown_pct is not None else "LOCKED"
+        if self._regime_drawdown_force_exit and dd_blocked:
+            if account.gold_available_g > 0:
+                action = DecisionAction.SELL
+                delta_g = -account.gold_available_g
+                target_inv = account.gold_total_g + delta_g
+                reasons.append(f"FORCE_EXIT_REGIME_DRAWDOWN_{dd_tag}")
+            else:
+                action = DecisionAction.HOLD
+                reasons.append(f"BLOCKED_BY_REGIME_DRAWDOWN_{dd_tag}")
+        elif entry_metric > self._edge_th:
+            if dd_blocked:
+                action = DecisionAction.HOLD
+                reasons.append(f"BLOCKED_BY_REGIME_DRAWDOWN_{dd_tag}")
+            elif account.gold_total_g > 0.0 and not self._allow_position_additions:
                 reasons.append("POSITION_ADDITIONS_DISABLED")
             elif "WEEKEND_RISK_WINDOW" in risk_flags:
                 reasons.append("BLOCKED_BY_WEEKEND_RISK_WINDOW")

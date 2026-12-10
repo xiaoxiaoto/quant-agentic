@@ -73,6 +73,12 @@ class FusionFactorBuilder:
     CROSS_SESSION_FACTOR_NAMES: ClassVar[tuple[str, ...]] = SessionFactorEngine.CROSS_SESSION_FACTOR_NAMES
     BASIS_FACTOR_NAMES: ClassVar[tuple[str, ...]] = SessionFactorEngine.BASIS_FACTOR_NAMES
     SESSION_FACTOR_NAMES: ClassVar[tuple[str, ...]] = SessionFactorEngine.ALL_SESSION_FACTOR_NAMES
+    RSI_FACTOR_NAMES: ClassVar[tuple[str, ...]] = (
+        "ret_skew_20d",
+        "mom_align_3_10_21d",
+        "timesfm_snr",
+        "timesfm_tail_asym",
+    )
 
     @staticmethod
     def _to_utc(dt: datetime) -> datetime:
@@ -374,6 +380,68 @@ class FusionFactorBuilder:
         }
 
     @classmethod
+    def _attach_ohlcv_rsi_factors(
+        cls,
+        *,
+        opens: Sequence[float],
+        highs: Sequence[float],
+        lows: Sequence[float],
+        closes: Sequence[float],
+        timestamps: Sequence[datetime],
+        series_factors: Sequence[dict[str, float | None]],
+        extra_factor_names: Sequence[str],
+        bars_per_day: int,
+    ) -> None:
+        """严格因果计算经 RSI 消融留用的 OHLCV 扩展因子（仅使用 <= idx 历史数据）。"""
+        if not series_factors or not extra_factor_names:
+            return
+        _ = (opens, highs, lows, timestamps)
+        requested = set(extra_factor_names)
+        need_skew = "ret_skew_20d" in requested
+        need_mom_align = "mom_align_3_10_21d" in requested
+        if not (need_skew or need_mom_align):
+            return
+
+        n = len(closes)
+        step = max(1, bars_per_day)
+        for idx in range(n):
+            row = series_factors[idx]
+            curr = float(closes[idx])
+
+            if need_skew:
+                val_sk: float | None = None
+                if idx >= 20 * step:
+                    rets_20 = [
+                        (float(closes[idx - k * step]) / float(closes[idx - (k + 1) * step])) - 1.0
+                        for k in range(20)
+                        if float(closes[idx - (k + 1) * step]) > 0.0
+                    ]
+                    if len(rets_20) >= 12:
+                        arr20 = np.asarray(rets_20, dtype=np.float64)
+                        mu = float(np.mean(arr20))
+                        centered = arr20 - mu
+                        m2 = float(np.mean(centered * centered))
+                        if m2 > 1e-12:
+                            m3 = float(np.mean(centered * centered * centered))
+                            val_sk = round(max(-5.0, min(5.0, m3 / (m2**1.5))), 6)
+                        else:
+                            val_sk = 0.0
+                row["ret_skew_20d"] = val_sk
+
+            if need_mom_align:
+                val_ma: float | None = None
+                if idx >= 21 * step:
+                    c3 = float(closes[idx - 3 * step])
+                    c10 = float(closes[idx - 10 * step])
+                    c21 = float(closes[idx - 21 * step])
+                    if c3 > 0.0 and c10 > 0.0 and c21 > 0.0:
+                        s3 = 1.0 if curr > c3 else (-1.0 if curr < c3 else 0.0)
+                        s10 = 1.0 if curr > c10 else (-1.0 if curr < c10 else 0.0)
+                        s21 = 1.0 if curr > c21 else (-1.0 if curr < c21 else 0.0)
+                        val_ma = round((s3 + s10 + s21) / 3.0, 6)
+                row["mom_align_3_10_21d"] = val_ma
+
+    @classmethod
     def allowed_session_factor_names(
         cls,
         ablation: SessionFactorAblation | None = None,
@@ -442,6 +510,7 @@ class FusionFactorBuilder:
         basis_bars: Sequence[BasisReferenceBar] | None = None,
         max_basis_staleness_seconds: int = 86400,
         session_engine: MarketSessionEngine | None = None,
+        extra_factor_names: Sequence[str] | None = None,
     ) -> dict[str, float | None]:
         """在单个历史/实时时点构建统一命名与口径的融合因子字典。"""
         if not prices or len(timestamps) != len(prices):
@@ -578,7 +647,63 @@ class FusionFactorBuilder:
             factors["hmm_switch_prob"] = None
             factors["hmm_duration_bars"] = None
 
+        if extra_factor_names:
+            eff_opens = opens if opens is not None and len(opens) == len(prices) else prices
+            eff_highs = highs if highs is not None and len(highs) == len(prices) else prices
+            eff_lows = lows if lows is not None and len(lows) == len(prices) else prices
+            utc_ts = [cls._to_utc(ts) for ts in timestamps]
+            bars_per_day = cls._resolve_bars_per_day(bar_interval, utc_ts, len(prices) - 1)
+            point_list: list[dict[str, float | None]] = [{} for _ in range(len(prices) - 1)] + [factors]
+            cls._attach_ohlcv_rsi_factors(
+                opens=eff_opens,
+                highs=eff_highs,
+                lows=eff_lows,
+                closes=prices,
+                timestamps=utc_ts,
+                series_factors=point_list,
+                extra_factor_names=extra_factor_names,
+                bars_per_day=bars_per_day,
+            )
+            cls.attach_derived_rsi_factors([factors], extra_factor_names)
+
         return factors
+
+    @classmethod
+    def attach_derived_rsi_factors(
+        cls,
+        series_factors: Sequence[dict[str, float | None]],
+        extra_factor_names: Sequence[str] | None,
+        *,
+        bars_per_day: int = 1,
+    ) -> None:
+        """在基础、盘段、HMM 与底座因子就绪后，严格因果挂载经 RSI 消融留用的派生因子（仅使用 <= idx 数据）。"""
+        if not series_factors or not extra_factor_names:
+            return
+        _ = bars_per_day
+        requested = set(extra_factor_names)
+        need_tfm_snr = "timesfm_snr" in requested
+        need_tfm_tail = "timesfm_tail_asym" in requested
+        if not (need_tfm_snr or need_tfm_tail):
+            return
+        for row in series_factors:
+            if need_tfm_snr:
+                val_snr: float | None = None
+                t_ret = row.get("timesfm_ret")
+                t_iqr = row.get("timesfm_iqr")
+                if t_ret is not None and t_iqr is not None:
+                    val_snr = round(max(-10.0, min(10.0, float(t_ret) / max(abs(float(t_iqr)), 1e-4))), 6)
+                row["timesfm_snr"] = val_snr
+            if need_tfm_tail:
+                val_tail: float | None = None
+                t_ret = row.get("timesfm_ret")
+                t_q10 = row.get("timesfm_q10")
+                t_q90 = row.get("timesfm_q90")
+                if t_ret is not None and t_q10 is not None and t_q90 is not None:
+                    up_wing = max(0.0, float(t_q90) - float(t_ret))
+                    dn_wing = max(0.0, float(t_ret) - float(t_q10))
+                    denom = up_wing + dn_wing
+                    val_tail = round((up_wing - dn_wing) / denom, 6) if denom > 1e-6 else 0.0
+                row["timesfm_tail_asym"] = val_tail
 
     @classmethod
     def build_bar_series_factors(
@@ -597,6 +722,7 @@ class FusionFactorBuilder:
         basis_bars: Sequence[BasisReferenceBar] | None = None,
         max_basis_staleness_seconds: int = 86400,
         session_engine: MarketSessionEngine | None = None,
+        extra_factor_names: Sequence[str] | None = None,
     ) -> tuple[list[dict[str, float | None]], NDArray[np.float64]]:
         """为 K 线序列逐根构建严格因果基础融合因子与 2 维 HMM 观测矩阵。"""
         n = len(bars)
@@ -795,4 +921,15 @@ class FusionFactorBuilder:
             if base_factors_by_idx is not None:
                 point.update(base_factors_by_idx[idx])
             series_factors.append(point)
+        if extra_factor_names:
+            cls._attach_ohlcv_rsi_factors(
+                opens=opens,
+                highs=highs,
+                lows=lows,
+                closes=closes,
+                timestamps=timestamps,
+                series_factors=series_factors,
+                extra_factor_names=extra_factor_names,
+                bars_per_day=cls._resolve_bars_per_day(bar_interval, timestamps),
+            )
         return series_factors, hmm_obs

@@ -16,17 +16,21 @@ interface EnrichedOrder {
   lotPnl: number | null;
 }
 
+function isOrderExecuted(state: string): boolean {
+  return state === "FILLED" || state === "PARTIALLY_FILLED";
+}
+
 export function computeFifoOrders(orders: OrderEvent[], currentPrice: number | null): EnrichedOrder[] {
   const buyLots: Array<{ idx: number; filled: number; remaining: number }> = [];
   const results: EnrichedOrder[] = orders.map((order) => ({
     order,
-    lotStatus: order.state !== "FILLED" ? "UNFILLED" : order.direction === "BUY" ? "HOLDING" : "SELL",
+    lotStatus: !isOrderExecuted(order.state) ? "UNFILLED" : order.direction === "BUY" ? "HOLDING" : "SELL",
     remainingGrams: 0,
     lotPnl: null,
   }));
 
   orders.forEach((order, idx) => {
-    if (order.state !== "FILLED") return;
+    if (!isOrderExecuted(order.state)) return;
     const grams = order.filled_grams ?? order.requested_grams;
     if (grams <= 0) return;
     if (order.direction === "BUY") {
@@ -75,7 +79,7 @@ interface PortfolioViewProps {
   busyAction: string | null;
   onReconcileJd: () => void;
   onInitLedgerFromJd: () => void;
-  onSubmitPaperOrder: (direction: "BUY" | "SELL", grams: number) => void;
+  onSubmitPaperOrder: (direction: "BUY" | "SELL", grams: number, limitPrice?: number) => void;
 }
 
 export function PortfolioView({
@@ -95,6 +99,7 @@ export function PortfolioView({
   onSubmitPaperOrder,
 }: PortfolioViewProps) {
   const [grams, setGrams] = useState("2");
+  const [limitPrice, setLimitPrice] = useState("");
   const [onlyHolding, setOnlyHolding] = useState(false);
   const [orderDisplayLimit, setOrderDisplayLimit] = useState(50);
   const snap = liveStatus?.snapshot;
@@ -135,6 +140,13 @@ export function PortfolioView({
   const handleOrder = (direction: "BUY" | "SELL") => {
     const val = Number(grams);
     if (!Number.isFinite(val) || val <= 0) return;
+    const trimmedLimit = limitPrice.trim();
+    if (trimmedLimit !== "") {
+      const parsedLimit = Number(trimmedLimit);
+      if (!Number.isFinite(parsedLimit) || parsedLimit <= 0) return;
+      onSubmitPaperOrder(direction, val, parsedLimit);
+      return;
+    }
     onSubmitPaperOrder(direction, val);
   };
 
@@ -474,13 +486,49 @@ export function PortfolioView({
                 </div>
               </div>
 
+              <div>
+                <div className="flex items-center justify-between text-xs mb-1.5">
+                  <span className="text-slate-400">委托限价（选填，留空为市价单）</span>
+                  {limitPrice.trim() !== "" && (
+                    <button
+                      type="button"
+                      onClick={() => setLimitPrice("")}
+                      className="text-[10px] text-slate-400 hover:text-slate-200"
+                    >
+                      清除
+                    </button>
+                  )}
+                </div>
+                <div className="relative">
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    value={limitPrice}
+                    onChange={(e) => setLimitPrice(e.target.value)}
+                    aria-label="委托限价"
+                    className="field w-full px-3.5 py-2 text-sm font-medium outline-none"
+                    placeholder={referenceGoldPrice ? `参考 ¥${referenceGoldPrice.toFixed(2)}` : "留空按市价成交"}
+                  />
+                  <span className="absolute right-3.5 top-1/2 -translate-y-1/2 text-xs text-slate-400">
+                    元/克
+                  </span>
+                </div>
+              </div>
+
               <div className="rounded-lg border border-white/[0.04] bg-white/[0.02] p-2.5 text-[11px] text-slate-400 space-y-1">
                 <div className="flex justify-between">
                   <span>预计现金流</span>
                   <span className="text-slate-200">
-                    {referenceGoldPrice && Number(grams) > 0
-                      ? `¥${(Number(grams) * referenceGoldPrice).toFixed(2)}`
-                      : "—"}
+                    {(() => {
+                      const estPrice =
+                        limitPrice.trim() !== "" && Number(limitPrice) > 0
+                          ? Number(limitPrice)
+                          : referenceGoldPrice;
+                      return estPrice && Number(grams) > 0
+                        ? `¥${(Number(grams) * estPrice).toFixed(2)}`
+                        : "—";
+                    })()}
                   </span>
                 </div>
               </div>
@@ -634,9 +682,19 @@ export function PortfolioView({
                       </td>
                       <td className="px-4 py-2.5 font-semibold text-slate-200 whitespace-nowrap">
                         {(ord.filled_grams ?? ord.requested_grams).toFixed(4)} g
+                        {ord.state === "PARTIALLY_FILLED" && (
+                          <span className="ml-1.5 text-[10px] font-normal text-amber-300">
+                            部分成交 / 委 {ord.requested_grams.toFixed(4)}g
+                          </span>
+                        )}
                       </td>
                       <td className="px-4 py-2.5 text-amber-300 font-semibold whitespace-nowrap">
                         {ord.execution_price != null ? `¥${ord.execution_price.toFixed(2)}` : "—"}
+                        {ord.limit_price != null && (
+                          <span className="ml-1.5 text-[10px] font-normal text-slate-400">
+                            限 ¥{ord.limit_price.toFixed(2)}
+                          </span>
+                        )}
                       </td>
                       <td className="px-4 py-2.5 text-slate-400 whitespace-nowrap">
                         {ord.fee != null ? `¥${ord.fee.toFixed(2)}` : "—"}

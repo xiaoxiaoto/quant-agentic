@@ -80,6 +80,7 @@ class OrderState(DescribedStrEnum):
     CREATED = ("CREATED", "已创建未报送")
     SUBMITTED = ("SUBMITTED", "已报送待确认")
     ACKNOWLEDGED = ("ACKNOWLEDGED", "银行已受理接收")
+    PARTIALLY_FILLED = ("PARTIALLY_FILLED", "部分成交")
     FILLED = ("FILLED", "全部成交完成")
     REJECTED = ("REJECTED", "委托被银行拒绝")
     CANCELED = ("CANCELED", "委托已成功撤销")

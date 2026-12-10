@@ -368,6 +368,9 @@ class FullPipelineEvaluator:
         dxy_ts = [pt[0] for pt in dxy_pts]
         us10y_ts = [pt[0] for pt in us10y_pts]
         xag_ts = [pt[0] for pt in xag_pts]
+        bar_interval = bars[0].interval if bars else "day"
+        bars_per_day = cls._INTERVAL_BARS_PER_DAY.get(bar_interval, 1)
+        gold_5d_step = 5 * bars_per_day
         for idx, bar in enumerate(bars):
             avail = cls.bar_available_at_utc(bar)
             close_p = float(bar.close_price)
@@ -390,9 +393,9 @@ class FullPipelineEvaluator:
             if xag_ts and close_p > 0.0:
                 pos = bisect_right(xag_ts, avail) - 1
                 if pos >= 5 and xag_pts[pos][1] > 0.0 and xag_pts[pos - 5][1] > 0.0:
-                    # 仅使用已完结白银日线与对应历史黄金价构造金银比变化
+                    # 仅使用已完结白银日线与按周期对齐的 5 日前黄金价构造金银比变化
                     curr_ratio = close_p / xag_pts[pos][1]
-                    prev_idx = max(0, idx - 5)
+                    prev_idx = max(0, idx - gold_5d_step)
                     prev_gold = float(bars[prev_idx].close_price)
                     if prev_gold > 0.0:
                         prev_ratio = prev_gold / xag_pts[pos - 5][1]
@@ -529,6 +532,7 @@ class FullPipelineEvaluator:
                 session_ablation=request.session_ablation,
                 include_basis_factors=request.include_basis_factors,
                 basis_bars=basis_bars,
+                extra_factor_names=request.extra_factor_names or None,
             )
             if request.include_macro_cross_factors and macro_cross_series:
                 cls._attach_causal_macro_cross_factors(window_bars, raw_feats, macro_cross_series)
@@ -613,10 +617,20 @@ class FullPipelineEvaluator:
                 kronos_valid_anchor_count = len(kr_anchors)
                 valid_anchor_count = len(active_anchors)
 
+        if request.extra_factor_names:
+            FusionFactorBuilder.attach_derived_rsi_factors(
+                base_feats,
+                request.extra_factor_names,
+                bars_per_day=cls._INTERVAL_BARS_PER_DAY.get(request.kline_interval, 1),
+            )
+
         feature_names = sorted(base_feats[train_start_idx].keys())
         if request.intraday_mode and request.kline_interval != "day":
             # 日内分钟级建模剔除跨周期方向不稳定的宏观噪声特征，保留平稳日内微结构与时段因子
             feature_names = [f for f in feature_names if f not in cls._INTRADAY_EXCLUDED_MACRO_FACTORS]
+        if request.excluded_factor_names:
+            excluded_set = set(request.excluded_factor_names)
+            feature_names = [f for f in feature_names if f not in excluded_set]
         cost_calc = CostCalculator(fee_rule)
         fit_cutoff_avail = cls.bar_available_at_utc(window_bars[fit_end - 1])
         session_cal = (
@@ -3048,6 +3062,8 @@ class FullPipelineEvaluator:
             ),
             basis_cache_sig,
             request.include_macro_cross_factors,
+            tuple(sorted(set(request.extra_factor_names))),
+            tuple(sorted(set(request.excluded_factor_names))),
         )
         fold_val_start_avail = self.bar_available_at_utc(bars[test_start])
         if effective_base_enabled and frozen_base_models is not None:
@@ -3121,6 +3137,7 @@ class FullPipelineEvaluator:
                 ),
                 basis_cache_sig,
                 request.include_macro_cross_factors,
+                tuple(sorted(set(request.extra_factor_names))),
             )
             resolved_macro_cross = (
                 self.load_macro_cross_series(as_of=self.bar_available_at_utc(bars[test_end - 1]))

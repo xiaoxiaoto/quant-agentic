@@ -149,6 +149,8 @@ class StrategyEvaluationService:
         apply_portfolio_exposure_gate: bool = True,
         other_instruments_exposure_cny: float = 0.0,
         allow_research_quote: bool = False,
+        rolling_drawdown_pct: float | None = None,
+        drawdown_locked: bool = False,
     ) -> StrategyEvaluationResult:
         """在已提取特征上执行统一预测、元决策、独立风控与组合敞口门禁。"""
         eff_predictor = predictor or self._predictor
@@ -167,6 +169,8 @@ class StrategyEvaluationService:
             as_of=as_of,
             last_signal_at=last_signal_at,
             allow_research_quote=allow_research_quote,
+            rolling_drawdown_pct=rolling_drawdown_pct,
+            drawdown_locked=drawdown_locked,
         )
         approved_dec, next_risk_state, violations = eff_risk.check_decision(
             decision=raw_dec,

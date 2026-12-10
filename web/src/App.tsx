@@ -344,10 +344,25 @@ export default function App() {
                 return `影子账本已按京东持仓初始化：持仓 ${snap.gold_total_g.toFixed(4)}g，可用现金 ¥${snap.cash_available.toFixed(2)}`;
               });
             }}
-            onSubmitPaperOrder={(direction, grams) =>
+            onSubmitPaperOrder={(direction, grams, limitPrice) =>
               void runAction("paper-order", async () => {
-                await api.submitLocalPaperOrder({ direction, grams });
-                return `本地模拟盘已提交 ${direction === "BUY" ? "买入" : "卖出"} ${grams}g`;
+                const res = await api.submitLocalPaperOrder({
+                  direction,
+                  grams,
+                  ...(limitPrice !== undefined ? { limit_price: limitPrice } : {}),
+                });
+                const side = direction === "BUY" ? "买入" : "卖出";
+                if (!res.fill.is_filled) {
+                  const reason =
+                    res.fill.rejection_reason === "LIMIT_PRICE_NOT_MET"
+                      ? "成交价未满足限价条件"
+                      : (res.fill.rejection_reason ?? "未成交");
+                  return `本地模拟盘${side}未成交：${reason}`;
+                }
+                if (res.order.state === "PARTIALLY_FILLED") {
+                  return `本地模拟盘部分成交：${side} ${res.fill.filled_grams}g / 委 ${grams}g @ ¥${res.fill.filled_price?.toFixed(2) ?? "—"}`;
+                }
+                return `本地模拟盘已成交：${side} ${res.fill.filled_grams}g @ ¥${res.fill.filled_price?.toFixed(2) ?? "—"}`;
               })
             }
           />

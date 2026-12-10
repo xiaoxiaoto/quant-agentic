@@ -59,6 +59,7 @@ const formatCny = (value: number) => value.toLocaleString("zh-CN", {
 
 const RISK_REASONS: Record<string, string> = {
   KILL_SWITCH_ACTIVE: "急停已启用",
+  STALE_DECISION_QUOTE: "报价超时（疑似行情断流）",
   HALT_RECONCILE_ACTIVE: "对账熔断保护",
   WEEKLY_LOSS_LIMIT_BREACHED: "触及周止损上限",
   DAILY_LOSS_LIMIT_BREACHED: "触及日止损上限",

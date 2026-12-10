@@ -33,7 +33,7 @@ from src.contracts.domains.kronos import KronosActiveAssets
 from src.contracts.domains.model_registry import ModelRegistryEntry
 from src.contracts.domains.product import FeeRule
 from src.contracts.domains.reference_quote import ReferenceQuote
-from src.contracts.enums.trading import HoldingPeriod, SessionMode
+from src.contracts.enums.trading import DataQualityState, HoldingPeriod, SessionMode
 from src.contracts.schemas.fusion import FullPipelineSearchReport
 from src.contracts.schemas.jd_auth import JDAuthStatusResponse
 from src.repositories.factor_store import FactorStoreRepository
@@ -369,6 +369,10 @@ class RuntimeDependencies:
             use_lcb_gate=policy.use_lcb_gate if policy else True,
             fusion_risk_weights=(policy.lambda_downside, policy.lambda_uncertainty) if policy else None,
             allow_position_additions=policy.allow_position_additions if policy else True,
+            regime_drawdown_gate_pct=policy.regime_drawdown_gate_pct if policy else 0.0,
+            regime_drawdown_force_exit=policy.regime_drawdown_force_exit if policy else False,
+            regime_drawdown_reentry_ratio=policy.regime_drawdown_reentry_ratio if policy else 0.5,
+            regime_drawdown_lookback_days=policy.regime_drawdown_lookback_days if policy else 28,
         )
         risk_budget = RiskBudget(
             daily_loss_trigger_pct=settings.daily_loss_trigger_pct,
@@ -461,7 +465,7 @@ class RuntimeDependencies:
             predictor=self.predictor,
             decision_engine=self.decision,
             risk_engine=self.risk,
-            rfq_engine=self.rfq,
+            rfq_engine=RFQExecutionEngine(fee_rule=fee_rule, max_fill_grams=settings.rfq_max_fill_grams),
             execution_adapter=self.paper_execution,
             jd_gold=self.jd_gold,
             live_quotes=self.live_quotes,
@@ -474,6 +478,9 @@ class RuntimeDependencies:
             portfolio_max_gold_exposure_pct=settings.portfolio_max_gold_exposure_pct,
             state_store=self.state_store,
             strategy_eval=self.strategy_eval,
+            market_bars=MarketBarRepository(settings.database_path),
+            quote_max_age_seconds=settings.decision_quote_max_age_seconds,
+            execution_delay_seconds=settings.paper_execution_delay_seconds,
         )
         self.jd_sim_trader = JDSimAutoTrader(
             self.paper,
@@ -508,6 +515,7 @@ class RuntimeDependencies:
             portfolio_max_gold_exposure_pct=settings.portfolio_max_gold_exposure_pct,
             strategy_eval=self.strategy_eval,
             auxiliary_strategies=live_aux_strategies,
+            quote_max_age_seconds=settings.decision_quote_max_age_seconds,
         )
         kronos_trainer = KronosTrainer(
             kronos_builder,
@@ -1062,8 +1070,13 @@ class RuntimeDependencies:
         return None
 
     def _bridge_reference_quote(self, quote: ReferenceQuote) -> None:
-        """将配置的 CNY/g 参考行情合成为仅限模拟盘使用的双边报价（标记 is_synthetic=True）。"""
-        if quote.product_code != self.settings.synthetic_paper_reference_product or quote.unit != "CNY/g":
+        """将配置的 CNY/g 正常参考行情合成为仅限模拟盘使用的双边报价（标记 is_synthetic=True）。"""
+        if (
+            quote.product_code != self.settings.synthetic_paper_reference_product
+            or quote.unit != "CNY/g"
+            or quote.quality_state != DataQualityState.NORMAL
+            or quote.quote_at is None
+        ):
             return
         synthetic = PaperTradingService.build_synthetic_quote(
             quote,

@@ -229,6 +229,18 @@ class NewsRiskEngine:
                         "summary": lock_reason,
                     }
                 )
+            elif flag == "REGIME_DRAWDOWN_GATE_ACTIVE":
+                details.append(
+                    {
+                        "flag": flag,
+                        "kind": "system",
+                        "title": "牛熊回撤门控已触发",
+                        "summary": (
+                            "标的相对近 28 日高点回撤触及门控阈值，当前屏蔽新开多仓并在开启破位退出时主动平仓，"
+                            "待回撤回落至回滞解除线以下恢复。"
+                        ),
+                    }
+                )
             else:
                 details.append({"flag": flag, "kind": "system", "title": flag})
         return details

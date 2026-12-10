@@ -158,6 +158,7 @@ async def submit_paper_order(
             runtime.paper.submit_local_order,
             direction=payload.direction,
             grams=payload.grams,
+            limit_price=payload.limit_price,
             product_code=product_code,
             client_order_id=payload.client_order_id,
         )

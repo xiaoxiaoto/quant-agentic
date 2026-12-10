@@ -40,6 +40,7 @@ import type {
   LiveQuoteStatus,
   LiveStatusResponse,
   LiveStepResult,
+  LocalPaperOrderResponse,
   MacroCalendarEvent,
   ModelFamily,
   ModelPromoteRequest,
@@ -231,8 +232,13 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload ?? {}),
     }),
-  submitLocalPaperOrder: (payload: { direction: "BUY" | "SELL"; grams: number; product_code?: string }) =>
-    request<unknown>("/api/v1/paper/orders", {
+  submitLocalPaperOrder: (payload: {
+    direction: "BUY" | "SELL";
+    grams: number;
+    limit_price?: number;
+    product_code?: string;
+  }) =>
+    request<LocalPaperOrderResponse>("/api/v1/paper/orders", {
       method: "POST",
       body: JSON.stringify({ engine: "local", ...payload }),
     }),

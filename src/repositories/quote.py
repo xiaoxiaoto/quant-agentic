@@ -7,7 +7,7 @@
 import hashlib
 import json
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Lock
 
@@ -187,10 +187,12 @@ class QuoteRepository:
         product_code: str = "GOLD_ACCUMULATION",
         *,
         exclude_synthetic: bool = False,
+        max_age_seconds: float | None = None,
     ) -> QuoteRaw | None:
         """获取在指定历史时间点已可见的最优最新行情。
 
-        仅返回 available_at <= as_of 的有效记录，杜绝未来信息穿越。
+        仅返回 available_at <= as_of 的有效记录，杜绝未来信息穿越；
+        指定 max_age_seconds 时额外要求 as_of - quote_at <= max_age_seconds，行情断流后不再返回陈旧报价。
         """
         self._sync_jsonl_files()
         as_of_str = self._format_utc(as_of)
@@ -207,6 +209,9 @@ class QuoteRepository:
         )
         if exclude_synthetic:
             stmt = stmt.where(QuoteRecord.is_synthetic.is_(False))
+        if max_age_seconds is not None:
+            oldest_str = self._format_utc(self._to_utc(as_of) - timedelta(seconds=max_age_seconds))
+            stmt = stmt.where(QuoteRecord.quote_at_utc >= oldest_str)
         with Session(self._engine) as session:
             raw_json = session.execute(stmt).scalar_one_or_none()
         if raw_json is None:

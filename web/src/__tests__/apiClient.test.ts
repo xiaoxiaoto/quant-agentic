@@ -150,4 +150,50 @@ describe("api client contracts", () => {
       message: "京东账户尚未授权或登录态已过期，请先完成授权",
     } satisfies Partial<ApiError>);
   });
+
+  it("submitLocalPaperOrder 正确透传可选 limit_price", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          order: {
+            client_order_id: "paper_manual_1",
+            bank_order_id: null,
+            order_type: "LIMIT",
+            direction: "BUY",
+            requested_grams: 5,
+            limit_price: 612.5,
+            filled_grams: 2,
+            execution_price: 610.0,
+            fee: 0,
+            state: "PARTIALLY_FILLED",
+            received_at: "2026-12-10T02:00:00Z",
+          },
+          fill: {
+            fill_id: "fill_1",
+            request_id: "paper_manual_1",
+            is_filled: true,
+            filled_price: 610.0,
+            filled_grams: 2,
+            fee_cny: 0,
+            slippage_cny: 0.12,
+            filled_at: "2026-12-10T02:00:03Z",
+            rejection_reason: null,
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+
+    const res = await api.submitLocalPaperOrder({ direction: "BUY", grams: 5, limit_price: 612.5 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/v1/paper/orders");
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({
+      engine: "local",
+      direction: "BUY",
+      grams: 5,
+      limit_price: 612.5,
+    });
+    expect(res.order.state).toBe("PARTIALLY_FILLED");
+    expect(res.fill.filled_grams).toBe(2);
+  });
 });
