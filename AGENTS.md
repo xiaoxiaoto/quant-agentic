@@ -25,6 +25,7 @@ All package and project commands use `uv`.
 - `make dev` — start the dev server: `uv run uvicorn main:app --reload --port 8000`.
 - `uv run python main.py` — run the composition root directly (port 8000, reload enabled).
 - `make check-all` — lint, format, typecheck, architecture gates, and tests in one shot.
+- `make ci-check` — read-only quality gates identical to `.github/workflows/python-quality-gates.yml` (`lint`, `format-check`, `typecheck`, `arch-check`, `test`).
 
 ## Safety rails
 
@@ -34,3 +35,22 @@ All package and project commands use `uv`.
 - Keep changes surgical and tied to the request.
 - Preserve existing project-specific guidance when merging this file.
 - Do not confuse root `agents/` instruction files with runtime `src/agents/` application code.
+
+## Rule-Enforcement Table
+
+Every recurring rule must be paired with its highest feasible automated gate. When an operator corrects a repeated mistake whose rule has no enforcement below, upgrade it to an automated check in the same change; once a failure class becomes impossible by construction, remove its row.
+
+| Rule | Enforcement |
+| --- | --- |
+| Layered dependency direction & `apps.https` / `apps.clis` isolation | `.importlinter` (`layers`, `apps_independence`) + `tests/architecture/test_layers.py::test_layered_imports` |
+| `src/services/` horizontal domain DAG & sibling isolation (including deferred/relative imports) | `.importlinter` (`services_layers`) + `tests/architecture/test_layers.py::test_services_layered_imports`, `test_services_subpackages_acyclic` |
+| Non-exempt modules must be class-managed with ordered members | `tests/architecture/test_layers.py::test_class_managed_modules` |
+| `Settings` fields and `.env.example` stay in exact sync | `tests/architecture/test_config_and_di_contracts.py::test_env_example_matches_settings_fields` |
+| `src/configs/__init__.py` has no re-exports; never instantiate `*Settings` group classes directly | `tests/architecture/test_config_and_di_contracts.py::test_configs_init_stays_empty`, `test_no_direct_settings_group_instantiation` |
+| HTTP routers must not construct `RuntimeDependencies`, `ShadowLedger`, or `Settings` directly | `tests/architecture/test_config_and_di_contracts.py::test_http_routers_do_not_construct_runtime_or_ledger_directly` |
+| Production docstrings in Chinese; no planning clause numbers (`§x.y`, `G-n`) in comments/docstrings | `tests/architecture/test_code_conventions.py::test_source_docstrings_are_chinese_and_free_of_clause_numbers` |
+| No naive `datetime.now()` / `datetime.utcnow()`, bare `except`, undefined names, unused vars, mutable defaults | `.ruff.toml` (`DTZ003`, `DTZ005`, `E722`, `F821`, `F841`, `B006`) via `make ci-check` |
+| Local and CI run identical Python quality gates | `Makefile` (`ci-check`) + `.github/workflows/python-quality-gates.yml` |
+| Path boundary validation for HTTP/CLI file arguments | `src/runtime/path_guard.py` (`RuntimePathGuard`) + `tests/unit/test_architecture_optimizations.py`, `tests/test_review_optimizations.py` |
+| PIT cutoff (`available_at <= decision_at`) & no look-ahead bias | `tests/unit/test_anti_leakage_fixes.py`, `tests/unit/test_review_p1_p2_fixes.py`, `tests/unit/test_factor_store_pit.py` |
+| Surgical scope, explicit assumptions, `.env` logical grouping | Manual judgment (code review) |
