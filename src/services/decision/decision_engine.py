@@ -45,6 +45,8 @@ class DecisionEngine:
         regime_drawdown_force_exit: bool = False,
         regime_drawdown_reentry_ratio: float = 0.5,
         regime_drawdown_lookback_days: int = 28,
+        min_hold_seconds: float = 0.0,
+        cost_deadband_multiplier: float = 0.0,
     ) -> None:
         self._fee_rule: FeeRule | None = fee_rule
         self._calculator = CostCalculator(fee_rule)
@@ -62,6 +64,8 @@ class DecisionEngine:
         self._regime_drawdown_force_exit: bool = regime_drawdown_force_exit
         self._regime_drawdown_reentry_ratio: float = min(1.0, max(0.0, regime_drawdown_reentry_ratio))
         self._regime_drawdown_lookback_days: int = max(1, regime_drawdown_lookback_days)
+        self._min_hold_seconds: float = max(0.0, min_hold_seconds)
+        self._cost_deadband_multiplier: float = max(0.0, cost_deadband_multiplier)
 
     def _now(self) -> datetime:
         return datetime.now(UTC)
@@ -105,6 +109,16 @@ class DecisionEngine:
         """返回回撤门控滚动高点统计自然日数。"""
         return self._regime_drawdown_lookback_days
 
+    @property
+    def min_hold_seconds(self) -> float:
+        """返回普通退出信号前的最小持仓保护时长（秒，0 表示禁用）。"""
+        return self._min_hold_seconds
+
+    @property
+    def cost_deadband_multiplier(self) -> float:
+        """返回基于实时往返成本动态放大的无交易区倍率（0 表示仅用静态阈值）。"""
+        return self._cost_deadband_multiplier
+
     def for_backtest(
         self,
         *,
@@ -130,6 +144,8 @@ class DecisionEngine:
             regime_drawdown_force_exit=self._regime_drawdown_force_exit,
             regime_drawdown_reentry_ratio=self._regime_drawdown_reentry_ratio,
             regime_drawdown_lookback_days=self._regime_drawdown_lookback_days,
+            min_hold_seconds=self._min_hold_seconds,
+            cost_deadband_multiplier=self._cost_deadband_multiplier,
         )
 
     def is_in_cooldown(self, as_of: datetime, last_signal_at: datetime | None) -> bool:
@@ -140,6 +156,15 @@ class DecisionEngine:
         last_utc = self._to_utc(last_signal_at)
         elapsed = (now_utc - last_utc).total_seconds()
         return 0.0 <= elapsed < self._cooldown_seconds
+
+    def is_in_min_hold_period(self, as_of: datetime, position_opened_at: datetime | None) -> bool:
+        """判断当前持仓是否仍处于最小持有保护期内，以抑制高摩擦下的频繁震荡卖出。"""
+        if self._min_hold_seconds <= 0 or position_opened_at is None:
+            return False
+        now_utc = self._to_utc(as_of)
+        opened_utc = self._to_utc(position_opened_at)
+        elapsed = (now_utc - opened_utc).total_seconds()
+        return 0.0 <= elapsed < self._min_hold_seconds
 
     def evaluate_decision(
         self,
@@ -153,6 +178,7 @@ class DecisionEngine:
         allow_research_quote: bool = False,
         rolling_drawdown_pct: float | None = None,
         drawdown_locked: bool = False,
+        position_opened_at: datetime | None = None,
     ) -> Decision:
         """执行完整分层决策流水线并生成不可变决策指令契约。"""
         dec_id = f"dec_{uuid.uuid4().hex[:12]}"
@@ -242,6 +268,21 @@ class DecisionEngine:
         if dd_blocked:
             risk_flags.append("REGIME_DRAWDOWN_GATE_ACTIVE")
 
+        # 结合实时双边成本动态收紧无交易区，防止高点差或高费率时段产生负期望往返交易
+        round_trip_cost = self._calculator.total_round_trip_cost_pct(
+            (quote.ask_price - quote.bid_price) / quote.ask_price
+        )
+        effective_entry_th = (
+            max(self._edge_th, self._cost_deadband_multiplier * round_trip_cost)
+            if self._cost_deadband_multiplier > 0.0
+            else self._edge_th
+        )
+        effective_exit_th = (
+            min(self._exit_th, -self._cost_deadband_multiplier * round_trip_cost)
+            if self._cost_deadband_multiplier > 0.0
+            else self._exit_th
+        )
+
         # 开仓条件：按配置使用置信下界 LCB 或期望净收益覆盖门槛阈值，且不在周末禁入窗口与回撤门控锁定内
         entry_metric = primary_pred.net_return_lcb if self._use_lcb_gate else primary_pred.expected_net_return
         metric_tag = "LCB" if self._use_lcb_gate else "EXPECTED"
@@ -249,16 +290,18 @@ class DecisionEngine:
             entry_metric = fusion_score
             metric_tag = "RISK_ADJUSTED"
         dd_tag = f"{rolling_drawdown_pct:.4f}" if rolling_drawdown_pct is not None else "LOCKED"
+        is_forced_drawdown_exit = False
         if self._regime_drawdown_force_exit and dd_blocked:
             if account.gold_available_g > 0:
                 action = DecisionAction.SELL
                 delta_g = -account.gold_available_g
                 target_inv = account.gold_total_g + delta_g
+                is_forced_drawdown_exit = True
                 reasons.append(f"FORCE_EXIT_REGIME_DRAWDOWN_{dd_tag}")
             else:
                 action = DecisionAction.HOLD
                 reasons.append(f"BLOCKED_BY_REGIME_DRAWDOWN_{dd_tag}")
-        elif entry_metric > self._edge_th:
+        elif entry_metric > effective_entry_th:
             if dd_blocked:
                 action = DecisionAction.HOLD
                 reasons.append(f"BLOCKED_BY_REGIME_DRAWDOWN_{dd_tag}")
@@ -279,7 +322,7 @@ class DecisionEngine:
                 quote.ask_price,
                 quote.bid_price,
             )
-            if hold_vs_sell_return < self._exit_th:
+            if hold_vs_sell_return < effective_exit_th:
                 action = DecisionAction.SELL
                 delta_g = -account.gold_available_g
                 target_inv = account.gold_total_g + delta_g
@@ -298,6 +341,17 @@ class DecisionEngine:
             risk_flags.append("COOLDOWN_ACTIVE")
             reasons.append("SIGNAL_COOLDOWN_ACTIVE")
 
+        if (
+            action == DecisionAction.SELL
+            and not is_forced_drawdown_exit
+            and self.is_in_min_hold_period(now_dt, position_opened_at)
+        ):
+            action = DecisionAction.HOLD
+            delta_g = 0.0
+            target_inv = account.gold_total_g
+            risk_flags.append("MIN_HOLD_PERIOD_ACTIVE")
+            reasons.append("SELL_BLOCKED_BY_MIN_HOLD_PERIOD")
+
         return Decision(
             decision_id=dec_id,
             decision_at=now_dt,
@@ -308,9 +362,7 @@ class DecisionEngine:
             expected_net_return=primary_pred.expected_net_return,
             net_return_lcb=primary_pred.net_return_lcb,
             win_probability=primary_pred.win_probability,
-            expected_cost=round(
-                self._calculator.total_round_trip_cost_pct((quote.ask_price - quote.bid_price) / quote.ask_price), 6
-            ),
+            expected_cost=round(round_trip_cost, 6),
             uncertainty=primary_pred.uncertainty,
             risk_flags=risk_flags,
             quality_state=quote.quality_state.value,

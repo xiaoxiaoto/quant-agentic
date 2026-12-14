@@ -20,6 +20,8 @@ class DecisionNetReturnPolicy(BaseModel):
     regime_drawdown_force_exit: bool = False
     regime_drawdown_reentry_ratio: float = Field(default=0.5, ge=0.0, le=1.0, allow_inf_nan=False)
     regime_drawdown_lookback_days: int = Field(default=28, ge=1, le=365)
+    min_hold_seconds: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    cost_deadband_multiplier: float = Field(default=0.0, ge=0.0, le=10.0, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def _validate_threshold_order(self) -> "DecisionNetReturnPolicy":

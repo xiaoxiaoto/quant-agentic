@@ -345,6 +345,8 @@ class RuntimeDependencies:
             regime_drawdown_force_exit=policy.regime_drawdown_force_exit if policy else False,
             regime_drawdown_reentry_ratio=policy.regime_drawdown_reentry_ratio if policy else 0.5,
             regime_drawdown_lookback_days=policy.regime_drawdown_lookback_days if policy else 28,
+            min_hold_seconds=policy.min_hold_seconds if policy else 0.0,
+            cost_deadband_multiplier=policy.cost_deadband_multiplier if policy else 0.0,
         )
         risk_budget = RiskBudget(
             daily_loss_trigger_pct=settings.daily_loss_trigger_pct,
