@@ -30,6 +30,7 @@ Exempt paths are handled outside this ``src`` scan when applicable:
 from __future__ import annotations
 
 import ast
+import configparser
 import pathlib
 
 # 所有已知层名称（用于识别模块所属层）
@@ -63,6 +64,8 @@ LAYER_ORDER: dict[str, int] = {
 APPS_ISOLATED_SUBPACKAGES: set[str] = {"https", "clis"}
 
 SRC_ROOT: pathlib.Path = pathlib.Path(__file__).resolve().parent.parent.parent / "src"
+REPO_ROOT: pathlib.Path = SRC_ROOT.parent
+IMPORTLINTER_PATH: pathlib.Path = REPO_ROOT / ".importlinter"
 
 CLASS_MEMBER_ORDER: dict[str, int] = {
     "private_variable": 0,
@@ -435,3 +438,139 @@ def test_services_subpackages_acyclic() -> None:
             _dfs(node)
 
     assert not cycles, "Service subpackage cyclic dependencies detected:\n  " + "\n  ".join(cycles)
+
+
+def _load_services_layer_order() -> dict[str, int]:
+    """以 `.importlinter` 的 `services_layers` 契约为单一事实来源，解析服务子域层级顺序。"""
+    parser = configparser.ConfigParser()
+    parser.read(IMPORTLINTER_PATH, encoding="utf-8")
+    section = "importlinter:contract:services_layers"
+    assert parser.has_section(section), f"缺少 {section} 契约配置，请检查 {IMPORTLINTER_PATH}"
+    raw_layers = [line.strip() for line in parser.get(section, "layers").splitlines() if line.strip()]
+    # `.importlinter` 自顶向下排列（高层在上、低层在下），反转后索引越大层级越高
+    order: dict[str, int] = {}
+    for idx, line in enumerate(reversed(raw_layers)):
+        for entry in line.split("|"):
+            pkg = entry.strip()
+            assert pkg.startswith("src.services."), f"services_layers 条目必须以 src.services. 开头：{pkg}"
+            domain = pkg.removeprefix("src.services.")
+            order[domain] = idx
+    return order
+
+
+def _find_service_layer_violations(
+    source: str,
+    *,
+    own_domain: str,
+    current_package: tuple[str, ...],
+    display_path: str,
+    layer_order: dict[str, int],
+) -> list[str]:
+    """对单个服务模块执行 `services_layers` 有向分层与同级隔离检查（含延迟与相对导入）。"""
+    own_idx = layer_order[own_domain]
+    try:
+        tree = ast.parse(source, filename=display_path)
+    except SyntaxError as exc:
+        return [f"{display_path}: syntax error — {exc}"]
+
+    violations: list[str] = []
+    seen: set[tuple[int, str]] = set()
+    for module, lineno in _iter_imports(tree, current_package=current_package):
+        if not module.startswith("src.services."):
+            continue
+        parts = module.split(".")
+        if len(parts) < 3:
+            continue
+        target_domain = parts[2]
+        if target_domain == own_domain or target_domain not in layer_order:
+            continue
+        target_idx = layer_order[target_domain]
+        if target_idx >= own_idx:
+            key = (lineno, target_domain)
+            if key not in seen:
+                seen.add(key)
+                relation = "同级隔离" if target_idx == own_idx else "禁止向上反向依赖"
+                violations.append(
+                    f"{display_path}:{lineno}  services.{own_domain} -> services.{target_domain} "
+                    f"({relation}，导入 `{module}`；请将共享逻辑下沉至更低子域或通过 `src/contracts` 注入接口)"
+                )
+    return violations
+
+
+def test_services_layered_imports() -> None:
+    """校验 src/services/ 各子域严格遵守 `.importlinter` 中 `services_layers` 的方向与同级隔离。"""
+    services_root = SRC_ROOT / "services"
+    layer_order = _load_services_layer_order()
+
+    # 校验所有实际子包均已在 `.importlinter` 注册，防止新增子域静默绕过分层契约
+    actual_domains = {
+        child.name
+        for child in services_root.iterdir()
+        if child.is_dir() and not child.name.startswith("__") and (child / "__init__.py").is_file()
+    }
+    unregistered = sorted(actual_domains - set(layer_order))
+    assert not unregistered, (
+        "发现未注册到 `.importlinter` [importlinter:contract:services_layers] 的服务子域："
+        f"{unregistered}。请在 `.importlinter` 中声明其层级位置。"
+    )
+
+    violations: list[str] = []
+    for py in sorted(services_root.rglob("*.py")):
+        rel = py.relative_to(services_root)
+        if len(rel.parts) < 2:
+            continue
+        domain = rel.parts[0]
+        if domain not in layer_order:
+            continue
+        violations.extend(
+            _find_service_layer_violations(
+                py.read_text(encoding="utf-8"),
+                own_domain=domain,
+                current_package=_package_of(py),
+                display_path=str(py.relative_to(REPO_ROOT)),
+                layer_order=layer_order,
+            )
+        )
+
+    assert not violations, "Services subpackage layer violations:\n  " + "\n  ".join(violations)
+
+
+def test_services_layer_violations_catch_deferred_and_sibling_imports() -> None:
+    """用历史反向依赖与同级串台场景验证 `services_layers` AST 门禁可精确拦截延迟与相对导入。"""
+    layer_order = _load_services_layer_order()
+
+    # 1. 历史场景：执行域通过函数内延迟导入反向引用研究域（import-linter 漏检且不成环）
+    v1 = _find_service_layer_violations(
+        "def run_eval():\n"
+        "    from src.services.research import full_pipeline_evaluator\n"
+        "    return full_pipeline_evaluator\n",
+        own_domain="execution",
+        current_package=("src", "services", "execution"),
+        display_path="src/services/execution/sample.py",
+        layer_order=layer_order,
+    )
+    assert len(v1) == 1
+    assert "services.execution -> services.research" in v1[0]
+    assert "禁止向上反向依赖" in v1[0]
+
+    # 2. 同级研究域通过相对导入串台（kronos -> qlib）
+    v2 = _find_service_layer_violations(
+        "from ..qlib import exporter\n",
+        own_domain="kronos",
+        current_package=("src", "services", "kronos"),
+        display_path="src/services/kronos/sample.py",
+        layer_order=layer_order,
+    )
+    assert len(v2) == 1
+    assert "services.kronos -> services.qlib" in v2[0]
+    assert "同级隔离" in v2[0]
+
+    # 3. 合法向下依赖（research -> execution、execution -> decision）应放行
+    v3 = _find_service_layer_violations(
+        "from src.services.execution import shadow_ledger\nfrom ..decision import decision_engine\n",
+        own_domain="research",
+        current_package=("src", "services", "research"),
+        display_path="src/services/research/sample.py",
+        layer_order=layer_order,
+    )
+    assert v3 == []
