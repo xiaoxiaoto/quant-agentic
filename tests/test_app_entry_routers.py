@@ -723,7 +723,7 @@ def test_fusion_pipeline_defaults_and_research_guards(
         FullPipelineSearchReport,
         FullPipelineSnapshotEvidence,
     )
-    from src.services.prediction.full_pipeline_experiment import FullPipelineExperimentService
+    from src.services.research.full_pipeline_experiment import FullPipelineExperimentService
 
     # 1. 无配置时返回内置默认值
     resp_empty = client.get(

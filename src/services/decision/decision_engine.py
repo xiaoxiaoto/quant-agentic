@@ -16,7 +16,7 @@ from src.contracts.domains.feature import ModelPrediction
 from src.contracts.domains.product import FeeRule
 from src.contracts.domains.quote import QuoteRaw
 from src.contracts.enums.trading import DataQualityState, DecisionAction, HoldingPeriod
-from src.services.decision.cost_calculator import CostCalculator
+from src.services.market.cost_calculator import CostCalculator
 from src.services.market.session_calendar import SessionCalendar
 from src.services.prediction.multi_window import MultiWindowFusion
 from src.services.risk.news_risk import NewsRiskEngine

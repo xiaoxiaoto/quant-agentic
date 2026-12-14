@@ -20,7 +20,7 @@ from src.contracts.schemas.timesfm_multifactor import TimesFMPrepareRequest
 from src.repositories.market_bar import MarketBarRepository
 from src.repositories.reference_quote import ReferenceQuoteRepository
 from src.runtime.dependencies import RuntimeDependencies
-from src.services.decision.cost_calculator import CostCalculator
+from src.services.market.cost_calculator import CostCalculator
 
 
 def _runtime(tmp_path: Path) -> RuntimeDependencies:

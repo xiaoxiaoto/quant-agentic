@@ -41,13 +41,13 @@ from src.services.prediction.base_model_factors import (
     BaseModelFactorService,
     SelectedBaseModels,
 )
-from src.services.prediction.full_pipeline_evaluator import (
+from src.services.research.full_pipeline_evaluator import (
     FoldPredictionCacheEntry,
     FullPipelineEvaluator,
     StrictSnapshotBundle,
 )
-from src.services.prediction.full_pipeline_search import FullPipelineSearchService
-from src.services.prediction.universal_base_trainer import UniversalBaseTrainer
+from src.services.research.full_pipeline_search import FullPipelineSearchService
+from src.services.research.universal_base_trainer import UniversalBaseTrainer
 from src.services.risk.news_risk import NewsRiskEngine
 
 

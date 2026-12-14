@@ -140,6 +140,7 @@ class LiveTradingService:
         effective_cash: float,
         jd_orders: list[OrderEvent],
         total_g: float | None,
+        target_cost_basis: float | None = None,
         holdings: list[tuple[str, float, float]],
     ) -> AccountSnapshot:
         """在服务锁保护下重置本地影子账本，供异步入口卸载至工作线程执行。"""
@@ -149,6 +150,7 @@ class LiveTradingService:
                     initial_cash=effective_cash,
                     orders=jd_orders,
                     target_gold_g=total_g,
+                    target_cost_basis=target_cost_basis,
                 )
             return self._ledger.reset_and_seed_holdings(initial_cash=effective_cash, holdings=holdings)
 
@@ -160,15 +162,27 @@ class LiveTradingService:
         bank_cost_basis: float | None,
         as_of: datetime | None,
     ) -> tuple[ReconciliationReport, RiskState]:
-        """在工作线程中执行本地快照读取与对账写库，避免阻塞异步事件循环。"""
-        local_snapshot = self._ledger.take_snapshot(as_of)
-        effective_cash = local_snapshot.cash_available if bank_cash is None else bank_cash
-        return self.reconcile_snapshot(
-            bank_cash=effective_cash,
-            bank_gold_g=bank_gold_g,
-            bank_cost_basis=bank_cost_basis,
-            as_of=as_of,
-        )
+        """在工作线程中同步积存金定期生息与成本尾差后，执行本地快照对账写库。"""
+        with self._lock:
+            synced_interest, cost_aligned = self._ledger.sync_interest_and_cost_basis(
+                target_gold_g=bank_gold_g,
+                target_cost_basis=bank_cost_basis,
+            )
+            if synced_interest > 0 or cost_aligned:
+                logger.info(
+                    "京东实盘对账前已同步积存金生息/成本尾差 synced_interest_g=%.4f cost_aligned=%s bank_cost_basis=%s",
+                    float(synced_interest),
+                    cost_aligned,
+                    bank_cost_basis,
+                )
+            local_snapshot = self._ledger.take_snapshot(as_of)
+            effective_cash = local_snapshot.cash_available if bank_cash is None else bank_cash
+            return self.reconcile_snapshot(
+                bank_cash=effective_cash,
+                bank_gold_g=bank_gold_g,
+                bank_cost_basis=bank_cost_basis,
+                as_of=as_of,
+            )
 
     def _now(self) -> datetime:
         return datetime.now(UTC)
@@ -1053,6 +1067,7 @@ class LiveTradingService:
                     holdings.append((code, grams, cost))
 
         total_g: float | None = None
+        avg_cost: float | None = None
         if not holdings:
             total_g, avg_cost = self._extract_jd_holdings_totals(payload)
             if total_g > 0:
@@ -1061,9 +1076,13 @@ class LiveTradingService:
                 holdings.append(("ALL", total_g, avg_cost))
         else:
             try:
-                total_g, _ = self._extract_jd_holdings_totals(payload)
+                total_g, avg_cost = self._extract_jd_holdings_totals(payload)
             except ValueError:
                 total_g = round(sum(g for _, g, _ in holdings), 4)
+            if avg_cost is None or avg_cost <= 0:
+                holdings_g = sum(g for _, g, _ in holdings)
+                if holdings_g > 0:
+                    avg_cost = sum(g * c for _, g, c in holdings) / holdings_g
 
         jd_orders: list[OrderEvent] = []
         try:
@@ -1076,6 +1095,7 @@ class LiveTradingService:
             effective_cash=effective_cash,
             jd_orders=jd_orders,
             total_g=total_g,
+            target_cost_basis=avg_cost,
             holdings=holdings,
         )
 

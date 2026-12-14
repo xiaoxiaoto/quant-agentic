@@ -40,8 +40,6 @@ const CORE_QUERIES: QueryKey[] = [
   "quotes",
   "holdings",
   "jdAuth",
-  "jdSimAuto",
-  "alerts",
   "reconciliation",
 ];
 
@@ -53,7 +51,7 @@ type QueryState = {
   };
 };
 
-import type { WorkspaceTab } from "../components/WorkspaceNav";
+export type WorkspaceTab = "overview" | "markets" | "news" | "portfolio" | "research" | "accounts";
 
 export function useWorkspaceData(
   autoRefresh: boolean,
@@ -111,11 +109,9 @@ export function useWorkspaceData(
           if (k === "products" && productsLoadedRef.current) return false;
           if (!tab) return true;
           if (k === "models") return tab === "news" || tab === "research";
-          if (k === "alerts") return tab === "overview";
           if (k === "reconciliation") return tab === "portfolio";
           if (k === "quotes") return tab === "overview" || tab === "markets" || tab === "portfolio";
           if (k === "holdings") return tab === "overview" || tab === "portfolio" || tab === "accounts";
-          if (k === "jdSimAuto") return tab === "overview" || tab === "portfolio";
           return true;
         });
 
@@ -170,8 +166,18 @@ export function useWorkspaceData(
     };
   }, [refresh]);
 
+  const prevIncludeOrdersRef = useRef(includeOrders);
+  const prevScreenOnlyRef = useRef(screenOnly);
+
   useEffect(() => {
+    const wasIncludeOrders = prevIncludeOrdersRef.current;
+    const wasScreenOnly = prevScreenOnlyRef.current;
+    prevIncludeOrdersRef.current = includeOrders;
+    prevScreenOnlyRef.current = screenOnly;
+
+    // 首屏挂载或 screenOnly 切换已由上方 refresh() 统一拉取 orders，此处仅处理运行期懒开启
     if (screenOnly || !includeOrders) return;
+    if (wasScreenOnly !== screenOnly || wasIncludeOrders) return;
     ordersControllerRef.current?.abort();
     const controller = new AbortController();
     ordersControllerRef.current = controller;

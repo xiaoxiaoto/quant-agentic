@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from math import isfinite
 from threading import RLock
-from typing import Literal
+from typing import ClassVar, Literal
 from zoneinfo import ZoneInfo
 
 from src.commons.logging import LogManager
@@ -28,6 +28,8 @@ class ShadowLedger:
 
     精确记录现金流水、持仓成本变动与交易事件。
     """
+
+    _SHANGHAI_TZ: ClassVar[ZoneInfo] = ZoneInfo("Asia/Shanghai")
 
     def __init__(
         self,
@@ -54,6 +56,9 @@ class ShadowLedger:
         self._unrealized_pnl: Decimal = Decimal("0.0")
         self._interest_pending_g: Decimal = Decimal("0.0")
         self._interest_credited_g: Decimal = Decimal("0.0")
+        self._interest_adjust_g: Decimal = Decimal("0.0")
+        self._cost_basis_anchor: Decimal | None = None
+        self._anchor_order_id: str | None = None
         self._fee_rule: FeeRule = fee_rule or FeeRule()
         self._order_history: list[OrderEvent] = []
         self._orders_by_id: dict[str, OrderEvent] = {}
@@ -88,6 +93,26 @@ class ShadowLedger:
             return Decimal("0.0")
         return self._round_cash(holding_g * cost_basis)
 
+    def _current_anchor_order_id(self) -> str:
+        """返回当前账本最新一笔订单的水位标识；尚无订单时返回空字符串。"""
+        return self._order_history[-1].client_order_id if self._order_history else ""
+
+    def _apply_meta_anchors(
+        self,
+        interest_adjust: Decimal,
+        cost_basis_anchor: Decimal | None,
+        interest_applied: bool,
+        cost_anchor_applied: bool,
+    ) -> tuple[bool, bool]:
+        """在指定订单水位应用持久化生息调整与成本均价锚点。"""
+        if interest_adjust > Decimal("0.0") and not interest_applied:
+            self._credit_interest_gold(interest_adjust)
+            interest_applied = True
+        if cost_basis_anchor is not None and self._gold_total_g > Decimal("0.0") and not cost_anchor_applied:
+            self._cost_basis_per_g = cost_basis_anchor
+            cost_anchor_applied = True
+        return interest_applied, cost_anchor_applied
+
     def _restore_from_store(self) -> None:
         """从持久化仓储重放历史成交事件与初始化元数据以恢复准确账本余额与成本。"""
         if self._state_store is None:
@@ -96,16 +121,32 @@ class ShadowLedger:
         try:
             meta = self._state_store.load_ledger_meta(scope=self._scope)
             interest_adjust = Decimal("0.0")
+            cost_basis_anchor: Decimal | None = None
+            anchor_order_id: str | None = None
             if meta is not None:
-                meta_initial_cash, meta_interest_adjust = meta
+                meta_initial_cash, meta_interest_adjust, meta_cost_anchor, meta_anchor_order_id = meta
                 self._initial_cash = self._round_cash(meta_initial_cash)
                 self._cash_available = self._initial_cash
                 interest_adjust = self._round_gold(max(Decimal("0.0"), meta_interest_adjust))
+                if meta_cost_anchor is not None and meta_cost_anchor > Decimal("0.0"):
+                    cost_basis_anchor = meta_cost_anchor
+                anchor_order_id = meta_anchor_order_id
+            self._interest_adjust_g = interest_adjust
+            self._cost_basis_anchor = cost_basis_anchor
+            self._anchor_order_id = anchor_order_id
 
             loaded = self._state_store.load_orders(scope=self._scope)
             jd_prefix: list[OrderEvent] = []
             jd_anchored = False
             interest_applied = False
+            cost_anchor_applied = False
+
+            # 明确锚定在 0 笔订单处时，在重放首笔订单之前应用生息与成本锚点
+            if anchor_order_id == "":
+                interest_applied, cost_anchor_applied = self._apply_meta_anchors(
+                    interest_adjust, cost_basis_anchor, interest_applied, cost_anchor_applied
+                )
+
             for order in loaded:
                 if order.filled_grams is None or order.execution_price is None:
                     continue
@@ -115,9 +156,11 @@ class ShadowLedger:
                 if not is_jd_history and jd_prefix and not jd_anchored:
                     open_cost = self._compute_open_position_cost(jd_prefix)
                     self._cash_available = self._round_cash(max(Decimal("0.0"), self._initial_cash - open_cost))
-                    if interest_adjust > Decimal("0.0") and not interest_applied:
-                        self._credit_interest_gold(interest_adjust)
-                        interest_applied = True
+                    # 仅在旧版无水位元数据时沿用前缀末尾应用逻辑
+                    if anchor_order_id is None:
+                        interest_applied, cost_anchor_applied = self._apply_meta_anchors(
+                            interest_adjust, cost_basis_anchor, interest_applied, cost_anchor_applied
+                        )
                     jd_anchored = True
                 if order.direction == TradeDirection.BUY:
                     self.record_buy(
@@ -146,11 +189,23 @@ class ShadowLedger:
                     )
                 if is_jd_history and not jd_anchored:
                     jd_prefix.append(order)
+                if anchor_order_id is not None and order.client_order_id == anchor_order_id:
+                    interest_applied, cost_anchor_applied = self._apply_meta_anchors(
+                        interest_adjust, cost_basis_anchor, interest_applied, cost_anchor_applied
+                    )
             if jd_prefix and not jd_anchored:
                 open_cost = self._compute_open_position_cost(jd_prefix)
                 self._cash_available = self._round_cash(max(Decimal("0.0"), self._initial_cash - open_cost))
-            if interest_adjust > Decimal("0.0") and not interest_applied:
-                self._credit_interest_gold(interest_adjust)
+            if anchor_order_id is None:
+                self._apply_meta_anchors(interest_adjust, cost_basis_anchor, interest_applied, cost_anchor_applied)
+            elif (interest_adjust > Decimal("0.0") and not interest_applied) or (
+                cost_basis_anchor is not None and not cost_anchor_applied
+            ):
+                logger.warning(
+                    "恢复账本时未找到锚定水位订单，跳过末尾覆盖以防持仓成本错乱 scope=%s anchor_order_id=%s",
+                    self._scope,
+                    anchor_order_id,
+                )
         finally:
             self._restoring = False
 
@@ -338,6 +393,7 @@ class ShadowLedger:
             prev_gold_total = self._gold_total_g
             prev_gold_avail = self._gold_available_g
             prev_cost_basis = self._cost_basis_per_g
+            prev_cost_anchor = self._cost_basis_anchor
             prev_realized_pnl = self._realized_pnl
             prev_interest_credited = self._interest_credited_g
             prev_realized_events_len = len(self._realized_events)
@@ -367,6 +423,7 @@ class ShadowLedger:
 
             if self._gold_total_g == Decimal("0.0"):
                 self._cost_basis_per_g = None
+                self._cost_basis_anchor = None
 
             effective_requested = requested_grams if requested_grams is not None else grams
             event = OrderEvent(
@@ -395,6 +452,7 @@ class ShadowLedger:
                 self._gold_total_g = prev_gold_total
                 self._gold_available_g = prev_gold_avail
                 self._cost_basis_per_g = prev_cost_basis
+                self._cost_basis_anchor = prev_cost_anchor
                 self._realized_pnl = prev_realized_pnl
                 self._interest_credited_g = prev_interest_credited
                 self._realized_events = self._realized_events[:prev_realized_events_len]
@@ -536,6 +594,9 @@ class ShadowLedger:
             self._unrealized_pnl = Decimal("0.0")
             self._interest_pending_g = Decimal("0.0")
             self._interest_credited_g = Decimal("0.0")
+            self._interest_adjust_g = Decimal("0.0")
+            self._cost_basis_anchor = None
+            self._anchor_order_id = None
             self._order_history = list(sandbox._order_history)
             self._orders_by_id = dict(sandbox._orders_by_id)
             self._realized_events = list(sandbox._realized_events)
@@ -547,12 +608,15 @@ class ShadowLedger:
         initial_cash: float = 100000.0,
         orders: list[OrderEvent],
         target_gold_g: float | None = None,
+        target_cost_basis: float | None = None,
     ) -> AccountSnapshot:
         """清空影子账本并按外部权威历史成交流水按时间顺序重放初始化。"""
         if not isfinite(initial_cash) or initial_cash < 0:
             raise ValueError("初始资金必须为非负有限值")
         if target_gold_g is not None and (not isfinite(target_gold_g) or target_gold_g < 0):
             raise ValueError("目标持仓克重必须为非负有限值")
+        if target_cost_basis is not None and (not isfinite(target_cost_basis) or target_cost_basis < 0):
+            raise ValueError("目标单位持仓成本必须为非负有限值")
 
         now_dt = self._now()
         ordered = sorted(
@@ -604,6 +668,12 @@ class ShadowLedger:
                 interest_diff = self._round_gold(target_dec - sandbox._gold_total_g)
                 sandbox._credit_interest_gold(interest_diff)
 
+        # 若银行提供权威持仓均价，锚定单位成本以消除历史生息时点与四舍五入口径尾差
+        cost_basis_anchor: Decimal | None = None
+        if target_cost_basis is not None and target_cost_basis > 0 and sandbox._gold_total_g > Decimal("0.0"):
+            cost_basis_anchor = Decimal(str(target_cost_basis))
+            sandbox._cost_basis_per_g = cost_basis_anchor
+
         # 按初始资金减去当前在持批次总成本核算可用现金（在落盘与修改内存前完成校验）
         open_cost = self._compute_open_position_cost(sandbox._order_history)
         if open_cost > budget:
@@ -611,14 +681,22 @@ class ShadowLedger:
         sandbox._initial_cash = budget
         sandbox._cash_available = self._round_cash(budget - open_cost)
 
+        anchor_order_id: str | None = (
+            (sandbox._order_history[-1].client_order_id if sandbox._order_history else "")
+            if (interest_diff > Decimal("0.0") or cost_basis_anchor is not None)
+            else None
+        )
+
         with self._lock:
-            # 同一事务提交初始资金、生息调整与订单快照，失败时不污染内存
+            # 同一事务提交初始资金、生息调整、成本锚点与订单快照，失败时不污染内存
             if self._state_store is not None:
                 self._state_store.replace_orders(
                     sandbox._order_history,
                     scope=self._scope,
                     initial_cash=budget,
                     interest_adjust_g=interest_diff,
+                    cost_basis_anchor=cost_basis_anchor,
+                    anchor_order_id=anchor_order_id,
                 )
             self._initial_cash = sandbox._initial_cash
             self._cash_available = sandbox._cash_available
@@ -631,29 +709,120 @@ class ShadowLedger:
             self._unrealized_pnl = Decimal("0.0")
             self._interest_pending_g = Decimal("0.0")
             self._interest_credited_g = sandbox._interest_credited_g
+            self._interest_adjust_g = interest_diff
+            self._cost_basis_anchor = cost_basis_anchor
+            self._anchor_order_id = anchor_order_id
             self._order_history = list(sandbox._order_history)
             self._orders_by_id = dict(sandbox._orders_by_id)
             self._realized_events = list(sandbox._realized_events)
             return self.take_snapshot(now_dt)
+
+    def sync_interest_and_cost_basis(
+        self,
+        *,
+        target_gold_g: float,
+        target_cost_basis: float | None = None,
+        max_interest_delta_g: float = 0.05,
+        max_cost_drift_per_g: float = 1.0,
+    ) -> tuple[Decimal, bool]:
+        """增量同步积存金定期生息克重并按实盘均价对齐小幅口径尾差。
+
+        仅当实盘克重略高于本地（0 <= 差值 <= max_interest_delta_g）时才同步生息，
+        且仅当单位成本尾差不超过 max_cost_drift_per_g 时才对齐银行均价；
+        超出安全护栏的显著异常保持原样，交由对账服务严格拦截并触发熔断。
+        """
+        if not isfinite(target_gold_g) or target_gold_g < 0:
+            raise ValueError("目标持仓克重必须为非负有限值")
+        if target_cost_basis is not None and (not isfinite(target_cost_basis) or target_cost_basis < 0):
+            raise ValueError("目标单位持仓成本必须为非负有限值")
+
+        with self._lock:
+            target_dec = self._round_gold(Decimal(str(target_gold_g)))
+            delta_g = self._round_gold(target_dec - self._gold_total_g)
+            max_delta_dec = self._round_gold(Decimal(str(max_interest_delta_g)))
+
+            # 负向差值或超出合理生息上限的显著增重均视为异常，不静默抹平
+            if delta_g < Decimal("0.0") or delta_g > max_delta_dec:
+                return Decimal("0.0"), False
+
+            prev_gold_total = self._gold_total_g
+            prev_gold_avail = self._gold_available_g
+            prev_cost_basis = self._cost_basis_per_g
+            prev_interest_credited = self._interest_credited_g
+            prev_interest_adjust = self._interest_adjust_g
+            prev_cost_anchor = self._cost_basis_anchor
+            prev_anchor_order_id = self._anchor_order_id
+
+            synced_interest = Decimal("0.0")
+            if delta_g > Decimal("0.0"):
+                self._credit_interest_gold(delta_g)
+                self._interest_adjust_g = self._round_gold(self._interest_adjust_g + delta_g)
+                synced_interest = delta_g
+
+            cost_aligned = False
+            if (
+                target_cost_basis is not None
+                and target_cost_basis > 0
+                and self._gold_total_g > Decimal("0.0")
+                and self._cost_basis_per_g is not None
+            ):
+                target_cost_dec = Decimal(str(target_cost_basis))
+                cost_drift = abs(self._cost_basis_per_g - target_cost_dec)
+                if Decimal("0.0") < cost_drift <= Decimal(str(max_cost_drift_per_g)):
+                    self._cost_basis_per_g = target_cost_dec
+                    self._cost_basis_anchor = target_cost_dec
+                    cost_aligned = True
+
+            # 生息稀释了持仓均价但未按银行均价重新对齐时，按稀释后结果更新锚点，防止重启还原稀释前旧锚点
+            if synced_interest > Decimal("0.0") and not cost_aligned:
+                self._cost_basis_anchor = (
+                    self._cost_basis_per_g
+                    if self._cost_basis_per_g is not None and self._cost_basis_per_g > Decimal("0.0")
+                    else None
+                )
+
+            if synced_interest > Decimal("0.0") or cost_aligned:
+                self._anchor_order_id = self._current_anchor_order_id()
+                try:
+                    if self._state_store is not None:
+                        self._state_store.save_ledger_meta(
+                            scope=self._scope,
+                            initial_cash=self._initial_cash,
+                            interest_adjust_g=self._interest_adjust_g,
+                            cost_basis_anchor=self._cost_basis_anchor,
+                            anchor_order_id=self._anchor_order_id,
+                        )
+                except Exception:
+                    self._gold_total_g = prev_gold_total
+                    self._gold_available_g = prev_gold_avail
+                    self._cost_basis_per_g = prev_cost_basis
+                    self._interest_credited_g = prev_interest_credited
+                    self._interest_adjust_g = prev_interest_adjust
+                    self._cost_basis_anchor = prev_cost_anchor
+                    self._anchor_order_id = prev_anchor_order_id
+                    raise
+
+            return synced_interest, cost_aligned
 
     def compute_period_pnl(self, as_of: datetime, current_bid_price: float) -> tuple[float, float]:
         """核算指定时点的当日累计盈亏与近 7 日累计盈亏（已实现盈亏 + 当前浮动盈亏）。"""
         if not isfinite(current_bid_price) or current_bid_price < 0:
             raise ValueError("重估价格必须为非负有限数")
         as_of_utc = as_of.astimezone(UTC) if as_of.tzinfo is not None else as_of.replace(tzinfo=UTC)
-        shanghai_tz = ZoneInfo("Asia/Shanghai")
-        day_start = as_of_utc.astimezone(shanghai_tz).replace(hour=0, minute=0, second=0, microsecond=0).astimezone(UTC)
+        day_start = (
+            as_of_utc.astimezone(self._SHANGHAI_TZ).replace(hour=0, minute=0, second=0, microsecond=0).astimezone(UTC)
+        )
         week_start = as_of_utc - timedelta(days=7)
         with self._lock:
             unrealized = self.mark_to_market(current_bid_price)
-            daily_realized = sum(
-                (pnl for event_dt, pnl in self._realized_events if day_start <= event_dt <= as_of_utc),
-                Decimal("0.0"),
-            )
-            weekly_realized = sum(
-                (pnl for event_dt, pnl in self._realized_events if week_start <= event_dt <= as_of_utc),
-                Decimal("0.0"),
-            )
+            daily_realized = Decimal("0.0")
+            weekly_realized = Decimal("0.0")
+            for event_dt, pnl in self._realized_events:
+                if event_dt <= as_of_utc:
+                    if event_dt >= day_start:
+                        daily_realized += pnl
+                    if event_dt >= week_start:
+                        weekly_realized += pnl
             return float(self._round_cash(daily_realized + unrealized)), float(
                 self._round_cash(weekly_realized + unrealized)
             )

@@ -20,8 +20,8 @@ from src.services.execution.intraday_replay import (
     IntradayReplayConfig,
     IntradayReplayEngine,
 )
-from src.services.prediction.full_pipeline_evaluator import FullPipelineEvaluator
 from src.services.prediction.fusion_factors import FusionFactorBuilder
+from src.services.research.full_pipeline_evaluator import FullPipelineEvaluator
 
 _NEW_INTRADAY_FACTORS = (
     "donchian_20",

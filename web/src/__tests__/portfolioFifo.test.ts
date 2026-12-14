@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { OrderEvent } from "../api/types";
-import { computeFifoOrders } from "../components/PortfolioView";
+import { computeFifoOrders } from "../portal/ledgerFifo";
 
 function makeOrder(overrides: Partial<OrderEvent>): OrderEvent {
   return {

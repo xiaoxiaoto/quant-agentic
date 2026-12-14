@@ -8,7 +8,7 @@ describe("useWorkspaceData", () => {
     vi.restoreAllMocks();
   });
 
-  it("rememberAlert 清除陈旧 failed 标志并去重", async () => {
+  it("rememberAlert 写入提醒、置位 failed=false 并去重", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response(JSON.stringify({ detail: "临时失败" }), {
         status: 500,
@@ -18,7 +18,7 @@ describe("useWorkspaceData", () => {
 
     const { result } = renderHook(() => useWorkspaceData(false, false, false));
     await waitFor(() => {
-      expect(result.current.queries.alerts?.failed).toBe(true);
+      expect(result.current.queries.quotes?.failed).toBe(true);
     });
 
     const alert: AlertPayload = {
@@ -51,9 +51,11 @@ describe("useWorkspaceData", () => {
     expect(result.current.queries.alerts?.failed).toBe(false);
     expect(result.current.queries.alerts?.data).toHaveLength(1);
     expect(result.current.activeKeys).not.toContain("orders");
+    expect(result.current.activeKeys).not.toContain("alerts");
+    expect(result.current.activeKeys).not.toContain("jdSimAuto");
   });
 
-  it("后台轮询在页面隐藏时暂停，可见后跳过已加载的 products、orders 及非当前页签接口", async () => {
+  it("首屏仅拉取一次 orders 且不请求未消费的 alerts/jdSimAuto，后台轮询在页面隐藏时暂停并按页签过滤", async () => {
     vi.useFakeTimers();
     try {
       const requestedUrls: string[] = [];
@@ -80,10 +82,11 @@ describe("useWorkspaceData", () => {
         await Promise.resolve();
       });
 
-      // 首轮加载完成，清空记录
+      // 首轮加载完成：orders 仅拉取 1 次，且不请求未消费接口 alerts / jdSimAuto
       expect(requestedUrls.some((u) => u.includes("/quotes/live/products"))).toBe(true);
-      expect(requestedUrls.some((u) => u.includes("/ledger/orders"))).toBe(true);
-      expect(requestedUrls.some((u) => u.includes("/api/v1/alerts"))).toBe(true);
+      expect(requestedUrls.filter((u) => u.includes("/ledger/orders"))).toHaveLength(1);
+      expect(requestedUrls.some((u) => u.includes("/api/v1/alerts"))).toBe(false);
+      expect(requestedUrls.some((u) => u.includes("/paper/jd/auto/status"))).toBe(false);
       requestedUrls.length = 0;
 
       // 页面隐藏期间不触发后台轮询
@@ -94,7 +97,7 @@ describe("useWorkspaceData", () => {
       });
       expect(requestedUrls).toHaveLength(0);
 
-      // 页面恢复可见触发后台轮询：跳过 products、orders 以及非 portfolio 页签的 models/alerts
+      // 页面恢复可见触发后台轮询：跳过 products、orders 以及非 portfolio 页签的 models，不请求未消费接口
       hiddenSpy.mockReturnValue(false);
       await act(async () => {
         document.dispatchEvent(new Event("visibilitychange"));
@@ -106,6 +109,7 @@ describe("useWorkspaceData", () => {
       expect(requestedUrls.some((u) => u.includes("/ledger/orders"))).toBe(false);
       expect(requestedUrls.some((u) => u.includes("/models/status"))).toBe(false);
       expect(requestedUrls.some((u) => u.includes("/api/v1/alerts"))).toBe(false);
+      expect(requestedUrls.some((u) => u.includes("/paper/jd/auto/status"))).toBe(false);
       expect(requestedUrls.some((u) => u.includes("/reconciliation"))).toBe(true);
     } finally {
       vi.useRealTimers();
@@ -165,5 +169,68 @@ describe("useWorkspaceData", () => {
     await waitFor(() => {
       expect(result.current.queries.orders?.data).toHaveLength(1);
     });
+  });
+
+  it("后续刷新失败时标记 failed 并保留历史数据，卸载时中止进行中的轮询请求", async () => {
+    let failQuotes = false;
+    const pendingSignals: AbortSignal[] = [];
+    let holdQuotes = false;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/quotes/live/status")) {
+        if (holdQuotes) {
+          if (init?.signal) pendingSignals.push(init.signal);
+          return new Promise<Response>(() => {});
+        }
+        if (failQuotes) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ detail: "行情源超时" }), {
+              status: 503,
+              headers: { "Content-Type": "application/json" },
+            })
+          );
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify([{ product_code: "CZB-JCJ" }]), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      );
+    });
+
+    const { result, unmount } = renderHook(() => useWorkspaceData(true, true, false));
+    await waitFor(() => {
+      expect(result.current.queries.quotes?.data).toHaveLength(1);
+      expect(result.current.queries.quotes?.failed).toBe(false);
+    });
+
+    // 后续刷新失败：应标记 failed=true 同时保留上次成功的 data
+    failQuotes = true;
+    await act(async () => {
+      await result.current.refresh(true);
+    });
+    expect(result.current.queries.quotes?.failed).toBe(true);
+    expect(result.current.queries.quotes?.data).toHaveLength(1);
+
+    // 挂起一次请求后卸载 hook，应触发 AbortController 中止在途请求
+    holdQuotes = true;
+    act(() => {
+      void result.current.refresh(true);
+    });
+    await waitFor(() => {
+      expect(pendingSignals.length).toBeGreaterThan(0);
+    });
+    const pendingSignal = pendingSignals[pendingSignals.length - 1];
+    expect(pendingSignal.aborted).toBe(false);
+    unmount();
+    expect(pendingSignal.aborted).toBe(true);
   });
 });

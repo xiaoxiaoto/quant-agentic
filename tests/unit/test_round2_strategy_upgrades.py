@@ -27,11 +27,11 @@ from src.services.execution.intraday_replay import (
     IntradayReplayConfig,
     IntradayReplayEngine,
 )
-from src.services.prediction.full_pipeline_evaluator import (
+from src.services.research.full_pipeline_evaluator import (
     FoldPredictionCacheEntry,
     FullPipelineEvaluator,
 )
-from src.services.prediction.full_pipeline_search import FullPipelineSearchService
+from src.services.research.full_pipeline_search import FullPipelineSearchService
 
 
 def _make_bar(

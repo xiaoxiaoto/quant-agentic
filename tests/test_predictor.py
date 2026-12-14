@@ -63,7 +63,7 @@ def test_zero_momentum_includes_both_transaction_fees_and_spread() -> None:
     import pytest
 
     from src.contracts.domains.product import FeeRule
-    from src.services.decision.cost_calculator import CostCalculator
+    from src.services.market.cost_calculator import CostCalculator
 
     fee = FeeRule(buy_fee_rate=0.001, sell_fee_rate=0.004)
     feat = FeatureSet(quote_id="flat", as_of=datetime.now(UTC), spread_pct=0.01)

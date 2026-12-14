@@ -54,16 +54,15 @@ def model_status(
     runtime: Annotated[RuntimeDependencies, Depends(from_request)],
 ) -> dict[str, object]:
     """返回实际模型来源，不回传密钥或服务地址。"""
+    snap = runtime.serving_snapshot()
     return {
-        "predictor": runtime.model.get_model_info()
-        if runtime.model
+        "predictor": snap.primary_model.get_model_info()
+        if snap.primary_model
         else {
             "model_version": "heuristic_v1",
             "is_calibrated": False,
         },
-        "instrument_predictors": {
-            inst_id: model.get_model_info() for inst_id, model in runtime.instrument_models.items()
-        },
+        "instrument_predictors": {inst_id: model.get_model_info() for inst_id, model in snap.instrument_models.items()},
         "timesfm": runtime.timesfm.get_model_info(),
         "kronos": runtime.kronos.get_model_info(),
         "news_llm": {

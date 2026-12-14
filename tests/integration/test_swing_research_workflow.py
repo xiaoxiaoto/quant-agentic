@@ -28,10 +28,10 @@ from src.repositories.fusion_pipeline_search import SwingHoldoutRegistryReposito
 from src.repositories.market_bar import MarketBarRepository
 from src.repositories.quote import QuoteRepository
 from src.services.market.session_calendar import SessionCalendar
-from src.services.prediction.full_pipeline_evaluator import FullPipelineEvaluator
-from src.services.prediction.full_pipeline_search import FullPipelineSearchService
-from src.services.prediction.swing_research_workflow import SwingResearchWorkflowService
-from src.services.prediction.universal_base_trainer import UniversalBaseTrainer
+from src.services.research.full_pipeline_evaluator import FullPipelineEvaluator
+from src.services.research.full_pipeline_search import FullPipelineSearchService
+from src.services.research.swing_research_workflow import SwingResearchWorkflowService
+from src.services.research.universal_base_trainer import UniversalBaseTrainer
 from src.services.risk.news_risk import NewsRiskEngine
 
 

@@ -9,8 +9,8 @@ import pytest
 from src.contracts.domains.market_bar import KLineBar
 from src.contracts.enums.trading import HoldingPeriod
 from src.services.market.session_calendar import SessionCalendar
-from src.services.prediction.full_pipeline_evaluator import FullPipelineEvaluator
-from src.services.prediction.swing_research_workflow import SwingResearchWorkflowService
+from src.services.research.full_pipeline_evaluator import FullPipelineEvaluator
+from src.services.research.swing_research_workflow import SwingResearchWorkflowService
 
 
 def _make_bar(ts: datetime, close_price: float, *, interval: str = "day") -> KLineBar:

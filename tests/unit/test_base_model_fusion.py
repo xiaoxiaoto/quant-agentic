@@ -33,11 +33,11 @@ from src.services.prediction.base_model_factors import (
     BaseModelFactorService,
     BaseModelSelector,
 )
-from src.services.prediction.full_pipeline_evaluator import FullPipelineEvaluator
-from src.services.prediction.full_pipeline_experiment import FullPipelineExperimentService
 from src.services.prediction.fusion_training import FusionTrainingService
 from src.services.prediction.model_registry_service import ModelRegistryService
-from src.services.prediction.universal_base_trainer import UniversalBaseTrainer
+from src.services.research.full_pipeline_evaluator import FullPipelineEvaluator
+from src.services.research.full_pipeline_experiment import FullPipelineExperimentService
+from src.services.research.universal_base_trainer import UniversalBaseTrainer
 
 
 def _seed_bars(
@@ -1950,7 +1950,7 @@ def test_timesfm_bare_remote_backbone_rejected_and_fold_prediction_cache_hit_rec
     from src.repositories.market_bar import MarketBarRepository
     from src.repositories.product import ProductRepository
     from src.services.prediction.base_model_factors import SelectedBaseModels
-    from src.services.prediction.full_pipeline_evaluator import (
+    from src.services.research.full_pipeline_evaluator import (
         FoldPredictionCacheEntry,
         FullPipelineEvaluator,
     )
@@ -2185,7 +2185,7 @@ def test_timesfm_trainer_pins_hf_snapshot_before_finetune_and_kronos_rejects_mis
     from src.clients.kronos_assets import KronosAssetsClient
     from src.contracts.schemas.universal_base import UniversalBaseTrainRequest
     from src.repositories.market_bar import MarketBarRepository
-    from src.services.prediction.universal_base_trainer import UniversalBaseTrainer
+    from src.services.research.universal_base_trainer import UniversalBaseTrainer
 
     # 1. 构造含 rev_a 与 rev_b 的隔离 HF_HOME，训练开始前 refs/main 指向 rev_a，微调中途切向 rev_b
     hf_home = tmp_path / "hf_home"

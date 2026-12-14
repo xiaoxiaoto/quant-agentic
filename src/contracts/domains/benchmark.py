@@ -4,9 +4,11 @@
 """
 
 from datetime import datetime
-from typing import Literal
+from typing import Literal, Protocol
 
 from pydantic import BaseModel, Field, model_validator
+
+from src.contracts.domains.quote import QuoteRaw
 
 
 class BacktestTradeRecord(BaseModel):
@@ -239,3 +241,18 @@ class BacktestSummary(BaseModel):
         ge=0,
         description="回测输入中合成双边报价条数",
     )
+
+
+class BacktestReferenceSourceProtocol(Protocol):
+    """回测编排读取参考行情与基准价序列的只读协议。"""
+
+    def load_reference_quotes(
+        self,
+        product_code: str,
+        *,
+        spread_pct: float,
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+    ) -> list[QuoteRaw]: ...
+
+    def get_basis_series(self) -> tuple[list[datetime], list[float]]: ...

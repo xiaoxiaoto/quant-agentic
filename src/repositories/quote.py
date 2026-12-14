@@ -55,6 +55,7 @@ class QuoteRepository:
                 index.create(self._engine, checkfirst=True)
         self._write_lock = Lock()
         self._imported_mtimes: dict[Path, float] = {}
+        self._dir_cache: tuple[int, tuple[Path, ...]] | None = None
 
     @staticmethod
     def _to_utc(dt: datetime) -> datetime:
@@ -126,9 +127,27 @@ class QuoteRepository:
 
     def _sync_jsonl_files(self) -> None:
         """将存储目录中尚未同步的历史或外部写入 JSONL 行情幂等导入 SQLite。"""
-        if not self._storage_dir.exists():
+        try:
+            dir_mtime_ns = self._storage_dir.stat().st_mtime_ns
+        except OSError:
             return
-        files = sorted(self._storage_dir.glob("quotes_*.jsonl"))
+        cache = self._dir_cache
+        if cache is not None and cache[0] == dir_mtime_ns:
+            files = cache[1]
+        else:
+            with self._write_lock:
+                try:
+                    dir_mtime_ns = self._storage_dir.stat().st_mtime_ns
+                except OSError:
+                    return
+                cache = self._dir_cache
+                if cache is not None and cache[0] == dir_mtime_ns:
+                    files = cache[1]
+                else:
+                    files = tuple(sorted(self._storage_dir.glob("quotes_*.jsonl")))
+                    self._dir_cache = (dir_mtime_ns, files)
+        if not files:
+            return
         pending: list[tuple[Path, float]] = []
         for path in files:
             try:
@@ -180,6 +199,7 @@ class QuoteRepository:
                     self._imported_mtimes[file_path] = file_path.stat().st_mtime
                 except OSError:
                     pass
+                self._dir_cache = None
 
     def get_latest_as_of(
         self,
@@ -227,6 +247,8 @@ class QuoteRepository:
         valid_only: bool = True,
         *,
         exclude_synthetic: bool = False,
+        source_id: str | None = None,
+        exclude_quote_id: str | None = None,
         sync_jsonl: bool = True,
     ) -> list[QuoteRaw]:
         """检索时间范围内满足 PIT 约束的行情序列（只读预检可关闭 sync_jsonl 避免写入副作用）。"""
@@ -250,6 +272,10 @@ class QuoteRepository:
             stmt = stmt.where(QuoteRecord.quality_state == DataQualityState.NORMAL.value)
         if exclude_synthetic:
             stmt = stmt.where(QuoteRecord.is_synthetic.is_(False))
+        if source_id is not None:
+            stmt = stmt.where(QuoteRecord.source_id == source_id)
+        if exclude_quote_id is not None:
+            stmt = stmt.where(QuoteRecord.quote_id != exclude_quote_id)
 
         with Session(self._engine) as session:
             rows = session.execute(stmt).scalars().all()

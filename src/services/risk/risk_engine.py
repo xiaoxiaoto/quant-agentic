@@ -14,7 +14,7 @@ from src.contracts.domains.account import AccountSnapshot
 from src.contracts.domains.decision import Decision, RiskBudget
 from src.contracts.domains.product import FeeRule, TradeRule
 from src.contracts.enums.trading import DecisionAction, RiskState
-from src.services.decision.cost_calculator import CostCalculator
+from src.services.market.cost_calculator import CostCalculator
 
 logger = LogManager.get_logger(__name__)
 

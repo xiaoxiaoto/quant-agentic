@@ -16,8 +16,8 @@ from src.contracts.domains.market_bar import KLineBar, KLineSource
 from src.contracts.domains.product import FeeRule
 from src.contracts.enums.trading import HoldingPeriod, SessionMode
 from src.contracts.schemas.fusion import FullPipelineExperimentRequest, FullPipelineSearchRequest
-from src.services.prediction.full_pipeline_evaluator import FullPipelineEvaluator
-from src.services.prediction.full_pipeline_search import FullPipelineSearchService
+from src.services.research.full_pipeline_evaluator import FullPipelineEvaluator
+from src.services.research.full_pipeline_search import FullPipelineSearchService
 
 
 def _make_bar(

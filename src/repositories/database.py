@@ -21,11 +21,24 @@ import sqlite3
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from threading import Lock
+from threading import RLock
 from typing import ClassVar
 from urllib.parse import quote as url_quote
 
-from sqlalchemy import URL, Boolean, Engine, Float, Index, Integer, Text, UniqueConstraint, create_engine, event, text
+from sqlalchemy import (
+    URL,
+    Boolean,
+    Connection,
+    Engine,
+    Float,
+    Index,
+    Integer,
+    Text,
+    UniqueConstraint,
+    create_engine,
+    event,
+    text,
+)
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 from sqlalchemy.pool import NullPool
@@ -236,13 +249,15 @@ class LedgerOrderRecord(QuantBase):
 
 
 class LedgerMetaRecord(QuantBase):
-    """影子账本初始化元数据表（初始资金与生息补齐克重），与订单快照同事务提交。"""
+    """影子账本初始化元数据表（初始资金、生息补齐克重、银行成本锚点与锚定订单水位），与订单快照同事务提交。"""
 
     __tablename__ = "ledger_meta"
 
     scope: Mapped[str] = mapped_column(Text, primary_key=True)
     initial_cash: Mapped[str] = mapped_column(Text, nullable=False)
     interest_adjust_g: Mapped[str] = mapped_column(Text, nullable=False)
+    cost_basis_anchor: Mapped[str | None] = mapped_column(Text, nullable=True)
+    anchor_order_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     updated_at: Mapped[str] = mapped_column(Text, nullable=False)
 
 
@@ -530,7 +545,10 @@ class TrainingJobRecordORM(QuantBase):
 class SQLiteDatabase:
     """统一创建并配置启用 WAL 模式的 SQLite 数据库引擎。"""
 
-    _INIT_LOCK: ClassVar[Lock] = Lock()
+    _INIT_LOCK: ClassVar[RLock] = RLock()
+    _SCHEMA_VERSION: ClassVar[int] = 3
+    _ENGINE_CACHE: ClassVar[dict[Path, tuple[tuple[int, int], Engine]]] = {}
+    _SCHEMA_INITIALIZED: ClassVar[set[tuple[Path, int, int]]] = set()
 
     @staticmethod
     def _configure_connection(connection: sqlite3.Connection, _record: object) -> None:
@@ -541,75 +559,133 @@ class SQLiteDatabase:
         connection.execute("PRAGMA secure_delete = ON").close()
 
     @staticmethod
-    def _migrate_schema(engine: Engine) -> None:
-        """为已有 SQLite 库幂等补齐新增标量列与部分索引。"""
+    def _file_identity(path: Path) -> tuple[int, int]:
+        """返回数据库文件的 (st_dev, st_ino) 标识，用于检测测试或运维重建同名文件。"""
+        st = path.stat()
+        return (st.st_dev, st.st_ino)
+
+    @classmethod
+    def _migrate_to_v1(cls, conn: Connection) -> None:
+        """第 1 版幂等迁移：补齐历史库新增标量列与复合/部分索引。"""
+        cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(market_kline_bars)").fetchall()}
+        ledger_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(ledger_orders)").fetchall()}
+        factor_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(factor_snapshots)").fetchall()}
+        if "available_at_utc" not in cols:
+            conn.exec_driver_sql("ALTER TABLE market_kline_bars ADD COLUMN available_at_utc TEXT")
+        if "origin_source" not in cols:
+            conn.exec_driver_sql("ALTER TABLE market_kline_bars ADD COLUMN origin_source TEXT")
+        if "label_net_return" not in factor_cols:
+            conn.exec_driver_sql("ALTER TABLE factor_snapshots ADD COLUMN label_net_return REAL")
+        if "label_available_at_utc" not in factor_cols:
+            conn.exec_driver_sql("ALTER TABLE factor_snapshots ADD COLUMN label_available_at_utc TEXT")
+        if "scope" not in ledger_cols:
+            conn.exec_driver_sql("ALTER TABLE ledger_orders ADD COLUMN scope TEXT NOT NULL DEFAULT 'live'")
+            conn.exec_driver_sql(
+                "UPDATE ledger_orders SET scope = 'paper' WHERE client_order_id LIKE 'paper\\_%' ESCAPE '\\'"
+            )
+        if "instrument_id" not in ledger_cols:
+            conn.exec_driver_sql(
+                "ALTER TABLE ledger_orders ADD COLUMN instrument_id TEXT NOT NULL DEFAULT 'GOLD_ACCUMULATION'"
+            )
+        conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_ledger_orders_scope_seq ON ledger_orders (scope, seq)")
+        conn.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_ledger_orders_scope_instrument_seq "
+            "ON ledger_orders (scope, instrument_id, seq)"
+        )
+        conn.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_ref_quotes_product_valid_received_id "
+            "ON reference_quotes (product_code, received_at_utc, id) "
+            "WHERE quote_at_utc IS NOT NULL AND quality_state = 'NORMAL'"
+        )
+
+    @classmethod
+    def _migrate_to_v2(cls, conn: Connection) -> None:
+        """第 2 版幂等迁移：为账本元数据表补齐银行成本均价锚点列。"""
+        ledger_meta_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(ledger_meta)").fetchall()}
+        if "cost_basis_anchor" not in ledger_meta_cols:
+            conn.exec_driver_sql("ALTER TABLE ledger_meta ADD COLUMN cost_basis_anchor TEXT")
+
+    @classmethod
+    def _migrate_to_v3(cls, conn: Connection) -> None:
+        """第 3 版幂等迁移：为账本元数据表补齐成本与生息锚定订单水位列。"""
+        ledger_meta_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(ledger_meta)").fetchall()}
+        if "anchor_order_id" not in ledger_meta_cols:
+            conn.exec_driver_sql("ALTER TABLE ledger_meta ADD COLUMN anchor_order_id TEXT")
+
+    @classmethod
+    def _migrate_schema(cls, engine: Engine) -> None:
+        """基于 SQLite PRAGMA user_version 按版本号有序、原子执行增量结构迁移。"""
         with engine.connect() as conn:
-            cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(market_kline_bars)").fetchall()}
-            ledger_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(ledger_orders)").fetchall()}
-            factor_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(factor_snapshots)").fetchall()}
-            idx_exists = (
-                conn.exec_driver_sql(
-                    "SELECT 1 FROM sqlite_master "
-                    "WHERE type = 'index' AND name = 'ix_ref_quotes_product_valid_received_id'"
-                ).fetchone()
-                is not None
-            )
-            scope_idx_exists = (
-                conn.exec_driver_sql(
-                    "SELECT 1 FROM sqlite_master "
-                    "WHERE type = 'index' AND name = 'ix_ledger_orders_scope_instrument_seq'"
-                ).fetchone()
-                is not None
-            )
-        if (
-            {"available_at_utc", "origin_source"}.issubset(cols)
-            and {"scope", "instrument_id"}.issubset(ledger_cols)
-            and {"label_net_return", "label_available_at_utc"}.issubset(factor_cols)
-            and idx_exists
-            and scope_idx_exists
-        ):
+            current_version = int(conn.exec_driver_sql("PRAGMA user_version").scalar() or 0)
+        if current_version >= cls._SCHEMA_VERSION:
             return
-        logger.info("检测到旧版 SQLite 表结构，开始执行幂等增量迁移")
+        migrations: tuple[tuple[int, Callable[[Connection], None]], ...] = (
+            (1, cls._migrate_to_v1),
+            (2, cls._migrate_to_v2),
+            (3, cls._migrate_to_v3),
+        )
+        logger.info("检测到 SQLite 结构版本 %d < %d，开始执行有序增量迁移", current_version, cls._SCHEMA_VERSION)
         with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
             conn.exec_driver_sql("BEGIN IMMEDIATE")
             try:
-                cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(market_kline_bars)").fetchall()}
-                ledger_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(ledger_orders)").fetchall()}
-                factor_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(factor_snapshots)").fetchall()}
-                if "available_at_utc" not in cols:
-                    conn.exec_driver_sql("ALTER TABLE market_kline_bars ADD COLUMN available_at_utc TEXT")
-                if "origin_source" not in cols:
-                    conn.exec_driver_sql("ALTER TABLE market_kline_bars ADD COLUMN origin_source TEXT")
-                if "label_net_return" not in factor_cols:
-                    conn.exec_driver_sql("ALTER TABLE factor_snapshots ADD COLUMN label_net_return REAL")
-                if "label_available_at_utc" not in factor_cols:
-                    conn.exec_driver_sql("ALTER TABLE factor_snapshots ADD COLUMN label_available_at_utc TEXT")
-                if "scope" not in ledger_cols:
-                    conn.exec_driver_sql("ALTER TABLE ledger_orders ADD COLUMN scope TEXT NOT NULL DEFAULT 'live'")
-                    conn.exec_driver_sql(
-                        "UPDATE ledger_orders SET scope = 'paper' WHERE client_order_id LIKE 'paper\\_%' ESCAPE '\\'"
-                    )
-                if "instrument_id" not in ledger_cols:
-                    conn.exec_driver_sql(
-                        "ALTER TABLE ledger_orders ADD COLUMN instrument_id TEXT NOT NULL DEFAULT 'GOLD_ACCUMULATION'"
-                    )
-                conn.exec_driver_sql(
-                    "CREATE INDEX IF NOT EXISTS ix_ledger_orders_scope_seq ON ledger_orders (scope, seq)"
-                )
-                conn.exec_driver_sql(
-                    "CREATE INDEX IF NOT EXISTS ix_ledger_orders_scope_instrument_seq "
-                    "ON ledger_orders (scope, instrument_id, seq)"
-                )
-                conn.exec_driver_sql(
-                    "CREATE INDEX IF NOT EXISTS ix_ref_quotes_product_valid_received_id "
-                    "ON reference_quotes (product_code, received_at_utc, id) "
-                    "WHERE quote_at_utc IS NOT NULL AND quality_state = 'NORMAL'"
-                )
+                locked_version = int(conn.exec_driver_sql("PRAGMA user_version").scalar() or 0)
+                for target_version, step in migrations:
+                    if locked_version < target_version:
+                        step(conn)
+                        conn.exec_driver_sql(f"PRAGMA user_version = {target_version}")
+                        locked_version = target_version
                 conn.exec_driver_sql("COMMIT")
             except BaseException:
                 with suppress(Exception):
                     conn.exec_driver_sql("ROLLBACK")
                 raise
+
+    @classmethod
+    def _build_wal_engine_unlocked(
+        cls,
+        db_path: Path,
+        identity: tuple[int, int],
+        *,
+        hide_parameters: bool,
+    ) -> Engine:
+        """在持有 _INIT_LOCK 的前提下构建并缓存 WAL 模式 SQLite 引擎。"""
+        engine = create_engine(
+            URL.create("sqlite", database=str(db_path)),
+            connect_args={"timeout": 15},
+            poolclass=NullPool,
+            hide_parameters=hide_parameters,
+        )
+        event.listen(engine, "connect", cls._configure_connection)
+        with engine.begin() as connection:
+            connection.exec_driver_sql("PRAGMA journal_mode = WAL")
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(f"{db_path}{suffix}")
+            if sidecar.exists():
+                with suppress(OSError):
+                    sidecar.chmod(0o600)
+        cls._ENGINE_CACHE[db_path] = (identity, engine)
+        return engine
+
+    @classmethod
+    def _get_or_create_wal_engine_unlocked(
+        cls,
+        path: str | Path,
+        *,
+        hide_parameters: bool,
+    ) -> tuple[Path, tuple[int, int], Engine]:
+        """在持有 _INIT_LOCK 的前提下按路径与 inode 复用或重建共享 WAL 引擎。"""
+        db_path = cls.prepare_sqlite_file(path).resolve()
+        identity = cls._file_identity(db_path)
+        cached = cls._ENGINE_CACHE.get(db_path)
+        if cached is not None:
+            cached_id, cached_engine = cached
+            if cached_id == identity and (not hide_parameters or cached_engine.hide_parameters):
+                return db_path, identity, cached_engine
+            cached_engine.dispose()
+            cls._ENGINE_CACHE.pop(db_path, None)
+            cls._SCHEMA_INITIALIZED.discard((db_path, cached_id[0], cached_id[1]))
+        engine = cls._build_wal_engine_unlocked(db_path, identity, hide_parameters=hide_parameters)
+        return db_path, identity, engine
 
     @classmethod
     def prepare_sqlite_file(cls, path: str | Path) -> Path:
@@ -629,24 +705,14 @@ class SQLiteDatabase:
         return db_path
 
     @classmethod
-    def create_wal_engine(cls, path: str | Path, *, hide_parameters: bool = False) -> Engine:
-        """创建启用 WAL 与受限权限的裸 SQLite 引擎（不自动建全部业务表）。"""
-        db_path = cls.prepare_sqlite_file(path)
-        engine = create_engine(
-            URL.create("sqlite", database=str(db_path)),
-            connect_args={"timeout": 15},
-            poolclass=NullPool,
-            hide_parameters=hide_parameters,
-        )
-        event.listen(engine, "connect", cls._configure_connection)
-        with engine.begin() as connection:
-            connection.exec_driver_sql("PRAGMA journal_mode = WAL")
-        for suffix in ("-wal", "-shm"):
-            sidecar = Path(f"{db_path}{suffix}")
-            if sidecar.exists():
-                with suppress(OSError):
-                    sidecar.chmod(0o600)
-        return engine
+    def create_wal_engine(cls, path: str | Path, *, hide_parameters: bool = True) -> Engine:
+        """创建或复用启用 WAL 与受限权限的共享 SQLite 引擎（按文件路径与 inode 缓存）。"""
+        with cls._INIT_LOCK:
+            _db_path, _identity, engine = cls._get_or_create_wal_engine_unlocked(
+                path,
+                hide_parameters=hide_parameters,
+            )
+            return engine
 
     @classmethod
     @contextmanager
@@ -687,12 +753,27 @@ class SQLiteDatabase:
         return task.result()
 
     @classmethod
-    def schema_lock(cls) -> Lock:
-        """返回用于串行化 SQLite 建表与结构迁移的进程内互斥锁。"""
+    def get_schema_version(cls, engine: Engine) -> int:
+        """读取 SQLite 当前 PRAGMA user_version 结构版本号。"""
+        with engine.connect() as conn:
+            return int(conn.exec_driver_sql("PRAGMA user_version").scalar() or 0)
+
+    @classmethod
+    def schema_lock(cls) -> RLock:
+        """返回用于串行化 SQLite 建表与结构迁移的进程内可重入互斥锁。"""
         return cls._INIT_LOCK
 
     @classmethod
-    def create_readonly_engine_for_path(cls, path: str | Path, *, hide_parameters: bool = False) -> Engine:
+    def clear_engine_cache(cls) -> None:
+        """释放并清空进程内缓存的共享 SQLite 引擎，供测试隔离或停机收尾调用。"""
+        with cls._INIT_LOCK:
+            for _identity, engine in cls._ENGINE_CACHE.values():
+                engine.dispose()
+            cls._ENGINE_CACHE.clear()
+            cls._SCHEMA_INITIALIZED.clear()
+
+    @classmethod
+    def create_readonly_engine_for_path(cls, path: str | Path, *, hide_parameters: bool = True) -> Engine:
         """以严格只读模式打开已 checkpoint 的独立 SQLite 快照，不建目录、不建表、不改权限、不写 WAL/SHM。"""
         db_path = Path(path)
         if not db_path.is_file():
@@ -719,10 +800,16 @@ class SQLiteDatabase:
         )
 
     @classmethod
-    def create_engine_for_path(cls, path: str | Path, *, hide_parameters: bool = False) -> Engine:
-        """创建受限权限的 SQLite 引擎并确保全部规范表及增量结构已初始化。"""
+    def create_engine_for_path(cls, path: str | Path, *, hide_parameters: bool = True) -> Engine:
+        """创建或复用受限权限的共享 SQLite 引擎，并确保规范表及增量结构仅初始化一次。"""
         with cls._INIT_LOCK:
-            engine = cls.create_wal_engine(path, hide_parameters=hide_parameters)
-            QuantBase.metadata.create_all(engine)
-            cls._migrate_schema(engine)
+            db_path, identity, engine = cls._get_or_create_wal_engine_unlocked(
+                path,
+                hide_parameters=hide_parameters,
+            )
+            schema_key = (db_path, identity[0], identity[1])
+            if schema_key not in cls._SCHEMA_INITIALIZED:
+                QuantBase.metadata.create_all(engine)
+                cls._migrate_schema(engine)
+                cls._SCHEMA_INITIALIZED.add(schema_key)
             return engine

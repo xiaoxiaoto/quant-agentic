@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 
 from src.commons.logging import LogManager
 from src.contracts.domains.product import ProductConfig
-from src.services.decision.cost_calculator import CostCalculator
+from src.services.market.cost_calculator import CostCalculator
 
 logger = LogManager.get_logger(__name__)
 

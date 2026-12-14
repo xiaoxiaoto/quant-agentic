@@ -1,0 +1,46 @@
+name: 工作台浏览器回归
+
+on:
+  push:
+    paths:
+      - "web/**"
+      - ".github/workflows/web-browser-tests.yml"
+  pull_request:
+    paths:
+      - "web/**"
+      - ".github/workflows/web-browser-tests.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  browser-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - uses: astral-sh/setup-uv@v6
+      - run: pnpm --dir web install --frozen-lockfile
+      - run: make web-test web-build
+      - run: uv run --python 3.12 --no-project --with playwright==1.65.2 playwright install --with-deps chromium webkit
+      - name: 验证工作台布局
+        env:
+          PLAYWRIGHT_ARTIFACTS: ${{ runner.temp }}/goldquant-browser-tests
+        run: |
+          mkdir -p "$PLAYWRIGHT_ARTIFACTS"
+          uv run --python 3.12 --no-project --with pytest==9.2.0 --with playwright==1.65.2 \
+            pytest web/tests/browser --junitxml="$PLAYWRIGHT_ARTIFACTS/results.xml"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: goldquant-browser-tests
+          path: ${{ runner.temp }}/goldquant-browser-tests
+          if-no-files-found: ignore

@@ -25,7 +25,7 @@ from src.contracts.enums.trading import HoldingPeriod
 from src.contracts.exceptions import KronosDatasetError
 from src.contracts.schemas.kronos import KronosPrepareReport, KronosPrepareRequest
 from src.repositories.market_bar import MarketBarRepository
-from src.services.decision.cost_calculator import CostCalculator
+from src.services.market.cost_calculator import CostCalculator
 from src.services.market.session_calendar import SessionCalendar
 
 logger = LogManager.get_logger(__name__)

@@ -149,11 +149,21 @@ export const api = {
 
   getReferenceProducts: (signal?: AbortSignal) => request<ReferenceProduct[]>("/api/v1/quotes/live/products", { signal }),
   getAllQuoteStatuses: (signal?: AbortSignal) => request<LiveQuoteStatus[]>("/api/v1/quotes/live/status/all", { signal }),
-  getKLines: (productCode: string, interval: KLineInterval, signal: AbortSignal, limit = 240) => {
+  getKLines: (
+    productCode: string,
+    interval: KLineInterval,
+    signal: AbortSignal,
+    limit = 240,
+    source?: string | null
+  ) => {
     const query = new URLSearchParams({ product_code: productCode, interval, limit: String(limit) });
-    // 伦敦金的合并序列最高支持日线。
-    if (productCode !== "WG-XAUUSD" || ["week", "month", "year"].includes(interval)) {
-      query.set("source", "jd_public_kline");
+    if (typeof source === "string") {
+      query.set("source", source);
+    } else if (source === undefined) {
+      // 伦敦金的合并序列最高支持日线。
+      if (productCode !== "WG-XAUUSD" || ["week", "month", "year"].includes(interval)) {
+        query.set("source", "jd_public_kline");
+      }
     }
     return request<KLineBar[]>(`/api/v1/quotes/bars/kline?${query}`, { signal });
   },

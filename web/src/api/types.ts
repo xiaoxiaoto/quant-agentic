@@ -917,6 +917,11 @@ export interface KLineBar {
   high_price: number;
   low_price: number;
   close_price: number;
+  pre_close?: number | null;
+  volume?: number | null;
+  turnover?: number | null;
+  trade_date?: string;
+  source?: string;
 }
 
 export type TimeSharingGranularity = "m1" | "m5";

@@ -29,7 +29,7 @@ from src.contracts.domains.gold_unified import (
 from src.contracts.domains.market_bar import KLineBar
 from src.contracts.domains.product import FeeRule
 from src.contracts.enums.trading import HoldingPeriod
-from src.services.decision.cost_calculator import CostCalculator
+from src.services.market.cost_calculator import CostCalculator
 
 logger = LogManager.get_logger(__name__)
 

@@ -5,7 +5,7 @@ import math
 import pytest
 
 from src.contracts.domains.product import FeeRule
-from src.services.decision.cost_calculator import CostCalculator
+from src.services.market.cost_calculator import CostCalculator
 
 
 class TestBreakEven:

@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from src.commons.logging import LogManager
-from src.contracts.domains.benchmark import BacktestKLineBar, BacktestSummary
+from src.contracts.domains.benchmark import BacktestKLineBar, BacktestReferenceSourceProtocol, BacktestSummary
 from src.contracts.domains.feature import LightGBMTrainingSource
 from src.contracts.domains.product import FeeRule
 from src.contracts.domains.quote import QuoteRaw
@@ -26,7 +26,6 @@ from src.services.execution.shadow_runner import ShadowRunner
 from src.services.market.session_calendar import SessionCalendar
 from src.services.prediction.feature_engine import FeatureEngine
 from src.services.prediction.predictor import ModelPredictor
-from src.services.prediction.training_pipeline import TrainingPipelineService
 from src.services.risk.risk_engine import RiskEngine
 
 logger = LogManager.get_logger(__name__)
@@ -57,7 +56,7 @@ class BacktestService:
         fee_rule: FeeRule,
         *,
         calendar: SessionCalendar | None = None,
-        training_pipeline: TrainingPipelineService | None = None,
+        training_pipeline: BacktestReferenceSourceProtocol | None = None,
         default_product_code: str = "GOLD_ACCUMULATION",
         execution_delay_seconds: float = 0.0,
         oos_warmup_lookback: timedelta = _DEFAULT_OOS_WARMUP_LOOKBACK,

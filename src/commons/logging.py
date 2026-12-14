@@ -72,18 +72,21 @@ class SensitiveDataFilter(logging.Filter):
     @classmethod
     def _redact_text(cls, text: str) -> str:
         """对文本中的常见敏感凭据片段执行脱敏替换。"""
-        redacted = cls._BEARER_PATTERN.sub(r"\1***", text)
-        return cls._KEY_VALUE_PATTERN.sub(r"\1***", redacted)
+        redacted = cls._BEARER_PATTERN.sub(r"\1***", text) if "bearer" in text.lower() else text
+        if ":" in redacted or "=" in redacted:
+            return cls._KEY_VALUE_PATTERN.sub(r"\1***", redacted)
+        return redacted
 
     def filter(self, record: logging.LogRecord) -> bool:
         """注入 trace_id 并对日志最终渲染消息执行脱敏。"""
         record.trace_id = LogContext.get_trace_id()
         if isinstance(record.msg, str):
-            rendered = record.getMessage()
-            sanitized = self._redact_text(rendered)
-            if sanitized != rendered:
-                record.msg = sanitized
-                record.args = None
+            rendered = record.getMessage() if record.args else record.msg
+            if ":" in rendered or "=" in rendered or "bearer" in rendered.lower():
+                sanitized = self._redact_text(rendered)
+                if sanitized != rendered:
+                    record.msg = sanitized
+                    record.args = None
         return True
 
 
@@ -182,36 +185,53 @@ class LogManager:
         return type(value).__name__
 
     @classmethod
-    def _format_call_args(
+    def _extract_param_meta(
         cls,
         func: Callable[..., Any],
+        *,
+        skip_first: bool,
+    ) -> tuple[tuple[str, ...], tuple[bool, ...]]:
+        """在装饰阶段一次性解析参数名与敏感标记，避免每次调用重复反射签名。"""
+        try:
+            signature = inspect.signature(func)
+            param_names = tuple(signature.parameters.keys())
+        except (TypeError, ValueError):
+            param_names = ()
+        effective_names = param_names[1:] if skip_first and param_names else param_names
+        effective_sensitive = tuple(cls._is_sensitive_arg(name) for name in effective_names)
+        return effective_names, effective_sensitive
+
+    @classmethod
+    def _format_call_args(
+        cls,
+        effective_names: tuple[str, ...],
+        effective_sensitive: tuple[bool, ...],
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
         *,
         skip_first: bool,
     ) -> str:
         """格式化函数调用入参摘要，对敏感参数自动脱敏并限制展示数量。"""
-        try:
-            signature = inspect.signature(func)
-            param_names = list(signature.parameters.keys())
-        except (TypeError, ValueError):
-            param_names = []
-
         effective_args = args[1:] if skip_first and args else args
-        effective_names = param_names[1:] if skip_first and param_names else param_names
+        name_count = len(effective_names)
 
         parts: list[str] = []
         for idx, value in enumerate(effective_args):
             if len(parts) >= 6:
                 parts.append("...")
                 break
-            name = effective_names[idx] if idx < len(effective_names) else f"arg{idx}"
-            if cls._is_sensitive_arg(name):
+            if idx < name_count:
+                name = effective_names[idx]
+                is_sensitive = effective_sensitive[idx]
+            else:
+                name = f"arg{idx}"
+                is_sensitive = False
+            if is_sensitive:
                 parts.append(f"{name}=***")
             else:
                 parts.append(f"{name}={cls._summarize_value(value)}")
 
-        if len(parts) < 6:
+        if len(parts) < 6 and kwargs:
             for key, value in kwargs.items():
                 if len(parts) >= 6:
                     parts.append("...")
@@ -242,22 +262,28 @@ class LogManager:
         resolved_logger_name = logger_name or getattr(func, "__module__", __name__)
         qualname = getattr(func, "__qualname__", getattr(func, "__name__", "<callable>"))
         target_logger = logging.getLogger(resolved_logger_name)
+        effective_names, effective_sensitive = cls._extract_param_meta(func, skip_first=skip_first)
+        is_enabled_for = target_logger.isEnabledFor
+        log_record = target_logger.log
+        perf_counter = time.perf_counter
 
         if inspect.iscoroutinefunction(func):
 
             @functools.wraps(func)
             async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-                enabled = target_logger.isEnabledFor(level)
-                start = time.perf_counter()
+                enabled = is_enabled_for(level)
+                start = perf_counter()
                 if enabled:
-                    arg_summary = cls._format_call_args(func, args, kwargs, skip_first=skip_first)
-                    target_logger.log(level, "开始调用 %s(%s)", qualname, arg_summary)
+                    arg_summary = cls._format_call_args(
+                        effective_names, effective_sensitive, args, kwargs, skip_first=skip_first
+                    )
+                    log_record(level, "开始调用 %s(%s)", qualname, arg_summary)
                 try:
                     result = await func(*args, **kwargs)
                 except Exception as exc:
-                    elapsed_ms = (time.perf_counter() - start) * 1000.0
-                    if target_logger.isEnabledFor(error_level):
-                        target_logger.log(
+                    if is_enabled_for(error_level):
+                        elapsed_ms = (perf_counter() - start) * 1000.0
+                        log_record(
                             error_level,
                             "调用异常 %s 耗时=%.2fms error=%s: %s",
                             qualname,
@@ -267,8 +293,8 @@ class LogManager:
                         )
                     raise
                 if enabled:
-                    elapsed_ms = (time.perf_counter() - start) * 1000.0
-                    target_logger.log(
+                    elapsed_ms = (perf_counter() - start) * 1000.0
+                    log_record(
                         level,
                         "完成调用 %s 耗时=%.2fms result=%s",
                         qualname,
@@ -282,17 +308,19 @@ class LogManager:
 
         @functools.wraps(func)
         def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
-            enabled = target_logger.isEnabledFor(level)
-            start = time.perf_counter()
+            enabled = is_enabled_for(level)
+            start = perf_counter()
             if enabled:
-                arg_summary = cls._format_call_args(func, args, kwargs, skip_first=skip_first)
-                target_logger.log(level, "开始调用 %s(%s)", qualname, arg_summary)
+                arg_summary = cls._format_call_args(
+                    effective_names, effective_sensitive, args, kwargs, skip_first=skip_first
+                )
+                log_record(level, "开始调用 %s(%s)", qualname, arg_summary)
             try:
                 result = func(*args, **kwargs)
             except Exception as exc:
-                elapsed_ms = (time.perf_counter() - start) * 1000.0
-                if target_logger.isEnabledFor(error_level):
-                    target_logger.log(
+                if is_enabled_for(error_level):
+                    elapsed_ms = (perf_counter() - start) * 1000.0
+                    log_record(
                         error_level,
                         "调用异常 %s 耗时=%.2fms error=%s: %s",
                         qualname,
@@ -302,8 +330,8 @@ class LogManager:
                     )
                 raise
             if enabled:
-                elapsed_ms = (time.perf_counter() - start) * 1000.0
-                target_logger.log(
+                elapsed_ms = (perf_counter() - start) * 1000.0
+                log_record(
                     level,
                     "完成调用 %s 耗时=%.2fms result=%s",
                     qualname,

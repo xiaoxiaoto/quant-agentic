@@ -15,7 +15,7 @@ from src.commons.logging import LogManager
 from src.contracts.domains.feature import FeatureSet, ModelPrediction, NetReturnModelProtocol
 from src.contracts.domains.product import FeeRule
 from src.contracts.enums.trading import HoldingPeriod
-from src.services.decision.cost_calculator import CostCalculator
+from src.services.market.cost_calculator import CostCalculator
 
 logger = LogManager.get_logger(__name__)
 

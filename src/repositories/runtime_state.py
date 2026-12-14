@@ -11,7 +11,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from pydantic import ValidationError
-from sqlalchemy import Text, column, delete, desc, func, inspect, or_, select, table, text
+from sqlalchemy import Text, column, delete, desc, func, inspect, or_, select, table
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
@@ -51,25 +51,12 @@ class RuntimeStateRepository:
     def __init__(self, path: str | Path) -> None:
         self._path = Path(path)
         self._engine = SQLiteDatabase.create_engine_for_path(self._path)
-        self._migrate_ledger_scope_column()
         self._migrate_legacy_kv_state()
 
     @staticmethod
     def _legacy_order_scope(order: OrderEvent) -> str:
         """按历史订单号前缀推断所属账本范围（本地模拟盘订单以 paper_ 开头）。"""
         return "paper" if order.client_order_id.startswith("paper_") else "live"
-
-    def _migrate_ledger_scope_column(self) -> None:
-        """为旧版订单表补充账本范围列与索引，并将历史本地模拟盘订单迁出实盘辅助账本。"""
-        with SQLiteDatabase.schema_lock(), SQLiteDatabase.write_session(self._engine) as session:
-            connection = session.connection()
-            columns = {item["name"] for item in inspect(connection).get_columns(LedgerOrderRecord.__tablename__)}
-            if "scope" not in columns:
-                session.execute(text("ALTER TABLE ledger_orders ADD COLUMN scope TEXT NOT NULL DEFAULT 'live'"))
-                session.execute(
-                    text("UPDATE ledger_orders SET scope = 'paper' WHERE client_order_id LIKE 'paper\\_%' ESCAPE '\\'")
-                )
-            session.execute(text("CREATE INDEX IF NOT EXISTS ix_ledger_orders_scope_seq ON ledger_orders (scope, seq)"))
 
     @staticmethod
     def _format_utc(dt: datetime) -> str:
@@ -165,6 +152,39 @@ class RuntimeStateRepository:
                     "bank_event_at": stmt.excluded.bank_event_at,
                     "received_at": stmt.excluded.received_at,
                     "raw_json": stmt.excluded.raw_json,
+                },
+            )
+        )
+
+    def _upsert_ledger_meta_in_session(
+        self,
+        session: Session,
+        *,
+        scope: str,
+        initial_cash: Decimal,
+        interest_adjust_g: Decimal,
+        cost_basis_anchor: Decimal | None = None,
+        anchor_order_id: str | None = None,
+    ) -> None:
+        """在当前写事务中原子写入或更新指定账本范围的元数据记录。"""
+        anchor_text = str(cost_basis_anchor) if cost_basis_anchor is not None else None
+        stmt = insert(LedgerMetaRecord).values(
+            scope=scope,
+            initial_cash=str(initial_cash),
+            interest_adjust_g=str(interest_adjust_g),
+            cost_basis_anchor=anchor_text,
+            anchor_order_id=anchor_order_id,
+            updated_at=self._format_utc(datetime.now(UTC)),
+        )
+        session.execute(
+            stmt.on_conflict_do_update(
+                index_elements=[LedgerMetaRecord.scope],
+                set_={
+                    "initial_cash": stmt.excluded.initial_cash,
+                    "interest_adjust_g": stmt.excluded.interest_adjust_g,
+                    "cost_basis_anchor": stmt.excluded.cost_basis_anchor,
+                    "anchor_order_id": stmt.excluded.anchor_order_id,
+                    "updated_at": stmt.excluded.updated_at,
                 },
             )
         )
@@ -291,36 +311,51 @@ class RuntimeStateRepository:
         scope: str = "live",
         initial_cash: Decimal,
         interest_adjust_g: Decimal,
+        cost_basis_anchor: Decimal | None = None,
+        anchor_order_id: str | None = None,
     ) -> None:
         """在同一事务中重写指定账本范围的全部订单与初始化元数据，确保重置操作原子性。"""
         with SQLiteDatabase.write_session(self._engine) as session:
             session.execute(delete(LedgerOrderRecord).where(LedgerOrderRecord.scope == scope))
             for order in orders:
                 self._upsert_order_in_session(session, order, scope=scope)
-            stmt = insert(LedgerMetaRecord).values(
+            self._upsert_ledger_meta_in_session(
+                session,
                 scope=scope,
-                initial_cash=str(initial_cash),
-                interest_adjust_g=str(interest_adjust_g),
-                updated_at=self._format_utc(datetime.now(UTC)),
-            )
-            session.execute(
-                stmt.on_conflict_do_update(
-                    index_elements=[LedgerMetaRecord.scope],
-                    set_={
-                        "initial_cash": stmt.excluded.initial_cash,
-                        "interest_adjust_g": stmt.excluded.interest_adjust_g,
-                        "updated_at": stmt.excluded.updated_at,
-                    },
-                )
+                initial_cash=initial_cash,
+                interest_adjust_g=interest_adjust_g,
+                cost_basis_anchor=cost_basis_anchor,
+                anchor_order_id=anchor_order_id,
             )
 
-    def load_ledger_meta(self, *, scope: str = "live") -> tuple[Decimal, Decimal] | None:
-        """读取指定账本范围的初始化元数据（初始资金, 生息补齐克重）；从未初始化时返回 None。"""
+    def save_ledger_meta(
+        self,
+        *,
+        scope: str = "live",
+        initial_cash: Decimal,
+        interest_adjust_g: Decimal,
+        cost_basis_anchor: Decimal | None = None,
+        anchor_order_id: str | None = None,
+    ) -> None:
+        """增量更新指定账本范围的生息补齐克重、成本均价锚点与锚定订单水位，不改动历史订单流水。"""
+        with SQLiteDatabase.write_session(self._engine) as session:
+            self._upsert_ledger_meta_in_session(
+                session,
+                scope=scope,
+                initial_cash=initial_cash,
+                interest_adjust_g=interest_adjust_g,
+                cost_basis_anchor=cost_basis_anchor,
+                anchor_order_id=anchor_order_id,
+            )
+
+    def load_ledger_meta(self, *, scope: str = "live") -> tuple[Decimal, Decimal, Decimal | None, str | None] | None:
+        """读取指定账本范围的初始化元数据（初始资金、生息克重、成本锚点与订单水位）；未初始化返回 None。"""
         with Session(self._engine) as session:
             row = session.get(LedgerMetaRecord, scope)
             if row is None:
                 return None
-            return Decimal(row.initial_cash), Decimal(row.interest_adjust_g)
+            anchor = Decimal(row.cost_basis_anchor) if row.cost_basis_anchor else None
+            return Decimal(row.initial_cash), Decimal(row.interest_adjust_g), anchor, row.anchor_order_id
 
     def load_alerts(self, *, limit: int | None = None) -> list[AlertPayload]:
         """读取持久化的交易提醒列表；指定 limit 时优先返回最新记录。"""

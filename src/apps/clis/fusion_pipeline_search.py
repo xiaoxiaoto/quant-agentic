@@ -33,9 +33,9 @@ from src.repositories.quote import QuoteRepository
 from src.runtime.base_model_dependencies import BaseModelDependencies
 from src.runtime.bootstrap import RuntimeBootstrap
 from src.services.prediction.base_model_factors import BaseModelSelector
-from src.services.prediction.full_pipeline_evaluator import FullPipelineEvaluator
-from src.services.prediction.full_pipeline_search import FullPipelineSearchService
-from src.services.prediction.swing_research_workflow import SwingResearchWorkflowService
+from src.services.research.full_pipeline_evaluator import FullPipelineEvaluator
+from src.services.research.full_pipeline_search import FullPipelineSearchService
+from src.services.research.swing_research_workflow import SwingResearchWorkflowService
 
 logger = LogManager.get_logger(__name__)
 

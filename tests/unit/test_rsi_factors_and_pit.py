@@ -14,9 +14,9 @@ from src.contracts.enums.trading import HoldingPeriod, SessionFactorAblation, Se
 from src.contracts.schemas.fusion import FullPipelineExperimentRequest
 from src.repositories.market_bar import MarketBarRepository
 from src.repositories.product import ProductRepository
-from src.services.prediction.full_pipeline_evaluator import FullPipelineEvaluator
-from src.services.prediction.full_pipeline_search import FullPipelineSearchService
 from src.services.prediction.fusion_factors import FusionFactorBuilder
+from src.services.research.full_pipeline_evaluator import FullPipelineEvaluator
+from src.services.research.full_pipeline_search import FullPipelineSearchService
 
 
 def _make_daily_bars(*, start_utc: datetime, count: int, base_price: float = 2600.0) -> list[KLineBar]:

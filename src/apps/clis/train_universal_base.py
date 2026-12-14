@@ -24,7 +24,7 @@ from src.repositories.market_bar import MarketBarRepository
 from src.repositories.model_registry import ModelRegistryRepository
 from src.runtime.base_model_dependencies import BaseModelDependencies
 from src.runtime.bootstrap import RuntimeBootstrap
-from src.services.prediction.universal_base_trainer import UniversalBaseTrainer
+from src.services.research.universal_base_trainer import UniversalBaseTrainer
 
 logger = LogManager.get_logger(__name__)
 

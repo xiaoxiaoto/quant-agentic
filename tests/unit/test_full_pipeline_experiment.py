@@ -19,11 +19,11 @@ from src.repositories.market_bar import MarketBarRepository
 from src.repositories.model_registry import ModelRegistryRepository
 from src.repositories.product import ProductRepository
 from src.services.prediction.bar_aligned_fusion import BarAlignedFusionModel
-from src.services.prediction.full_pipeline_evaluator import FullPipelineEvaluator
-from src.services.prediction.full_pipeline_experiment import FullPipelineExperimentService
 from src.services.prediction.fusion_factors import FusionFactorBuilder
 from src.services.prediction.fusion_training import FusionTrainingService
 from src.services.prediction.model_registry_service import ModelRegistryService
+from src.services.research.full_pipeline_evaluator import FullPipelineEvaluator
+from src.services.research.full_pipeline_experiment import FullPipelineExperimentService
 
 
 def _seed_klines(repo: MarketBarRepository, product_code: str = "CMBC-JCJ", count: int = 120) -> None:
@@ -380,7 +380,7 @@ def test_e11_holding_expiry_sells_at_first_available_open_with_fees() -> None:
 
 def test_strict_execution_open_time_and_buy_fee_parity() -> None:
     """校验同刻发布跳过、跨柱延迟、sge_daily 开盘时间映射及非零买入费与标签口径一致。"""
-    from src.services.decision.cost_calculator import CostCalculator
+    from src.services.market.cost_calculator import CostCalculator
 
     # 1. 同刻发布（bar1 开盘 == bar0 available_at）不得在 bar1 成交，须顺延至 bar2
     t0 = datetime(2026, 6, 1, 9, 0, tzinfo=UTC)
@@ -554,7 +554,7 @@ def test_preset_replay_consistency_invalidation_and_fallback_reasons(tmp_path: P
         FullPipelineSnapshotEvidence,
     )
     from src.repositories.fusion_pipeline_search import FusionPipelineSearchRepository
-    from src.services.prediction.full_pipeline_search import FullPipelineSearchService
+    from src.services.research.full_pipeline_search import FullPipelineSearchService
 
     db_path = tmp_path / "preset_replay.sqlite3"
     market_bars = MarketBarRepository(db_path)

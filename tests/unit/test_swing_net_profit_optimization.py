@@ -28,9 +28,9 @@ from src.contracts.schemas.fusion import (
 from src.repositories.market_bar import MarketBarRepository
 from src.repositories.product import ProductRepository
 from src.services.market.session_calendar import SessionCalendar
-from src.services.prediction.full_pipeline_evaluator import FullPipelineEvaluator
-from src.services.prediction.full_pipeline_search import FullPipelineSearchService
 from src.services.prediction.fusion_factors import FusionFactorBuilder
+from src.services.research.full_pipeline_evaluator import FullPipelineEvaluator
+from src.services.research.full_pipeline_search import FullPipelineSearchService
 from src.services.risk.news_risk import NewsRiskEngine
 
 
@@ -483,7 +483,7 @@ def test_holdout_gates_merge_stress_failures() -> None:
 def test_timesfm_universal_trainer_builds_purged_validation_split() -> None:
     """UniversalBaseTrainer 为 TimesFM 构造时间有序且含 purge 隔离的验证样本（val_sample_count > 0）。"""
     from src.contracts.schemas.universal_base import UniversalBaseTrainRequest
-    from src.services.prediction.universal_base_trainer import UniversalBaseTrainer
+    from src.services.research.universal_base_trainer import UniversalBaseTrainer
 
     t0 = datetime(2024, 1, 1, 0, 0, tzinfo=UTC)
     bars = [
@@ -539,7 +539,7 @@ def test_swing_horizon_candidates_prioritize_cost_clearing_multi_week_horizons()
 def test_dev_mode_ablation_and_basis_selection_strictly_follows_dev_pnl() -> None:
     """开发集配对消融选择应严格按累计扣费净利择优，并仅在基差带来净利提升时启用基差因子。"""
     from src.contracts.enums.trading import SessionFactorAblation
-    from src.services.prediction.swing_research_workflow import SwingResearchWorkflowService
+    from src.services.research.swing_research_workflow import SwingResearchWorkflowService
 
     paired = {
         "baseline": {

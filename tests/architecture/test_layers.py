@@ -387,3 +387,51 @@ def test_class_managed_modules() -> None:
                 highest_seen = max(highest_seen, order)
 
     assert not violations, "Class organization violations:\n  " + "\n  ".join(violations)
+
+
+def test_services_subpackages_acyclic() -> None:
+    """校验 src/services/ 各业务子域之间不存在循环依赖，且研究域不反向污染核心交易域。"""
+    services_root = SRC_ROOT / "services"
+    assert services_root.is_dir(), f"Expected services root at {services_root}"
+
+    graph: dict[str, set[str]] = {}
+    for py in services_root.rglob("*.py"):
+        rel = py.relative_to(services_root)
+        if len(rel.parts) < 2:
+            continue
+        domain = rel.parts[0]
+        graph.setdefault(domain, set())
+        tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+        for module, _lineno in _iter_imports(tree, current_package=_package_of(py)):
+            if not module.startswith("src.services."):
+                continue
+            parts = module.split(".")
+            if len(parts) < 3:
+                continue
+            target_domain = parts[2]
+            if target_domain != domain and (services_root / target_domain).is_dir():
+                graph[domain].add(target_domain)
+
+    # DFS 检测任意长度有向环
+    color: dict[str, int] = {}
+    path_stack: list[str] = []
+    cycles: list[str] = []
+
+    def _dfs(node: str) -> None:
+        color[node] = 1
+        path_stack.append(node)
+        for nxt in sorted(graph.get(node, set())):
+            state = color.get(nxt, 0)
+            if state == 1:
+                cycle_start = path_stack.index(nxt)
+                cycles.append(" -> ".join([*path_stack[cycle_start:], nxt]))
+            elif state == 0:
+                _dfs(nxt)
+        path_stack.pop()
+        color[node] = 2
+
+    for node in sorted(graph):
+        if color.get(node, 0) == 0:
+            _dfs(node)
+
+    assert not cycles, "Service subpackage cyclic dependencies detected:\n  " + "\n  ".join(cycles)

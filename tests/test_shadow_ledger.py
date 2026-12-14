@@ -1,11 +1,18 @@
 """影子账本核心业务逻辑测试。"""
 
+import sqlite3
+from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
 from typing import cast
 
 import pytest
 
+from src.contracts.domains.account import OrderEvent
 from src.contracts.domains.product import FeeRule
 from src.contracts.enums.trading import OrderState, TradeDirection
+from src.repositories.database import SQLiteDatabase
+from src.repositories.runtime_state import RuntimeStateRepository
 from src.services.execution.shadow_ledger import ShadowLedger
 
 
@@ -257,3 +264,263 @@ def test_compute_fifo_lots_fee_allocation_and_pagination_bounds() -> None:
         ledger.compute_fifo_lots(offset=-1)
     with pytest.raises(ValueError, match="limit"):
         ledger.compute_fifo_lots(limit=-1)
+
+
+def test_reset_and_replay_orders_persists_interest_and_cost_anchor(tmp_path: Path) -> None:
+    """验证重放初始化时同步生息克重与银行成本均价锚点，并在重启恢复后保持一致。"""
+    repo = RuntimeStateRepository(tmp_path / "state.sqlite3")
+    ledger = ShadowLedger(initial_cash=100000.0, state_store=repo, scope="live")
+    now = datetime(2026, 12, 14, 1, 0, tzinfo=UTC)
+    orders = [
+        OrderEvent(
+            client_order_id="jd_1001",
+            bank_order_id="b_1001",
+            order_type="GOLD_PAY_BUY",
+            direction=TradeDirection.BUY,
+            requested_grams=16.0412,
+            filled_grams=16.0412,
+            execution_price=859.95,
+            fee=0.0,
+            state=OrderState.FILLED,
+            bank_event_at=now,
+            received_at=now,
+        )
+    ]
+
+    snap = ledger.reset_and_replay_orders(
+        initial_cash=100000.0,
+        orders=orders,
+        target_gold_g=16.0422,
+        target_cost_basis=859.91,
+    )
+    assert snap.gold_total_g == pytest.approx(16.0422)
+    assert snap.interest_credited_g == pytest.approx(0.0010)
+    assert snap.cost_basis_per_g == pytest.approx(859.91)
+
+    # 模拟进程重启，从 SQLite 恢复账本后克重、生息与成本锚点应完全一致
+    restored = ShadowLedger(initial_cash=100000.0, state_store=repo, scope="live")
+    restored_snap = restored.take_snapshot()
+    assert restored_snap.gold_total_g == pytest.approx(16.0422)
+    assert restored_snap.interest_credited_g == pytest.approx(0.0010)
+    assert restored_snap.cost_basis_per_g == pytest.approx(859.91)
+
+
+def test_sync_interest_and_cost_basis_incremental_and_persisted(tmp_path: Path) -> None:
+    """验证日常对账时增量同步定期生息克重与小幅成本均价尾差，且重启不丢失。"""
+    repo = RuntimeStateRepository(tmp_path / "state.sqlite3")
+    ledger = ShadowLedger(initial_cash=100000.0, state_store=repo, scope="live")
+    now = datetime(2026, 12, 14, 1, 0, tzinfo=UTC)
+    ledger.reset_and_replay_orders(
+        initial_cash=100000.0,
+        orders=[
+            OrderEvent(
+                client_order_id="jd_2001",
+                bank_order_id="b_2001",
+                order_type="GOLD_PAY_BUY",
+                direction=TradeDirection.BUY,
+                requested_grams=16.0412,
+                filled_grams=16.0412,
+                execution_price=859.95,
+                fee=0.0,
+                state=OrderState.FILLED,
+                bank_event_at=now,
+                received_at=now,
+            )
+        ],
+        target_gold_g=16.0422,
+    )
+
+    # 模拟后续定期生息增加 0.0005g，且京东均价微调至 859.88
+    synced_g, cost_aligned = ledger.sync_interest_and_cost_basis(
+        target_gold_g=16.0427,
+        target_cost_basis=859.88,
+    )
+    assert synced_g == Decimal("0.0005")
+    assert cost_aligned is True
+    snap = ledger.take_snapshot()
+    assert snap.gold_total_g == pytest.approx(16.0427)
+    assert snap.interest_credited_g == pytest.approx(0.0015)
+    assert snap.cost_basis_per_g == pytest.approx(859.88)
+
+    # 重启恢复后增量生息与最新成本锚点均应保留
+    restored = ShadowLedger(initial_cash=100000.0, state_store=repo, scope="live")
+    restored_snap = restored.take_snapshot()
+    assert restored_snap.gold_total_g == pytest.approx(16.0427)
+    assert restored_snap.interest_credited_g == pytest.approx(0.0015)
+    assert restored_snap.cost_basis_per_g == pytest.approx(859.88)
+
+
+def test_sync_interest_and_cost_basis_guardrails_reject_large_discrepancy() -> None:
+    """验证超过安全护栏的负向克重差、大额克重差或大额均价漂移不会被静默抹平。"""
+    ledger = ShadowLedger(initial_cash=100000.0)
+    ledger.record_buy(client_order_id="jd_3001", grams=10.0, price=800.0, fee=0.0)
+
+    # 负向克重差（实盘少于本地）不静默同步
+    synced_g, aligned = ledger.sync_interest_and_cost_basis(target_gold_g=9.999, target_cost_basis=800.0)
+    assert synced_g == Decimal("0.0")
+    assert aligned is False
+    assert ledger.take_snapshot().gold_total_g == pytest.approx(10.0)
+
+    # 超出默认生息上限（0.05g）的大额增重不静默同步
+    synced_g, aligned = ledger.sync_interest_and_cost_basis(target_gold_g=10.5, target_cost_basis=800.0)
+    assert synced_g == Decimal("0.0")
+    assert aligned is False
+    assert ledger.take_snapshot().gold_total_g == pytest.approx(10.0)
+
+    # 克重一致但均价漂移超过 1.0 元/克，不静默覆盖成本
+    synced_g, aligned = ledger.sync_interest_and_cost_basis(target_gold_g=10.0, target_cost_basis=820.0)
+    assert synced_g == Decimal("0.0")
+    assert aligned is False
+    assert ledger.take_snapshot().cost_basis_per_g == pytest.approx(800.0)
+
+
+def test_restore_applies_cost_anchor_at_order_watermark_after_jd_and_local_orders(tmp_path: Path) -> None:
+    """验证 jd_* 历史后叠加非 jd_* 订单再对齐成本锚点时，重启恢复不会重复加权。"""
+    repo = RuntimeStateRepository(tmp_path / "state.sqlite3")
+    ledger = ShadowLedger(initial_cash=100000.0, state_store=repo, scope="live")
+    now = datetime(2026, 12, 14, 1, 0, tzinfo=UTC)
+    ledger.reset_and_replay_orders(
+        initial_cash=100000.0,
+        orders=[
+            OrderEvent(
+                client_order_id="jd_4001",
+                bank_order_id="b_4001",
+                order_type="GOLD_PAY_BUY",
+                direction=TradeDirection.BUY,
+                requested_grams=10.0,
+                filled_grams=10.0,
+                execution_price=800.0,
+                fee=0.0,
+                state=OrderState.FILLED,
+                bank_event_at=now,
+                received_at=now,
+            )
+        ],
+        target_gold_g=10.001,
+        target_cost_basis=800.1,
+    )
+    # 新增一笔非 jd_* 本地买入，再同步生息与成本锚点（水位应推进至 local_buy_1）
+    ledger.record_buy(client_order_id="local_buy_1", grams=5.0, price=900.0, fee=0.0, timestamp=now)
+    expected_before_sync = ledger.take_snapshot().cost_basis_per_g
+    assert expected_before_sync is not None
+    aligned_cost = round(expected_before_sync + 0.15, 4)
+    synced_g, cost_aligned = ledger.sync_interest_and_cost_basis(
+        target_gold_g=15.0015,
+        target_cost_basis=aligned_cost,
+    )
+    assert synced_g == Decimal("0.0005")
+    assert cost_aligned is True
+    snap_before = ledger.take_snapshot()
+
+    restored = ShadowLedger(initial_cash=100000.0, state_store=repo, scope="live")
+    snap_after = restored.take_snapshot()
+    assert snap_after.gold_total_g == pytest.approx(snap_before.gold_total_g)
+    assert snap_after.interest_credited_g == pytest.approx(snap_before.interest_credited_g)
+    assert snap_after.cost_basis_per_g == pytest.approx(snap_before.cost_basis_per_g)
+
+
+def test_restore_does_not_overwrite_subsequent_buy_or_reentry_cost_with_stale_anchor(tmp_path: Path) -> None:
+    """验证无 jd_* 前缀时，对齐锚点后新增买入以及清仓再买入的成本重启后不被旧锚点抹平。"""
+    repo = RuntimeStateRepository(tmp_path / "state.sqlite3")
+    ledger = ShadowLedger(initial_cash=100000.0, state_store=repo, scope="live")
+    now = datetime(2026, 12, 14, 2, 0, tzinfo=UTC)
+
+    ledger.record_buy(client_order_id="local_1", grams=10.0, price=800.0, fee=0.0, timestamp=now)
+    _, aligned = ledger.sync_interest_and_cost_basis(target_gold_g=10.0, target_cost_basis=800.5)
+    assert aligned is True
+
+    # 对齐之后继续买入，重启后成本应基于 800.5 与新买入价加权，而非被 800.5 覆盖
+    ledger.record_buy(client_order_id="local_2", grams=10.0, price=900.0, fee=0.0, timestamp=now)
+    snap_after_add = ledger.take_snapshot()
+    assert snap_after_add.cost_basis_per_g == pytest.approx(850.25)
+
+    restored_after_add = ShadowLedger(initial_cash=100000.0, state_store=repo, scope="live")
+    assert restored_after_add.take_snapshot().cost_basis_per_g == pytest.approx(850.25)
+
+    # 全部清仓后重新建仓，重启后持仓成本应为新建仓价 950.0，且已实现盈亏一致
+    ledger.record_sell(client_order_id="local_sell_all", grams=20.0, price=860.0, fee=0.0, timestamp=now)
+    assert ledger._cost_basis_anchor is None
+    ledger.record_buy(client_order_id="local_reentry", grams=5.0, price=950.0, fee=0.0, timestamp=now)
+    snap_reentry = ledger.take_snapshot()
+    assert snap_reentry.cost_basis_per_g == pytest.approx(950.0)
+
+    restored_reentry = ShadowLedger(initial_cash=100000.0, state_store=repo, scope="live")
+    restored_snap = restored_reentry.take_snapshot()
+    assert restored_snap.cost_basis_per_g == pytest.approx(950.0)
+    assert restored_snap.realized_pnl == pytest.approx(snap_reentry.realized_pnl)
+
+
+def test_sync_interest_without_cost_alignment_preserves_dilution_across_restart(tmp_path: Path) -> None:
+    """验证同步生息稀释成本但未对齐银行均价时，重启后保留稀释结果而不还原旧锚点。"""
+    repo = RuntimeStateRepository(tmp_path / "state.sqlite3")
+    ledger = ShadowLedger(initial_cash=100000.0, state_store=repo, scope="live")
+    now = datetime(2026, 12, 14, 3, 0, tzinfo=UTC)
+
+    ledger.record_buy(client_order_id="local_1", grams=10.0, price=800.0, fee=0.0, timestamp=now)
+    _, aligned = ledger.sync_interest_and_cost_basis(target_gold_g=10.0, target_cost_basis=800.5)
+    assert aligned is True
+
+    # 仅同步生息（target_cost_basis=None），成本应从 800.5 稀释至 10 * 800.5 / 10.005
+    synced_g, cost_aligned = ledger.sync_interest_and_cost_basis(target_gold_g=10.005, target_cost_basis=None)
+    assert synced_g == Decimal("0.0050")
+    assert cost_aligned is False
+    expected_diluted = 10.0 * 800.5 / 10.005
+    assert ledger.take_snapshot().cost_basis_per_g == pytest.approx(expected_diluted)
+
+    restored = ShadowLedger(initial_cash=100000.0, state_store=repo, scope="live")
+    restored_snap = restored.take_snapshot()
+    assert restored_snap.gold_total_g == pytest.approx(10.005)
+    assert restored_snap.cost_basis_per_g == pytest.approx(expected_diluted)
+
+
+def test_legacy_ledger_meta_table_migration_reads_and_persists_cost_basis_anchor(tmp_path: Path) -> None:
+    """验证旧版缺少 cost_basis_anchor 列的 ledger_meta 表经自动迁移后可正常读写并恢复成本锚点。"""
+    db_path = tmp_path / "legacy_state.sqlite3"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE ledger_meta (
+                scope TEXT PRIMARY KEY,
+                initial_cash TEXT NOT NULL,
+                interest_adjust_g TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO ledger_meta (scope, initial_cash, interest_adjust_g, updated_at)
+            VALUES ('live', '100000.0', '0.0010', '2026-12-14T00:00:00.000000Z')
+            """
+        )
+        conn.execute("PRAGMA user_version = 1")
+        conn.commit()
+
+    # 打开旧库时自动升级 schema 至最新版本，补齐 cost_basis_anchor 与 anchor_order_id 列
+    repo = RuntimeStateRepository(db_path)
+    assert SQLiteDatabase.get_schema_version(repo._engine) == 3
+
+    loaded_meta = repo.load_ledger_meta(scope="live")
+    assert loaded_meta == (Decimal("100000.0"), Decimal("0.0010"), None, None)
+
+    # 迁移后的账本应保留旧生息克重，并可正常写入与重启恢复 cost_basis_anchor
+    now = datetime(2026, 12, 14, 4, 0, tzinfo=UTC)
+    ledger = ShadowLedger(initial_cash=100000.0, state_store=repo, scope="live")
+    assert ledger.take_snapshot().interest_credited_g == pytest.approx(0.0010)
+
+    ledger.record_buy(client_order_id="jd_legacy_1", grams=10.0, price=800.0, fee=0.0, timestamp=now)
+    synced_g, cost_aligned = ledger.sync_interest_and_cost_basis(
+        target_gold_g=10.0015,
+        target_cost_basis=800.12,
+    )
+    assert synced_g == Decimal("0.0005")
+    assert cost_aligned is True
+
+    updated_meta = repo.load_ledger_meta(scope="live")
+    assert updated_meta == (Decimal("100000.0"), Decimal("0.0015"), Decimal("800.12"), "jd_legacy_1")
+
+    restored = ShadowLedger(initial_cash=100000.0, state_store=repo, scope="live")
+    restored_snap = restored.take_snapshot()
+    assert restored_snap.gold_total_g == pytest.approx(10.0015)
+    assert restored_snap.interest_credited_g == pytest.approx(0.0015)
+    assert restored_snap.cost_basis_per_g == pytest.approx(800.12)

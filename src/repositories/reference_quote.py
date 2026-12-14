@@ -58,6 +58,7 @@ class ReferenceQuoteRepository:
             )
         self._write_lock = Lock()
         self._imported_mtimes: dict[Path, int] = {}
+        self._dir_cache: tuple[int, tuple[Path, ...]] | None = None
 
     @staticmethod
     def _format_utc(dt: datetime) -> str:
@@ -106,11 +107,32 @@ class ReferenceQuoteRepository:
             )
         )
 
-    def _sync_jsonl_files(self, *, stop_when_products: set[str] | None = None) -> None:
-        """倒序将尚未同步的历史或外部写入 references_*.jsonl 导入 SQLite；找齐目标品种后提前终止。"""
-        if not self._storage_dir.exists():
-            return
-        files = sorted(self._storage_dir.glob("references_*.jsonl"), reverse=True)
+    def _sync_jsonl_files(self, *, stop_when_products: set[str] | None = None) -> bool:
+        """倒序将尚未同步的历史或外部写入 references_*.jsonl 导入 SQLite；找齐目标品种后提前终止。
+
+        返回值表示本次是否实际向 SQLite 导入了新记录。
+        """
+        try:
+            dir_mtime_ns = self._storage_dir.stat().st_mtime_ns
+        except OSError:
+            return False
+        cache = self._dir_cache
+        if cache is not None and cache[0] == dir_mtime_ns:
+            files = cache[1]
+        else:
+            with self._write_lock:
+                try:
+                    dir_mtime_ns = self._storage_dir.stat().st_mtime_ns
+                except OSError:
+                    return False
+                cache = self._dir_cache
+                if cache is not None and cache[0] == dir_mtime_ns:
+                    files = cache[1]
+                else:
+                    files = tuple(sorted(self._storage_dir.glob("references_*.jsonl"), reverse=True))
+                    self._dir_cache = (dir_mtime_ns, files)
+        if not files:
+            return False
         pending: list[tuple[Path, int]] = []
         for path in files:
             try:
@@ -120,7 +142,8 @@ class ReferenceQuoteRepository:
             if self._imported_mtimes.get(path) != mtime:
                 pending.append((path, mtime))
         if not pending:
-            return
+            return False
+        imported_any = False
         found: set[str] = set()
         with self._write_lock:
             for path, mtime in pending:
@@ -194,6 +217,7 @@ class ReferenceQuoteRepository:
                                 raw_json=quote.model_dump_json(),
                             )
                         )
+                        imported_any = True
                     version_row = session.get(ReferenceQuoteImportRecord, filename)
                     if version_row is None:
                         session.add(ReferenceQuoteImportRecord(filename=filename, mtime_ns=mtime))
@@ -202,6 +226,7 @@ class ReferenceQuoteRepository:
                 self._imported_mtimes[path] = mtime
                 if stop_when_products is not None and stop_when_products.issubset(found):
                     break
+        return imported_any
 
     def _query_latest_from_db(self, target_products: Collection[str] | None = None) -> dict[str, ReferenceQuote]:
         latest: dict[str, ReferenceQuote] = {}
@@ -243,6 +268,7 @@ class ReferenceQuoteRepository:
                     self._imported_mtimes[path] = path.stat().st_mtime_ns
                 except OSError:
                     pass
+                self._dir_cache = None
 
     def import_history(self) -> None:
         """在服务启动时导入旧 JSONL 日志。"""
@@ -259,7 +285,8 @@ class ReferenceQuoteRepository:
         if not self._import_jsonl_on_read or (targets is not None and targets.issubset(latest)):
             return latest
         missing = (targets - set(latest)) if targets is not None else None
-        self._sync_jsonl_files(stop_when_products=missing)
+        if not self._sync_jsonl_files(stop_when_products=missing):
+            return latest
         return self._query_latest_from_db(target_products)
 
     def query_series(

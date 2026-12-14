@@ -33,7 +33,7 @@ from src.repositories.runtime_state import RuntimeStateRepository
 from src.runtime.dependencies import RuntimeDependencies
 from src.services.execution.shadow_ledger import ShadowLedger
 from src.services.prediction.feature_engine import FeatureEngine
-from src.services.prediction.training_pipeline import TrainingPipelineService
+from src.services.research.training_pipeline import TrainingPipelineService
 from src.services.risk.news_risk import NewsRiskEngine
 
 

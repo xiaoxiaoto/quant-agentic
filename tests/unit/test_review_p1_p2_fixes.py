@@ -26,11 +26,11 @@ from src.repositories.factor_store import FactorStoreRepository
 from src.repositories.model_registry import ModelRegistryRepository
 from src.runtime.dependencies import RuntimeDependencies
 from src.services.prediction.feature_engine import FeatureEngine
-from src.services.prediction.full_pipeline_experiment import FullPipelineExperimentService
 from src.services.prediction.fusion_factors import FusionFactorBuilder
 from src.services.prediction.fusion_training import FusionTrainingService
 from src.services.prediction.model_registry_service import ModelRegistryService
 from src.services.prediction.predictor import ModelPredictor
+from src.services.research.full_pipeline_experiment import FullPipelineExperimentService
 
 
 def _make_sample_dataset(seed: int = 42, n: int = 40) -> tuple[list[str], np.ndarray, np.ndarray]:

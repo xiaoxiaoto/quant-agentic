@@ -144,7 +144,7 @@ def test_alert_terminal_state_cannot_be_overwritten(operation: str) -> None:
 
 
 def test_alert_uses_shared_fee_calculator_and_decision_expiry() -> None:
-    from src.services.decision.cost_calculator import CostCalculator
+    from src.services.market.cost_calculator import CostCalculator
 
     now = datetime.now(UTC)
     calc = CostCalculator(FeeRule(buy_fee_rate=0.002, sell_fee_rate=0.01))

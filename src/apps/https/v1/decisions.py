@@ -39,8 +39,9 @@ def evaluate_decision(
         end_time=payload.quote.quote_at,
         as_of=now,
         product_code=payload.quote.product_code,
+        source_id=payload.quote.source_id,
+        exclude_quote_id=payload.quote.quote_id,
     )
-    history = [q for q in history if q.source_id == payload.quote.source_id and q.quote_id != payload.quote.quote_id]
     history.append(payload.quote)
     # 1. 提取多期限特征与基准参考价
     basis_ref_cny: float | None = None

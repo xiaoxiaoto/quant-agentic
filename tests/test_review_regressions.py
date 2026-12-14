@@ -29,12 +29,12 @@ from src.contracts.schemas.decision import DecisionQuote
 from src.repositories.jd_gold_auth import JDGoldAuthRepository
 from src.repositories.reference_quote import ReferenceQuoteRepository
 from src.services.decision.baseline import BaselineEngine
-from src.services.decision.cost_calculator import CostCalculator
 from src.services.decision.decision_engine import DecisionEngine
 from src.services.execution.execution_adapter import ExecutionAdapter
 from src.services.execution.reconciliation import ReconciliationService
 from src.services.execution.rfq_execution import RFQExecutionEngine
 from src.services.execution.shadow_runner import ShadowRunner
+from src.services.market.cost_calculator import CostCalculator
 from src.services.market.data_quality import DataQualityGuard
 from src.services.market.live_quotes import LiveQuoteCollector
 from src.services.market.session_calendar import SessionCalendar

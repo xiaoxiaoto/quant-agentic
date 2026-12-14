@@ -27,8 +27,8 @@ from src.repositories.market_bar import MarketBarRepository
 from src.repositories.model_registry import ModelRegistryRepository
 from src.repositories.product import ProductRepository
 from src.repositories.runtime_state import RuntimeStateRepository
-from src.services.prediction.full_pipeline_evaluator import FullPipelineEvaluator
-from src.services.prediction.full_pipeline_search import FullPipelineSearchService
+from src.services.research.full_pipeline_evaluator import FullPipelineEvaluator
+from src.services.research.full_pipeline_search import FullPipelineSearchService
 
 
 def _seed_bars(
@@ -656,7 +656,7 @@ def test_intraday_search_v0_cli_idempotency_reeval_and_preset_guard(
 ) -> None:
     """验证日内 V0 搜索的确定性排名、压力验收、CLI 退出码、幂等复评、非重叠留出与线上预设隔离。"""
     from src.contracts.schemas.fusion import AblationMetricRow, FullPipelineExperimentRequest
-    from src.services.prediction.full_pipeline_evaluator import FullPipelineEvaluator
+    from src.services.research.full_pipeline_evaluator import FullPipelineEvaluator
 
     db_path = tmp_path / "quant-agentic.sqlite3"
     bars_repo = MarketBarRepository(db_path)
@@ -842,7 +842,7 @@ def test_intraday_v1_rejects_missing_or_synthetic_quotes_and_batch_backfill(tmp_
     from src.contracts.domains.quote import QuoteRaw
     from src.contracts.enums.trading import DataQualityState
     from src.repositories.quote import QuoteRepository
-    from src.services.prediction.full_pipeline_evaluator import FullPipelineEvaluator
+    from src.services.research.full_pipeline_evaluator import FullPipelineEvaluator
 
     db_path = tmp_path / "v1_check.sqlite3"
     bars_repo = MarketBarRepository(db_path)
@@ -918,7 +918,7 @@ def test_intraday_preflight_parity_4arm_ablation_reservation_and_v1_baseline_gua
         BaseModelFactorService,
         BaseModelSelector,
     )
-    from src.services.prediction.full_pipeline_evaluator import FullPipelineEvaluator
+    from src.services.research.full_pipeline_evaluator import FullPipelineEvaluator
 
     # 1. 启用双底座时 max_candidates < 4 必须被拒绝
     with pytest.raises(ValueError, match="max_candidates 至少为 4"):

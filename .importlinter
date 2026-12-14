@@ -22,6 +22,18 @@ modules =
     src.apps.https
     src.apps.clis
 
+[importlinter:contract:services_layers]
+name = Services horizontal domain DAG (jd_gold → market → risk → prediction → decision → execution → research | kronos | qlib | timesfm | gold_unified)
+type = layers
+layers =
+    src.services.research | src.services.kronos | src.services.qlib | src.services.timesfm | src.services.gold_unified
+    src.services.execution
+    src.services.decision
+    src.services.prediction
+    src.services.risk
+    src.services.market
+    src.services.jd_gold
+
 # Add explicit pair-wise exemptions here only when truly unavoidable.
 # Example:
 # ignore_imports =
