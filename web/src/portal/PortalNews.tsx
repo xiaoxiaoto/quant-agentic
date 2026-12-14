@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import type { NewsOverviewResponse } from "../api/types";
 import type { NewsCategoryKey, PortalMacroScheduleItem, PortalNewsItem } from "./portalData";
 import { formatBjtMonthDayTime, formatBjtTime } from "./portalTime";
@@ -19,7 +19,7 @@ const TYPE_META: Record<
   MARKET: { type: "MARKET", label: "市场行情", badgeCls: "mkt" },
 };
 
-export function PortalNews({
+export const PortalNews = memo(function PortalNews({
   newsOverview,
   newsLoaded = true,
   newsFailed = false,
@@ -235,4 +235,4 @@ export function PortalNews({
       </div>
     </section>
   );
-}
+});

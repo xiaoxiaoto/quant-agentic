@@ -20,6 +20,7 @@ from pydantic import JsonValue, ValidationError
 from src.clients.jd_gold import JDGoldError
 from src.commons.logging import LogManager
 from src.contracts.domains.account import AccountSnapshot, OrderEvent
+from src.contracts.domains.decision import Decision
 from src.contracts.domains.execution import (
     JDSimDailyTradesResponse,
     JDSimTradeRecord,
@@ -27,6 +28,7 @@ from src.contracts.domains.execution import (
     RFQFillResult,
     RFQRequest,
 )
+from src.contracts.domains.feature import ModelPrediction
 from src.contracts.domains.quote import QuoteRaw
 from src.contracts.domains.reference_quote import ReferenceQuote
 from src.contracts.enums.jd_gold import Bank, HoldingBank, SimAccountType, SimTradeUnit
@@ -511,6 +513,75 @@ class PaperTradingService:
                 in_lock = curr_dd >= gate_pct
 
         return round(curr_dd, 6), in_lock
+
+    def _evaluate_jd_readonly(
+        self,
+        *,
+        product_code: str,
+        trade_grams: float,
+        quote: QuoteRaw | None,
+        as_of: datetime,
+        snapshot: AccountSnapshot,
+        block_reason: str,
+    ) -> tuple[str | None, ModelPrediction | None, Decision | None, Decision | None]:
+        """在急停或未授权等前置阻断场景下执行无副作用只读量化评估，供摘要面板展示指标。"""
+        target_quote = quote or self._resolve_local_quote(product_code=product_code, as_of=as_of)
+        if target_quote is None or self._is_quote_stale(target_quote, as_of):
+            return (target_quote.quote_id if target_quote is not None else None), None, None, None
+
+        try:
+            with self._step_lock:
+                history = self._load_history_for_quote(target_quote, as_of=as_of)
+                basis_ref_cny = self._resolve_basis_ref_cny(as_of)
+                model_info = self._predictor.get_model_info() or {}
+                uses_bar_fusion = (
+                    model_info.get("backend") == "fusion" and model_info.get("bar_feature_source") is not None
+                )
+                features_by_horizon = self._strategy_eval.extract_features_for_horizons(
+                    quote=target_quote,
+                    history=history,
+                    as_of=as_of,
+                    basis_ref_cny=basis_ref_cny,
+                    skip_timesfm=uses_bar_fusion,
+                )
+                if (
+                    self._timesfm_enabled
+                    and not uses_bar_fusion
+                    and any(fs.timesfm_forecast_return is None for fs in features_by_horizon.values())
+                ):
+                    return target_quote.quote_id, None, None, None
+
+                rolling_dd, dd_locked = self._resolve_regime_drawdown_state(target_quote, as_of=as_of)
+                eval_res = self._strategy_eval.evaluate_from_features(
+                    quote=target_quote,
+                    features_by_horizon=features_by_horizon,
+                    account=snapshot,
+                    target_buy_grams=trade_grams,
+                    as_of=as_of,
+                    last_signal_at=self._jd_last_signal_at,
+                    risk_state=self._jd_risk_state,
+                    daily_pnl=0.0,
+                    weekly_pnl=0.0,
+                    apply_portfolio_exposure_gate=True,
+                    rolling_drawdown_pct=rolling_dd,
+                    drawdown_locked=dd_locked,
+                )
+        except Exception as exc:
+            logger.warning("前置阻断只读量化评估降级跳过 reason=%s err=%s", block_reason, exc)
+            return target_quote.quote_id, None, None, None
+
+        reason_codes = list(eval_res.approved_decision.reason_codes)
+        if block_reason not in reason_codes:
+            reason_codes.append(block_reason)
+        blocked_decision = eval_res.approved_decision.model_copy(
+            update={
+                "action": DecisionAction.ABSTAIN,
+                "delta_g": 0.0,
+                "target_inventory_g": snapshot.gold_total_g,
+                "reason_codes": reason_codes,
+            }
+        )
+        return target_quote.quote_id, eval_res.primary_prediction, eval_res.raw_decision, blocked_decision
 
     @staticmethod
     def _unwrap_jd_payload(payload: JsonValue) -> dict[str, JsonValue]:
@@ -1545,22 +1616,54 @@ class PaperTradingService:
         empty_snap = AccountSnapshot(as_of=now)
 
         if self._execution.is_kill_switch_active():
+            quote_id, pred, raw_dec, blocked_dec = self._evaluate_jd_readonly(
+                product_code=product_code,
+                trade_grams=trade_grams,
+                quote=quote,
+                as_of=now,
+                snapshot=empty_snap,
+                block_reason="KILL_SWITCH_ACTIVE",
+            )
             return PaperStepResult(
                 as_of=now,
                 product_code=product_code,
+                quote_id=quote_id,
+                prediction=pred,
+                raw_decision=raw_dec,
+                approved_decision=blocked_dec,
                 risk_violations=["KILL_SWITCH_ACTIVE"],
                 snapshot=empty_snap,
-                message="人工急停开关已激活，已阻断京东远程模拟盘评估与下单",
+                message=(
+                    "人工急停开关已激活，已阻断京东远程模拟盘下单（已完成只读量化评估）"
+                    if pred is not None
+                    else "人工急停开关已激活，已阻断京东远程模拟盘评估与下单"
+                ),
             )
 
         auth_state = await self._jd_gold.auth.auth_state_async()
         if not auth_state.is_authorized():
+            quote_id, pred, raw_dec, blocked_dec = self._evaluate_jd_readonly(
+                product_code=product_code,
+                trade_grams=trade_grams,
+                quote=quote,
+                as_of=now,
+                snapshot=empty_snap,
+                block_reason="JD_AUTH_REQUIRED",
+            )
             return PaperStepResult(
                 as_of=now,
                 product_code=product_code,
+                quote_id=quote_id,
+                prediction=pred,
+                raw_decision=raw_dec,
+                approved_decision=blocked_dec,
                 risk_violations=["JD_AUTH_REQUIRED"],
                 snapshot=empty_snap,
-                message="京东账户尚未授权或登录态已过期，跳过本次京东模拟盘步骤",
+                message=(
+                    "京东账户尚未授权或登录态已过期，仅完成只读量化评估，未执行远程下单"
+                    if pred is not None
+                    else "京东账户尚未授权或登录态已过期，跳过本次京东模拟盘步骤"
+                ),
             )
 
         target_quote = quote or self._resolve_local_quote(product_code=product_code, as_of=now)

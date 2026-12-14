@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { memo, useEffect, useRef } from "react";
 import { PORTAL_ARTICLES, type ArticleKey } from "./portalData";
 
 interface PortalResearchProps {
@@ -7,7 +7,7 @@ interface PortalResearchProps {
   onCloseArticle: () => void;
 }
 
-export function PortalResearch({
+export const PortalResearch = memo(function PortalResearch({
   activeArticle,
   onOpenArticle,
   onCloseArticle,
@@ -168,4 +168,6 @@ export function PortalResearch({
       </dialog>
     </>
   );
-}
+});
+
+export default PortalResearch;

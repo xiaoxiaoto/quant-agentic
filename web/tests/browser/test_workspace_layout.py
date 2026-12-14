@@ -23,6 +23,8 @@ _HOLDINGS_API = "/api/v1/jd/holdings/snapshot"
 _JD_AUTH_STATUS_API = "/api/v1/jd/auth/status"
 _JD_AUTH_VERIFY_API = "/api/v1/jd/auth/verify"
 _JD_AUTO_API = "/api/v1/paper/jd/auto/status"
+_JD_PAPER_STATUS_API = "/api/v1/paper/status"
+_JD_PAPER_TRADES_API = "/api/v1/paper/jd/trades"
 _ALERTS_API = "/api/v1/alerts"
 _ORDERS_API = "/api/v1/ledger/orders"
 _RECON_REPORTS_API = "/api/v1/reconciliation/reports"
@@ -366,6 +368,25 @@ class WorkspaceApi:
                 "interval_seconds": 60,
                 "last_status": None,
                 "last_message": None,
+            },
+            _JD_PAPER_STATUS_API: {
+                "engine": "jd",
+                "kill_switch_active": False,
+                "account": {
+                    "availableAmount": 12000.0,
+                    "goldGram": 10.0,
+                    "totalAsset": 20000.0,
+                    "totalIncome": 88.5,
+                    "todayIncome": 12.4,
+                },
+                "overview": None,
+                "records": [],
+            },
+            _JD_PAPER_TRADES_API: {
+                "date": "2026-12-14",
+                "total": 0,
+                "trades": [],
+                "skipped_unrecognized": 0,
             },
             _ALERTS_API: [],
             _ORDERS_API: [

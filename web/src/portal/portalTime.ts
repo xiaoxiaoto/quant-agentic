@@ -122,3 +122,17 @@ export function formatBjtMonthDay(
   });
   return finalizeText(text, withSuffix, dotSeparator);
 }
+
+/** 获取当前北京时间的自然日字符串（YYYY-MM-DD）。 */
+export function getBjtTodayDateString(now: Date = new Date()): string {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: BJT_TIME_ZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(now);
+  const year = parts.find((p) => p.type === "year")?.value ?? "1970";
+  const month = parts.find((p) => p.type === "month")?.value ?? "01";
+  const day = parts.find((p) => p.type === "day")?.value ?? "01";
+  return `${year}-${month}-${day}`;
+}

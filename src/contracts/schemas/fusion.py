@@ -384,6 +384,13 @@ class FullPipelineExperimentRequest(BaseModel):
     exit_threshold: float = Field(
         default=-0.004, ge=-0.2, le=0.05, allow_inf_nan=False, description="E09/E11 平仓期望净收益阈值"
     )
+    cost_deadband_multiplier: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=10.0,
+        allow_inf_nan=False,
+        description="基于实时往返成本动态放大的无交易区倍率（0 表示仅用静态开平仓阈值）",
+    )
     hmm_switch_prob_threshold: float = Field(
         default=0.35, ge=0.0, le=1.0, allow_inf_nan=False, description="HMM 高切换概率过滤阈值"
     )

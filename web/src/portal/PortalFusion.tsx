@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api/client";
 import type { KLineBar } from "../api/types";
 import type { FusionHourlyBar, SessionFilterKey } from "./portalData";
@@ -82,7 +82,7 @@ function isSlotInSelected(slot: number, selected: SessionFilterKey): boolean {
 
 const FUSION_REFRESH_MS = 60_000;
 
-export function PortalFusion(_props: PortalFusionProps) {
+export const PortalFusion = memo(function PortalFusion(_props: PortalFusionProps) {
   const [selected, setSelected] = useState<SessionFilterKey>("fused");
   const [hoverSlot, setHoverSlot] = useState<number | null>(null);
   const [bars, setBars] = useState<FusionHourlyBar[]>([]);
@@ -524,4 +524,4 @@ export function PortalFusion(_props: PortalFusionProps) {
       </div>
     </section>
   );
-}
+});

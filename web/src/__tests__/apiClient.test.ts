@@ -196,4 +196,41 @@ describe("api client contracts", () => {
     expect(res.order.state).toBe("PARTIALLY_FILLED");
     expect(res.fill.filled_grams).toBe(2);
   });
+
+  it("getJdPaperStatus 与 submitJdPaperOrder 调用真实京东模拟盘端点", async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            engine: "jd",
+            kill_switch_active: false,
+            account: { availableAmount: 85000 },
+            overview: { totalAsset: 100500, totalGram: 25.5 },
+            records: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ success: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      );
+
+    const status = await api.getJdPaperStatus();
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/v1/paper/status?engine=jd");
+    expect(status.engine).toBe("jd");
+
+    await api.submitJdPaperOrder({ direction: "BUY", bank: "CZB", grams: 3, confirm: true });
+    expect(fetchMock.mock.calls[1][0]).toBe("/api/v1/paper/orders");
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toEqual({
+      engine: "jd",
+      direction: "BUY",
+      bank: "CZB",
+      grams: 3,
+      confirm: true,
+    });
+  });
 });

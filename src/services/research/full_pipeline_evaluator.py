@@ -2435,6 +2435,10 @@ class FullPipelineEvaluator:
                         vol_scale = 1.0 + request.vol_adaptive_threshold_scale * excess_vol
                         effective_entry += round_trip_cost * request.vol_adaptive_threshold_scale * excess_vol
                         effective_exit = request.exit_threshold / vol_scale
+            if request.cost_deadband_multiplier > 0.0:
+                cost_deadband = request.cost_deadband_multiplier * round_trip_cost
+                effective_entry = max(effective_entry, cost_deadband)
+                effective_exit = min(effective_exit, -cost_deadband)
             tuned_hold_ret = cost_calc.round_trip_to_hold_return(best_pred_tuned.expected_net_return, ref_ask, ref_bid)
             sma_val = daily_sma_series[idx] if daily_sma_series is not None else None
             dd_blocked = False

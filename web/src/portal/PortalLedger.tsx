@@ -1,14 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api/client";
 import type {
+  AlertPayload,
   JDHoldingsResponse,
+  JDSimAutoTradeStatus,
   KLineBar,
   LiveStatusResponse,
   OrderEvent,
   ReconciliationReport,
 } from "../api/types";
 import { computeFifoOrders, type LotStatus } from "./ledgerFifo";
-import type { LedgerActionResult, LedgerKindKey } from "./portalData";
+import type { LedgerActionResult, LedgerKindKey, SimulationStepFeedback } from "./portalData";
+import { PortalLiveSimPanel } from "./PortalLiveSimPanel";
 import { formatBjtDateTime, formatBjtMonthDay } from "./portalTime";
 
 export { computeFifoOrders } from "./ledgerFifo";
@@ -19,6 +22,11 @@ interface PortalLedgerProps {
   jdHoldingsMessage?: string | null;
   holdingsConfirmedAt?: string | null;
   liveFailed?: boolean;
+  jdSimAutoStatus?: JDSimAutoTradeStatus | null;
+  jdSimAutoFailed?: boolean;
+  alerts?: AlertPayload[];
+  alertsFailed?: boolean;
+  lastStepFeedback?: SimulationStepFeedback | null;
   orders: OrderEvent[];
   ordersLoaded?: boolean;
   ordersFailed?: boolean;
@@ -27,10 +35,24 @@ interface PortalLedgerProps {
   lastUpdated?: string | null;
   onReconcileJd?: () => Promise<LedgerActionResult>;
   onInitLedgerFromJd?: () => Promise<LedgerActionResult>;
+  onRunLiveStep?: () => Promise<LedgerActionResult>;
+  onStepPaper?: () => Promise<LedgerActionResult>;
+  onToggleKillSwitch?: (resume: boolean) => Promise<LedgerActionResult>;
+  onConfirmAlert?: (alertId: string) => Promise<LedgerActionResult>;
+  onDeclineAlert?: (alertId: string) => Promise<LedgerActionResult>;
+  onExecuteAlert?: (
+    alertId: string,
+    payload: { filled_grams: number; filled_price: number; fee?: number; bank_order_id?: string }
+  ) => Promise<LedgerActionResult>;
   onSubmitPaperOrder?: (
     direction: "BUY" | "SELL",
     grams: number,
     limitPrice?: number
+  ) => Promise<LedgerActionResult>;
+  onSubmitJdPaperOrder?: (
+    direction: "BUY" | "SELL",
+    bank: string,
+    grams: number
   ) => Promise<LedgerActionResult>;
 }
 
@@ -60,12 +82,26 @@ function lotStatusLabel(status: LotStatus, remainingGrams: number): { text: stri
 
 const ORDER_PAGE_SIZE = 10;
 
-export function PortalLedger({
+const JD_SIM_BANKS = [
+  { code: "CZB", label: "浙商银行 (CZB)" },
+  { code: "CMBC", label: "民生银行 (CMBC)" },
+  { code: "ICBC", label: "工商银行 (ICBC)" },
+  { code: "CIB", label: "兴业银行 (CIB)" },
+  { code: "GDB", label: "广发银行 (GDB)" },
+  { code: "SPDB", label: "浦发银行 (SPDB)" },
+] as const;
+
+export const PortalLedger = memo(function PortalLedger({
   liveStatus,
   jdHoldings,
   jdHoldingsMessage = null,
   holdingsConfirmedAt = null,
   liveFailed = false,
+  jdSimAutoStatus = null,
+  jdSimAutoFailed = false,
+  alerts = [],
+  alertsFailed = false,
+  lastStepFeedback = null,
   orders,
   ordersLoaded = true,
   ordersFailed = false,
@@ -73,12 +109,21 @@ export function PortalLedger({
   referenceGoldPrice,
   onReconcileJd,
   onInitLedgerFromJd,
+  onRunLiveStep,
+  onStepPaper,
+  onToggleKillSwitch,
+  onConfirmAlert,
+  onDeclineAlert,
+  onExecuteAlert,
   onSubmitPaperOrder,
+  onSubmitJdPaperOrder,
 }: PortalLedgerProps) {
   const [navRange, setNavRange] = useState<7 | 30 | 90>(30);
   const [kindFilter, setKindFilter] = useState<LedgerKindKey>("all");
   const [onlyHolding, setOnlyHolding] = useState(false);
   const [orderDisplayLimit, setOrderDisplayLimit] = useState(ORDER_PAGE_SIZE);
+  const [orderEngine, setOrderEngine] = useState<"local" | "jd">("local");
+  const [jdBank, setJdBank] = useState<string>(jdSimAutoStatus?.bank || "CZB");
   const [grams, setGrams] = useState("2");
   const [limitPrice, setLimitPrice] = useState("");
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -487,12 +532,24 @@ export function PortalLedger({
   };
 
   const handlePaperOrder = (direction: "BUY" | "SELL") => {
-    if (!onSubmitPaperOrder || busyAction !== null) return;
+    if (busyAction !== null) return;
     const val = Number(grams);
     if (!Number.isFinite(val) || val <= 0) {
       setFeedback({ ok: false, message: "请输入大于 0 的有效委托克重" });
       return;
     }
+    if (orderEngine === "jd") {
+      if (!onSubmitJdPaperOrder) return;
+      const sideText = direction === "BUY" ? "买入" : "卖出";
+      if (!window.confirm(`确认向京东远程模拟盘（${jdBank}）提交${sideText} ${val}g 委托？`)) {
+        return;
+      }
+      void runLedgerAction(`paper-${direction.toLowerCase()}`, () =>
+        onSubmitJdPaperOrder(direction, jdBank, val)
+      );
+      return;
+    }
+    if (!onSubmitPaperOrder) return;
     const trimmedLimit = limitPrice.trim();
     if (trimmedLimit !== "") {
       const parsedLimit = Number(trimmedLimit);
@@ -729,6 +786,25 @@ export function PortalLedger({
           )}
         </div>
 
+        {/* 02.5: 实盘模拟、风控闭环、交易提醒与京东远程模拟盘 */}
+        <PortalLiveSimPanel
+          liveStatus={liveStatus}
+          liveFailed={liveFailed}
+          jdSimAutoStatus={jdSimAutoStatus}
+          jdSimAutoFailed={jdSimAutoFailed}
+          alerts={alerts}
+          alertsFailed={alertsFailed}
+          lastStepFeedback={lastStepFeedback}
+          busyAction={busyAction}
+          onRunAction={runLedgerAction}
+          onRunLiveStep={onRunLiveStep}
+          onStepPaper={onStepPaper}
+          onToggleKillSwitch={onToggleKillSwitch}
+          onConfirmAlert={onConfirmAlert}
+          onDeclineAlert={onDeclineAlert}
+          onExecuteAlert={onExecuteAlert}
+        />
+
         {/* 03: 本地影子账本资产镜像 + 模拟盘手动委托 */}
         <div className="ledger-trade-grid">
           <div className="ledger-card">
@@ -802,12 +878,53 @@ export function PortalLedger({
 
           <div className="ledger-card ledger-order-card">
             <div className="ledger-card-head">
-              <strong>影子盘 · 仿真执行</strong>
-              <span className="markets-count ledger-gold-num">
-                REF: {referenceGoldPrice ? `¥${referenceGoldPrice.toFixed(2)}/g` : "N/A"}
-              </span>
+              <strong>{orderEngine === "local" ? "影子盘 · 仿真执行" : "京东远程模拟盘 · 手动委托"}</strong>
+              <div className="ledger-head-actions">
+                <div className="filter-pills" role="group" aria-label="选择模拟盘执行引擎">
+                  <button
+                    type="button"
+                    aria-pressed={orderEngine === "local"}
+                    onClick={() => setOrderEngine("local")}
+                  >
+                    本地影子盘
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={orderEngine === "jd"}
+                    onClick={() => setOrderEngine("jd")}
+                  >
+                    京东模拟盘
+                  </button>
+                </div>
+                <span className="markets-count ledger-gold-num">
+                  REF: {referenceGoldPrice ? `¥${referenceGoldPrice.toFixed(2)}/g` : "N/A"}
+                </span>
+              </div>
             </div>
             <div className="ledger-order-body">
+              {orderEngine === "jd" && (
+                <div className="ledger-field-group">
+                  <div className="ledger-field-label">
+                    <label htmlFor="ledger-order-bank">京东模拟盘通道银行</label>
+                    {!liveStatus?.jd_logged_in && <span className="ledger-warn-text">需先完成京东授权</span>}
+                  </div>
+                  <div className="ledger-input-wrap">
+                    <select
+                      id="ledger-order-bank"
+                      value={jdBank}
+                      onChange={(e) => setJdBank(e.target.value)}
+                      className="ledger-select"
+                    >
+                      {JD_SIM_BANKS.map((bank) => (
+                        <option key={bank.code} value={bank.code}>
+                          {bank.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              )}
+
               <div className="ledger-field-group">
                 <div className="ledger-field-label">
                   <label htmlFor="ledger-order-grams">委托克重</label>
@@ -838,33 +955,35 @@ export function PortalLedger({
                 </div>
               </div>
 
-              <div className="ledger-field-group">
-                <div className="ledger-field-label">
-                  <label htmlFor="ledger-order-limit">委托限价（选填，留空为市价单）</label>
-                  {limitPrice.trim() !== "" && (
-                    <button
-                      type="button"
-                      className="ledger-clear-btn"
-                      onClick={() => setLimitPrice("")}
-                    >
-                      清除
-                    </button>
-                  )}
+              {orderEngine === "local" && (
+                <div className="ledger-field-group">
+                  <div className="ledger-field-label">
+                    <label htmlFor="ledger-order-limit">委托限价（选填，留空为市价单）</label>
+                    {limitPrice.trim() !== "" && (
+                      <button
+                        type="button"
+                        className="ledger-clear-btn"
+                        onClick={() => setLimitPrice("")}
+                      >
+                        清除
+                      </button>
+                    )}
+                  </div>
+                  <div className="ledger-input-wrap">
+                    <input
+                      id="ledger-order-limit"
+                      type="number"
+                      step="0.01"
+                      min="0.01"
+                      value={limitPrice}
+                      onChange={(e) => setLimitPrice(e.target.value)}
+                      aria-label="委托限价"
+                      placeholder={referenceGoldPrice ? `参考 ¥${referenceGoldPrice.toFixed(2)}` : "留空按市价成交"}
+                    />
+                    <span>元/克</span>
+                  </div>
                 </div>
-                <div className="ledger-input-wrap">
-                  <input
-                    id="ledger-order-limit"
-                    type="number"
-                    step="0.01"
-                    min="0.01"
-                    value={limitPrice}
-                    onChange={(e) => setLimitPrice(e.target.value)}
-                    aria-label="委托限价"
-                    placeholder={referenceGoldPrice ? `参考 ¥${referenceGoldPrice.toFixed(2)}` : "留空按市价成交"}
-                  />
-                  <span>元/克</span>
-                </div>
-              </div>
+              )}
 
               <div className="ledger-estimate">
                 <span>预计现金流</span>
@@ -875,18 +994,36 @@ export function PortalLedger({
                 <button
                   type="button"
                   className="ledger-submit buy"
-                  disabled={busyAction !== null || !onSubmitPaperOrder}
+                  disabled={
+                    busyAction !== null ||
+                    (orderEngine === "local"
+                      ? !onSubmitPaperOrder
+                      : !onSubmitJdPaperOrder || !liveStatus?.jd_logged_in || Boolean(liveStatus?.kill_switch_active))
+                  }
                   onClick={() => handlePaperOrder("BUY")}
                 >
-                  {busyAction === "paper-buy" ? "委托中…" : "模拟买入"}
+                  {busyAction === "paper-buy"
+                    ? "委托中…"
+                    : orderEngine === "local"
+                      ? "模拟买入"
+                      : "京东模拟买入"}
                 </button>
                 <button
                   type="button"
                   className="ledger-submit sell"
-                  disabled={busyAction !== null || !onSubmitPaperOrder}
+                  disabled={
+                    busyAction !== null ||
+                    (orderEngine === "local"
+                      ? !onSubmitPaperOrder
+                      : !onSubmitJdPaperOrder || !liveStatus?.jd_logged_in || Boolean(liveStatus?.kill_switch_active))
+                  }
                   onClick={() => handlePaperOrder("SELL")}
                 >
-                  {busyAction === "paper-sell" ? "委托中…" : "模拟卖出"}
+                  {busyAction === "paper-sell"
+                    ? "委托中…"
+                    : orderEngine === "local"
+                      ? "模拟卖出"
+                      : "京东模拟卖出"}
                 </button>
               </div>
             </div>
@@ -1156,4 +1293,6 @@ export function PortalLedger({
       </div>
     </section>
   );
-}
+});
+
+export default PortalLedger;

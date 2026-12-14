@@ -51,11 +51,11 @@ describe("useWorkspaceData", () => {
     expect(result.current.queries.alerts?.failed).toBe(false);
     expect(result.current.queries.alerts?.data).toHaveLength(1);
     expect(result.current.activeKeys).not.toContain("orders");
-    expect(result.current.activeKeys).not.toContain("alerts");
-    expect(result.current.activeKeys).not.toContain("jdSimAuto");
+    expect(result.current.activeKeys).toContain("alerts");
+    expect(result.current.activeKeys).toContain("jdSimAuto");
   });
 
-  it("首屏仅拉取一次 orders 且不请求未消费的 alerts/jdSimAuto，后台轮询在页面隐藏时暂停并按页签过滤", async () => {
+  it("首屏仅拉取一次 orders 并包含 alerts/jdSimAuto，后台轮询在页面隐藏时暂停并按页签过滤", async () => {
     vi.useFakeTimers();
     try {
       const requestedUrls: string[] = [];
@@ -82,11 +82,11 @@ describe("useWorkspaceData", () => {
         await Promise.resolve();
       });
 
-      // 首轮加载完成：orders 仅拉取 1 次，且不请求未消费接口 alerts / jdSimAuto
+      // 首轮加载完成：orders 仅拉取 1 次，且包含实盘提醒 alerts 与京东模拟盘守护 jdSimAuto
       expect(requestedUrls.some((u) => u.includes("/quotes/live/products"))).toBe(true);
       expect(requestedUrls.filter((u) => u.includes("/ledger/orders"))).toHaveLength(1);
-      expect(requestedUrls.some((u) => u.includes("/api/v1/alerts"))).toBe(false);
-      expect(requestedUrls.some((u) => u.includes("/paper/jd/auto/status"))).toBe(false);
+      expect(requestedUrls.some((u) => u.includes("/api/v1/alerts"))).toBe(true);
+      expect(requestedUrls.some((u) => u.includes("/paper/jd/auto/status"))).toBe(true);
       requestedUrls.length = 0;
 
       // 页面隐藏期间不触发后台轮询
@@ -97,7 +97,7 @@ describe("useWorkspaceData", () => {
       });
       expect(requestedUrls).toHaveLength(0);
 
-      // 页面恢复可见触发后台轮询：跳过 products、orders 以及非 portfolio 页签的 models，不请求未消费接口
+      // 页面恢复可见触发后台轮询：跳过 products、orders 以及非 portfolio 页签的 models，保留 portfolio 相关接口
       hiddenSpy.mockReturnValue(false);
       await act(async () => {
         document.dispatchEvent(new Event("visibilitychange"));
@@ -108,8 +108,8 @@ describe("useWorkspaceData", () => {
       expect(requestedUrls.some((u) => u.includes("/quotes/live/products"))).toBe(false);
       expect(requestedUrls.some((u) => u.includes("/ledger/orders"))).toBe(false);
       expect(requestedUrls.some((u) => u.includes("/models/status"))).toBe(false);
-      expect(requestedUrls.some((u) => u.includes("/api/v1/alerts"))).toBe(false);
-      expect(requestedUrls.some((u) => u.includes("/paper/jd/auto/status"))).toBe(false);
+      expect(requestedUrls.some((u) => u.includes("/api/v1/alerts"))).toBe(true);
+      expect(requestedUrls.some((u) => u.includes("/paper/jd/auto/status"))).toBe(true);
       expect(requestedUrls.some((u) => u.includes("/reconciliation"))).toBe(true);
     } finally {
       vi.useRealTimers();
@@ -232,5 +232,62 @@ describe("useWorkspaceData", () => {
     expect(pendingSignal.aborted).toBe(false);
     unmount();
     expect(pendingSignal.aborted).toBe(true);
+  });
+
+  it("分级刷新周期生效，等价轮询结果通过结构共享保活引用，且 invalidate 仅刷新目标切片", async () => {
+    vi.useFakeTimers();
+    try {
+      const requestedUrls: string[] = [];
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        requestedUrls.push(url);
+        if (url.includes("/quotes/live/status")) {
+          return new Response(JSON.stringify([{ product_code: "CMBC-JCJ", price: 798.5 }]), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      });
+
+      vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+      const { result } = renderHook(() => useWorkspaceData(true, false, false, "portfolio"));
+
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const initialQuotesRef = result.current.queries.quotes?.data;
+      expect(initialQuotesRef).toHaveLength(1);
+      requestedUrls.length = 0;
+
+      // 10s 定时轮询：高频接口（quotes/alerts/live/jdSimAuto）刷新，低频接口（holdings/jdAuth 30s、reconciliation 60s）跳过
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(requestedUrls.some((u) => u.includes("/quotes/live/status"))).toBe(true);
+      expect(requestedUrls.some((u) => u.includes("/api/v1/alerts"))).toBe(true);
+      expect(requestedUrls.some((u) => u.includes("/reconciliation"))).toBe(false);
+      expect(requestedUrls.some((u) => u.includes("/jd/holdings"))).toBe(false);
+      // 结构共享：内容未变化时保持同一数组引用
+      expect(result.current.queries.quotes?.data).toBe(initialQuotesRef);
+
+      // 精准失效：仅重新拉取 alerts，不触碰行情/持仓/订单
+      requestedUrls.length = 0;
+      await act(async () => {
+        await result.current.invalidate(["alerts"]);
+      });
+      expect(requestedUrls).toHaveLength(1);
+      expect(requestedUrls[0]).toContain("/api/v1/alerts");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

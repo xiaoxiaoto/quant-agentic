@@ -5,10 +5,14 @@ from datetime import UTC, datetime, timedelta
 from src.configs.trading import DecisionNetReturnPolicy
 from src.contracts.domains.account import AccountSnapshot
 from src.contracts.domains.feature import ModelPrediction
+from src.contracts.domains.market_bar import KLineBar
 from src.contracts.domains.product import FeeRule
 from src.contracts.domains.quote import QuoteRaw
 from src.contracts.enums.trading import DataQualityState, DecisionAction, HoldingPeriod
+from src.contracts.schemas.fusion import FullPipelineExperimentRequest
 from src.services.decision.decision_engine import DecisionEngine
+from src.services.research.full_pipeline_evaluator import FullPipelineEvaluator
+from src.services.research.full_pipeline_search import FullPipelineSearchService
 
 
 def _make_quote(ts: datetime, bid: float = 599.4, ask: float = 600.6) -> QuoteRaw:
@@ -149,3 +153,108 @@ def test_for_backtest_and_policy_preserve_cost_deadband_fields() -> None:
     cloned = engine.for_backtest()
     assert cloned.min_hold_seconds == 864000.0
     assert cloned.cost_deadband_multiplier == 1.6
+
+
+def test_research_evaluator_applies_cost_deadband_multiplier() -> None:
+    """研究回测评估器在启用动态成本无交易区倍率时，拦截微弱边际开仓并放行强信号。"""
+    base_ts = datetime(2026, 6, 1, 6, 0, tzinfo=UTC)
+    bars: list[KLineBar] = []
+    for day_offset in range(6):
+        ts = base_ts + timedelta(days=day_offset)
+        price = 600.0 + day_offset * 1.5
+        bars.append(
+            KLineBar(
+                product_code="CMBC-JCJ",
+                interval="1d",
+                source="jd_public_kline",
+                bar_time=ts,
+                trade_date=ts.strftime("%Y-%m-%d"),
+                open_price=price,
+                high_price=price + 1.0,
+                low_price=price - 1.0,
+                close_price=price,
+                collected_at=ts,
+                available_at=ts,
+            )
+        )
+    base_feats: list[dict[str, float | None]] = [{"return_3d": 0.0, "return_1d": 0.0} for _ in bars]
+    fee_rule = FeeRule(buy_fee_rate=0.0, sell_fee_rate=0.004)
+
+    # 往返成本 = 0.004 + 0.002 = 0.006；1.5x 无交易区门槛 = 0.009
+    marginal_preds = [
+        _make_prediction(0.005),
+        _make_prediction(0.005),
+        _make_prediction(-0.020),
+        _make_prediction(0.0),
+        _make_prediction(0.0),
+        _make_prediction(0.0),
+    ]
+    base_req = FullPipelineExperimentRequest(
+        horizons=[HoldingPeriod.W1],
+        entry_threshold=0.001,
+        exit_threshold=-0.004,
+        spread_pct=0.002,
+        cooldown_seconds=0.0,
+        cost_deadband_multiplier=0.0,
+    )
+    rows_off = FullPipelineEvaluator.evaluate_ablation_signals(
+        bars=bars,
+        base_feats=base_feats,
+        hmm_test_states=None,
+        predictions_by_offset=marginal_preds,
+        request=base_req,
+        fee_rule=fee_rule,
+        test_start=0,
+        test_end=len(bars),
+        strict_open_time=False,
+        ablation_codes=["E11"],
+    )
+    assert rows_off[0].trade_count >= 1
+
+    deadband_req = base_req.model_copy(update={"cost_deadband_multiplier": 1.5})
+    rows_blocked = FullPipelineEvaluator.evaluate_ablation_signals(
+        bars=bars,
+        base_feats=base_feats,
+        hmm_test_states=None,
+        predictions_by_offset=marginal_preds,
+        request=deadband_req,
+        fee_rule=fee_rule,
+        test_start=0,
+        test_end=len(bars),
+        strict_open_time=False,
+        ablation_codes=["E11"],
+    )
+    assert rows_blocked[0].trade_count == 0
+
+    strong_preds = [
+        _make_prediction(0.012),
+        _make_prediction(0.012),
+        _make_prediction(-0.025),
+        _make_prediction(0.0),
+        _make_prediction(0.0),
+        _make_prediction(0.0),
+    ]
+    rows_strong = FullPipelineEvaluator.evaluate_ablation_signals(
+        bars=bars,
+        base_feats=base_feats,
+        hmm_test_states=None,
+        predictions_by_offset=strong_preds,
+        request=deadband_req,
+        fee_rule=fee_rule,
+        test_start=0,
+        test_end=len(bars),
+        strict_open_time=False,
+        ablation_codes=["E11"],
+    )
+    assert rows_strong[0].trade_count >= 1
+
+
+def test_search_fingerprint_and_ablation_grid_include_cost_deadband_multiplier() -> None:
+    """策略搜索默认保持无交易区倍率为 0，且指纹能区分不同动态成本无交易区档位。"""
+    req_default = FullPipelineExperimentRequest()
+    req_deadband = req_default.model_copy(update={"cost_deadband_multiplier": 1.25})
+    assert req_default.cost_deadband_multiplier == 0.0
+    assert FullPipelineSearchService._param_fingerprint(req_default) != FullPipelineSearchService._param_fingerprint(
+        req_deadband
+    )
+    assert FullPipelineSearchService._COST_DEADBAND_MULTIPLIER_VALUES == (0.0, 1.0, 1.25, 1.5)

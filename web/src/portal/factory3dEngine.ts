@@ -1419,10 +1419,23 @@ export function mountFactory3D(
     }
   };
 
+  const onContextLost = (e: Event): void => {
+    e.preventDefault();
+    stopAuditLoop();
+    auditCanvas.setAttribute("data-webgl-lost", "true");
+  };
+  const onContextRestored = (): void => {
+    auditCanvas.removeAttribute("data-webgl-lost");
+    if (auditState.visible) startAuditLoop();
+    renderAuditModel(performance.now());
+  };
+
   auditCanvas.addEventListener("pointerdown", onPointerDown);
   auditCanvas.addEventListener("pointermove", onPointerMove);
   auditCanvas.addEventListener("pointerup", onPointerUp);
   auditCanvas.addEventListener("pointercancel", onPointerUp);
+  auditCanvas.addEventListener("webglcontextlost", onContextLost);
+  auditCanvas.addEventListener("webglcontextrestored", onContextRestored);
   window.addEventListener("resize", onResize);
   reduceMotionQuery.addEventListener("change", onMotionChange);
 
@@ -1485,6 +1498,8 @@ export function mountFactory3D(
       auditCanvas.removeEventListener("pointermove", onPointerMove);
       auditCanvas.removeEventListener("pointerup", onPointerUp);
       auditCanvas.removeEventListener("pointercancel", onPointerUp);
+      auditCanvas.removeEventListener("webglcontextlost", onContextLost);
+      auditCanvas.removeEventListener("webglcontextrestored", onContextRestored);
       window.removeEventListener("resize", onResize);
       reduceMotionQuery.removeEventListener("change", onMotionChange);
     },

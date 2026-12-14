@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api/client";
 import type { KLineBar, KLineInterval, LiveQuoteStatus } from "../api/types";
 import type { HeroMarketKey, HoloTimeframe } from "./portalData";
@@ -354,7 +354,7 @@ function drawHoloChart(
   }
 }
 
-export function PortalHero({ quoteStatuses, lastUpdated }: PortalHeroProps) {
+export const PortalHero = memo(function PortalHero({ quoteStatuses, lastUpdated }: PortalHeroProps) {
   const [activeMarket, setActiveMarket] = useState<HeroMarketKey>("london");
   const [activeTf, setActiveTf] = useState<HoloTimeframe>("1m");
   const [hoverIdx, setHoverIdx] = useState<number>(-1);
@@ -369,7 +369,7 @@ export function PortalHero({ quoteStatuses, lastUpdated }: PortalHeroProps) {
   const sceneBoxRef = useRef<HTMLDivElement>(null);
   const holoCanvasRef = useRef<HTMLCanvasElement>(null);
   const holoFsCanvasRef = useRef<HTMLCanvasElement>(null);
-  const holoPanelRef = useRef<HTMLDivElement>(null);
+  const holoWrapRef = useRef<HTMLDivElement>(null);
   const beamPolyRef = useRef<SVGPolygonElement>(null);
   const beamTopRef = useRef<SVGLineElement>(null);
   const beamBotRef = useRef<SVGLineElement>(null);
@@ -496,25 +496,29 @@ export function PortalHero({ quoteStatuses, lastUpdated }: PortalHeroProps) {
     return Math.max(0.12, Math.min(0.92, (cur - lo) / span));
   }, [series, liveMarketInfo, activeMarket]);
 
-  // 动态更新全息光束连接活跃城市锚点与图表左侧
+  // 动态更新全息光束连接活跃城市锚点与图表左侧（基于未受入场缩放动画影响的布局盒计算）
   const updateBeam = useCallback(
     (pins: Record<HeroMarketKey, { x: number; y: number; visible: boolean }>, mKey: HeroMarketKey) => {
       const sceneEl = sceneBoxRef.current;
       const globeEl = globeBoxRef.current;
-      const panelEl = holoPanelRef.current;
+      const wrapEl = holoWrapRef.current;
       const poly = beamPolyRef.current;
       const topL = beamTopRef.current;
       const botL = beamBotRef.current;
-      if (!sceneEl || !globeEl || !panelEl || !poly || !topL || !botL) return;
+      if (!sceneEl || !globeEl || !wrapEl || !poly || !topL || !botL) return;
       const sceneRect = sceneEl.getBoundingClientRect();
       const globeRect = globeEl.getBoundingClientRect();
-      const panelRect = panelEl.getBoundingClientRect();
+      const panelRect = wrapEl.getBoundingClientRect();
+      const gw = globeEl.offsetWidth > 0 ? globeEl.offsetWidth : globeRect.width;
+      const gh = globeEl.offsetHeight > 0 ? globeEl.offsetHeight : globeRect.height;
+      const gLeft = globeRect.left + (globeRect.width - gw) / 2;
+      const gTop = globeRect.top + (globeRect.height - gh) / 2;
       const pin = pins[mKey];
-      const px = globeRect.left - sceneRect.left + (pin.x / 100) * globeRect.width;
-      const py = globeRect.top - sceneRect.top + (pin.y / 100) * globeRect.height;
+      const px = gLeft - sceneRect.left + (pin.x / 100) * gw;
+      const py = gTop - sceneRect.top + (pin.y / 100) * gh;
       const tx = panelRect.left - sceneRect.left + 2;
       const ty1 = panelRect.top - sceneRect.top + 8;
-      const ty2 = panelRect.bottom - sceneRect.top - 8;
+      const ty2 = Math.max(ty1, panelRect.bottom - sceneRect.top - 8);
       poly.setAttribute("points", `${px.toFixed(1)},${py.toFixed(1)} ${tx.toFixed(1)},${ty1.toFixed(1)} ${tx.toFixed(1)},${ty2.toFixed(1)}`);
       topL.setAttribute("x1", px.toFixed(1));
       topL.setAttribute("y1", py.toFixed(1));
@@ -834,16 +838,28 @@ export function PortalHero({ quoteStatuses, lastUpdated }: PortalHeroProps) {
 
   useEffect(() => {
     drawHolo();
-    const onResize = () => {
-      drawHolo();
+    const syncBeam = () => {
       if (wakeGlobeRef.current) {
         wakeGlobeRef.current(true);
       } else {
         updateBeam(pinStatesRef.current, activeMarketRef.current);
       }
     };
+    const onResize = () => {
+      drawHolo();
+      syncBeam();
+    };
     window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      resizeObserver = new ResizeObserver(syncBeam);
+      if (holoWrapRef.current) resizeObserver.observe(holoWrapRef.current);
+      if (sceneBoxRef.current) resizeObserver.observe(sceneBoxRef.current);
+    }
+    return () => {
+      window.removeEventListener("resize", onResize);
+      resizeObserver?.disconnect();
+    };
   }, [drawHolo, updateBeam]);
 
   // 全屏视图支持 Escape 退出与背景滚动锁定，并在容器尺寸变化时重绘
@@ -935,7 +951,12 @@ export function PortalHero({ quoteStatuses, lastUpdated }: PortalHeroProps) {
           <i className="axis" />
         </div>
 
-        <div className="globe" id="hero-globe" ref={globeBoxRef}>
+        <div
+          className="globe"
+          id="hero-globe"
+          ref={globeBoxRef}
+          onAnimationEnd={() => wakeGlobeRef.current?.(true)}
+        >
           <canvas className="globe-canvas" id="globe-canvas" ref={globeCanvasRef} aria-hidden="true" />
           {(["london", "shanghai", "bank"] as const).map((key) => {
             const pin = pinStates[key];
@@ -971,9 +992,13 @@ export function PortalHero({ quoteStatuses, lastUpdated }: PortalHeroProps) {
           <line ref={beamBotRef} stroke="currentColor" strokeOpacity="0.52" strokeWidth="1" strokeDasharray="3 3" />
         </svg>
 
-        <div className="holo-wrap" data-market={activeMarket}>
-          <div className="holo-stage" data-pop={holoPopping ? "1" : undefined}>
-            <div className="holo-panel" ref={holoPanelRef}>
+        <div className="holo-wrap" data-market={activeMarket} ref={holoWrapRef}>
+          <div
+            className="holo-stage"
+            data-pop={holoPopping ? "1" : undefined}
+            onAnimationEnd={() => wakeGlobeRef.current?.(true)}
+          >
+            <div className="holo-panel">
               <div className="holo-top">
                 <div className="holo-title-group">
                   <strong>{activeCfg.name}</strong>
@@ -1247,4 +1272,4 @@ export function PortalHero({ quoteStatuses, lastUpdated }: PortalHeroProps) {
     )}
     </>
   );
-}
+});

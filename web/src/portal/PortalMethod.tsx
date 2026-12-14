@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import type {
   LiveQuoteStatus,
   LiveStatusResponse,
@@ -6,7 +6,7 @@ import type {
   OrderEvent,
   ReferenceProduct,
 } from "../api/types";
-import { mountFactory3D, type Factory3DController } from "./factory3dEngine";
+import type { Factory3DController } from "./factory3dEngine";
 import {
   PIT_CUTOFFS,
   RESEARCH_SCENES,
@@ -33,7 +33,7 @@ const LAYER_LABELS: [ResearchSceneKey, string][] = [
   ["execution", "05 决策执行"],
 ];
 
-export function PortalMethod({
+export const PortalMethod = memo(function PortalMethod({
   onOpenArticle,
   products = [],
   quoteStatuses = [],
@@ -51,14 +51,52 @@ export function PortalMethod({
   useEffect(() => {
     const canvas = canvasRef.current;
     const hud = hudRef.current;
+    const lab = labRef.current;
     if (!canvas || !hud) return;
-    try {
-      ctrlRef.current = mountFactory3D(canvas, hud, labRef.current);
-    } catch {
-      // jsdom 测试环境无 WebGL 上下文时静默跳过
-      ctrlRef.current = null;
+
+    let cancelled = false;
+    let mounted = false;
+
+    const loadEngine = () => {
+      if (mounted || cancelled) return;
+      mounted = true;
+      void import("./factory3dEngine")
+        .then(({ mountFactory3D }) => {
+          if (cancelled) return;
+          try {
+            ctrlRef.current = mountFactory3D(canvas, hud, lab);
+          } catch {
+            // jsdom 测试环境或无 WebGL 上下文时静默降级
+            ctrlRef.current = null;
+          }
+        })
+        .catch(() => {
+          ctrlRef.current = null;
+        });
+    };
+
+    if (typeof IntersectionObserver !== "undefined" && lab) {
+      const observer = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((entry) => entry.isIntersecting)) {
+            observer.disconnect();
+            loadEngine();
+          }
+        },
+        { rootMargin: "300px 0px" }
+      );
+      observer.observe(lab);
+      return () => {
+        cancelled = true;
+        observer.disconnect();
+        ctrlRef.current?.dispose();
+        ctrlRef.current = null;
+      };
     }
+
+    loadEngine();
     return () => {
+      cancelled = true;
       ctrlRef.current?.dispose();
       ctrlRef.current = null;
     };
@@ -327,4 +365,6 @@ export function PortalMethod({
       </div>
     </section>
   );
-}
+});
+
+export default PortalMethod;

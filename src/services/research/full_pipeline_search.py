@@ -116,6 +116,7 @@ class FullPipelineSearchService:
     _LAMBDA_UNCERTAINTY_VALUES: ClassVar[tuple[float, ...]] = (0.0, 0.1, 0.25, 0.5)
     _ENTRY_THRESHOLD_VALUES: ClassVar[tuple[float, ...]] = (0.0, 0.0005, 0.001)
     _EXIT_THRESHOLD_VALUES: ClassVar[tuple[float, ...]] = (-0.001, -0.0025, -0.004, -0.006, -0.008)
+    _COST_DEADBAND_MULTIPLIER_VALUES: ClassVar[tuple[float, ...]] = (0.0, 1.0, 1.25, 1.5)
     _HMM_SWITCH_VALUES: ClassVar[tuple[float, ...]] = (0.35, 0.50)
     _HMM_PENALTY_VALUES: ClassVar[tuple[float, ...]] = (0.0, 0.0005, 0.001, 0.002)
     _VOL_ADAPTIVE_SCALE_VALUES: ClassVar[tuple[float, ...]] = (0.0, 0.5, 1.0, 1.5)
@@ -279,6 +280,7 @@ class FullPipelineSearchService:
             round(params.lambda_uncertainty, 6),
             round(params.entry_threshold, 6),
             round(params.exit_threshold, 6),
+            round(params.cost_deadband_multiplier, 6),
             round(params.hmm_switch_prob_threshold, 6) if params.enable_hmm else 0.0,
             round(params.hmm_entry_penalty, 6) if params.enable_hmm else 0.0,
             round(params.vol_adaptive_threshold_scale, 6),
@@ -2134,6 +2136,11 @@ class FullPipelineSearchService:
             *(anchor_1.model_copy(update={"entry_threshold": v}) for v in self._INTRADAY_ENTRY_THRESHOLDS),
             *(anchor_1.model_copy(update={"exit_threshold": v}) for v in self._INTRADAY_EXIT_THRESHOLDS),
             *(
+                anchor_1.model_copy(update={"cost_deadband_multiplier": v})
+                for v in self._COST_DEADBAND_MULTIPLIER_VALUES
+                if v > 0.0
+            ),
+            *(
                 anchor_1.model_copy(update={"vol_adaptive_threshold_scale": v})
                 for v in self._VOL_ADAPTIVE_SCALE_VALUES
                 if v > 0.0
@@ -3323,6 +3330,11 @@ class FullPipelineSearchService:
             *(anchor_3.model_copy(update={"lambda_uncertainty": val}) for val in self._LAMBDA_UNCERTAINTY_VALUES),
             *(anchor_3.model_copy(update={"entry_threshold": val}) for val in self._ENTRY_THRESHOLD_VALUES),
             *(anchor_3.model_copy(update={"exit_threshold": val}) for val in self._EXIT_THRESHOLD_VALUES),
+            *(
+                anchor_3.model_copy(update={"cost_deadband_multiplier": val})
+                for val in self._COST_DEADBAND_MULTIPLIER_VALUES
+                if val > 0.0
+            ),
             anchor_3.model_copy(update={"entry_threshold": 0.001, "exit_threshold": -0.006}),
         ]
         if anchor_3.enable_hmm:

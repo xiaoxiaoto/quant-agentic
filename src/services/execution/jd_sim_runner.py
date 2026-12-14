@@ -60,7 +60,12 @@ class JDSimAutoTrader:
             DecisionAction.ABSTAIN: "弃权不操作",
         }
 
-        if app_dec is not None:
+        pre_block_codes = [
+            code for code in result.risk_violations if code in ("KILL_SWITCH_ACTIVE", "JD_AUTH_REQUIRED")
+        ]
+        if pre_block_codes:
+            conclusion = f"最终结论：前置阻断（{', '.join(pre_block_codes)}），未进入交易"
+        elif app_dec is not None:
             action_cn = action_labels.get(app_dec.action, app_dec.action.value)
             if app_dec.action in (DecisionAction.BUY, DecisionAction.SELL):
                 exec_tag = "已自动下单" if self._last_status == "traded" else "未触发自动下单"

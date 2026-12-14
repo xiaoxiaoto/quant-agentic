@@ -16,6 +16,7 @@ import type {
   JDHoldingsSnapshot,
   JDSimAutoTradeStatus,
   JDSimDailyTradesResponse,
+  JDSimPaperStatusResponse,
   KLineBar,
   KLineInterval,
   KronosBacktestReport,
@@ -235,6 +236,8 @@ export const api = {
 
   getJdSimAutoStatus: (signal?: AbortSignal) =>
     request<JDSimAutoTradeStatus>("/api/v1/paper/jd/auto/status", { signal }),
+  getJdPaperStatus: (signal?: AbortSignal) =>
+    request<JDSimPaperStatusResponse>("/api/v1/paper/status?engine=jd", { signal }),
   getJdPaperTrades: (date: string, signal?: AbortSignal) =>
     request<JDSimDailyTradesResponse>(`/api/v1/paper/jd/trades?date=${encodeURIComponent(date)}`, { signal }),
   stepPaper: (payload?: { product_code?: string; trade_grams?: number }) =>
@@ -251,6 +254,18 @@ export const api = {
     request<LocalPaperOrderResponse>("/api/v1/paper/orders", {
       method: "POST",
       body: JSON.stringify({ engine: "local", ...payload }),
+    }),
+  submitJdPaperOrder: (payload: {
+    direction: "BUY" | "SELL";
+    bank: string;
+    grams?: number;
+    amount?: number;
+    ratio?: number;
+    confirm: boolean;
+  }) =>
+    request<unknown>("/api/v1/paper/orders", {
+      method: "POST",
+      body: JSON.stringify({ engine: "jd", ...payload }),
     }),
 
   runBacktest: (payload: LightGBMBacktestRequest) =>

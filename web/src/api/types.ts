@@ -248,6 +248,15 @@ export interface JDSimDailyTradesResponse {
   skipped_unrecognized: number;
 }
 
+export interface JDSimPaperStatusResponse {
+  engine: "jd";
+  kill_switch_active: boolean;
+  account: unknown;
+  overview: unknown;
+  records: unknown;
+  auto_trader?: JDSimAutoTradeStatus;
+}
+
 export interface PaperStepResult {
   as_of: string;
   product_code: string;

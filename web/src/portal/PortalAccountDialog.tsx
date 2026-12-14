@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import type { JDAuthStatusResponse } from "../api/types";
 import type { AccountActionResult } from "./portalData";
 import { formatBjtMonthDayTime } from "./portalTime";
@@ -33,7 +33,7 @@ function getSafeHttpsUrl(raw: string | null | undefined): string | null {
   }
 }
 
-export function PortalAccountDialog({
+export const PortalAccountDialog = memo(function PortalAccountDialog({
   open,
   onClose,
   jdAuth,
@@ -250,4 +250,4 @@ export function PortalAccountDialog({
       </p>
     </dialog>
   );
-}
+});

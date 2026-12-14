@@ -1,7 +1,9 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import type {
+  AlertPayload,
   JDAuthStatusResponse,
   JDHoldingsResponse,
+  JDSimAutoTradeStatus,
   LiveQuoteStatus,
   LiveStatusResponse,
   ModelStatusResponse,
@@ -10,16 +12,32 @@ import type {
   ReconciliationReport,
   ReferenceProduct,
 } from "../api/types";
+import type { WorkspaceTab } from "../api/useWorkspaceData";
 import { PortalAccountDialog } from "./PortalAccountDialog";
 import { PortalFusion } from "./PortalFusion";
 import { PortalHero } from "./PortalHero";
-import { PortalLedger } from "./PortalLedger";
 import { PortalMarkets } from "./PortalMarkets";
 import { PortalMethod } from "./PortalMethod";
 import { PortalNews } from "./PortalNews";
-import { PortalResearch } from "./PortalResearch";
-import type { AccountActionResult, ArticleKey, LedgerActionResult } from "./portalData";
+import type {
+  AccountActionResult,
+  ArticleKey,
+  LedgerActionResult,
+  SimulationStepFeedback,
+} from "./portalData";
 import "./portal.css";
+
+const PortalLedger = lazy(() => import("./PortalLedger"));
+const PortalResearch = lazy(() => import("./PortalResearch"));
+
+const HASH_TO_TAB: Record<string, WorkspaceTab> = {
+  "#top": "overview",
+  "#markets": "markets",
+  "#method": "research",
+  "#news": "news",
+  "#ledger": "portfolio",
+  "#research": "research",
+};
 
 interface PortalAppProps {
   products: ReferenceProduct[];
@@ -42,7 +60,13 @@ interface PortalAppProps {
   reconReports: ReconciliationReport[];
   jdAuth: JDAuthStatusResponse | null;
   jdAuthFailed?: boolean;
+  jdSimAutoStatus?: JDSimAutoTradeStatus | null;
+  jdSimAutoFailed?: boolean;
+  alerts?: AlertPayload[];
+  alertsFailed?: boolean;
+  lastStepFeedback?: SimulationStepFeedback | null;
   lastUpdated: string | null;
+  onActiveTabChange?: (tab: WorkspaceTab) => void;
   onVerifyAuth: () => Promise<AccountActionResult>;
   onRenewAuth: () => Promise<AccountActionResult>;
   onStartLogin: () => Promise<AccountActionResult>;
@@ -50,10 +74,24 @@ interface PortalAppProps {
   onLogout: () => Promise<AccountActionResult>;
   onReconcileJd?: () => Promise<LedgerActionResult>;
   onInitLedgerFromJd?: () => Promise<LedgerActionResult>;
+  onRunLiveStep?: () => Promise<LedgerActionResult>;
+  onStepPaper?: () => Promise<LedgerActionResult>;
+  onToggleKillSwitch?: (resume: boolean) => Promise<LedgerActionResult>;
+  onConfirmAlert?: (alertId: string) => Promise<LedgerActionResult>;
+  onDeclineAlert?: (alertId: string) => Promise<LedgerActionResult>;
+  onExecuteAlert?: (
+    alertId: string,
+    payload: { filled_grams: number; filled_price: number; fee?: number; bank_order_id?: string }
+  ) => Promise<LedgerActionResult>;
   onSubmitPaperOrder?: (
     direction: "BUY" | "SELL",
     grams: number,
     limitPrice?: number
+  ) => Promise<LedgerActionResult>;
+  onSubmitJdPaperOrder?: (
+    direction: "BUY" | "SELL",
+    bank: string,
+    grams: number
   ) => Promise<LedgerActionResult>;
 }
 
@@ -87,7 +125,13 @@ export function PortalApp({
   reconReports,
   jdAuth,
   jdAuthFailed = false,
+  jdSimAutoStatus = null,
+  jdSimAutoFailed = false,
+  alerts = [],
+  alertsFailed = false,
+  lastStepFeedback = null,
   lastUpdated,
+  onActiveTabChange,
   onVerifyAuth,
   onRenewAuth,
   onStartLogin,
@@ -95,11 +139,29 @@ export function PortalApp({
   onLogout,
   onReconcileJd,
   onInitLedgerFromJd,
+  onRunLiveStep,
+  onStepPaper,
+  onToggleKillSwitch,
+  onConfirmAlert,
+  onDeclineAlert,
+  onExecuteAlert,
   onSubmitPaperOrder,
+  onSubmitJdPaperOrder,
 }: PortalAppProps) {
   const [activeHash, setActiveHash] = useState<string>("#top");
   const [activeArticle, setActiveArticle] = useState<ArticleKey | null>(null);
   const [accountOpen, setAccountOpen] = useState(false);
+
+  const handleCloseArticle = useCallback(() => setActiveArticle(null), []);
+  const handleOpenAccount = useCallback(() => setAccountOpen(true), []);
+  const handleCloseAccount = useCallback(() => setAccountOpen(false), []);
+
+  useEffect(() => {
+    const tab = HASH_TO_TAB[activeHash];
+    if (tab && onActiveTabChange) {
+      onActiveTabChange(tab);
+    }
+  }, [activeHash, onActiveTabChange]);
 
   // 随页面滚动平滑同步顶部导航激活态（Scroll-Spy）
   useEffect(() => {
@@ -176,7 +238,7 @@ export function PortalApp({
                 id="account-open"
                 aria-haspopup="dialog"
                 aria-controls="account-dialog"
-                onClick={() => setAccountOpen(true)}
+                onClick={handleOpenAccount}
               >
                 <span className="account-avatar" aria-hidden="true">
                   京
@@ -194,7 +256,7 @@ export function PortalApp({
 
         <main>
           <PortalHero quoteStatuses={quoteStatuses} lastUpdated={lastUpdated} />
-          <PortalFusion lastUpdated={lastUpdated} />
+          <PortalFusion />
           <PortalMarkets
             products={products}
             quoteStatuses={quoteStatuses}
@@ -214,33 +276,48 @@ export function PortalApp({
             newsLoaded={newsLoaded}
             newsFailed={newsFailed}
           />
-          <PortalLedger
-            liveStatus={liveStatus}
-            liveFailed={liveFailed}
-            jdHoldings={jdHoldings}
-            jdHoldingsMessage={jdHoldingsMessage}
-            holdingsConfirmedAt={holdingsConfirmedAt}
-            orders={orders}
-            ordersLoaded={ordersLoaded}
-            ordersFailed={ordersFailed}
-            reconReports={reconReports}
-            referenceGoldPrice={referenceGoldPrice}
-            lastUpdated={lastUpdated}
-            onReconcileJd={onReconcileJd}
-            onInitLedgerFromJd={onInitLedgerFromJd}
-            onSubmitPaperOrder={onSubmitPaperOrder}
-          />
-          <PortalResearch
-            activeArticle={activeArticle}
-            onOpenArticle={setActiveArticle}
-            onCloseArticle={() => setActiveArticle(null)}
-          />
+          <Suspense fallback={<section id="ledger" className="section" aria-busy="true" />}>
+            <PortalLedger
+              liveStatus={liveStatus}
+              liveFailed={liveFailed}
+              jdHoldings={jdHoldings}
+              jdHoldingsMessage={jdHoldingsMessage}
+              holdingsConfirmedAt={holdingsConfirmedAt}
+              jdSimAutoStatus={jdSimAutoStatus}
+              jdSimAutoFailed={jdSimAutoFailed}
+              alerts={alerts}
+              alertsFailed={alertsFailed}
+              lastStepFeedback={lastStepFeedback}
+              orders={orders}
+              ordersLoaded={ordersLoaded}
+              ordersFailed={ordersFailed}
+              reconReports={reconReports}
+              referenceGoldPrice={referenceGoldPrice}
+              onReconcileJd={onReconcileJd}
+              onInitLedgerFromJd={onInitLedgerFromJd}
+              onRunLiveStep={onRunLiveStep}
+              onStepPaper={onStepPaper}
+              onToggleKillSwitch={onToggleKillSwitch}
+              onConfirmAlert={onConfirmAlert}
+              onDeclineAlert={onDeclineAlert}
+              onExecuteAlert={onExecuteAlert}
+              onSubmitPaperOrder={onSubmitPaperOrder}
+              onSubmitJdPaperOrder={onSubmitJdPaperOrder}
+            />
+          </Suspense>
+          <Suspense fallback={<section id="research" className="section" aria-busy="true" />}>
+            <PortalResearch
+              activeArticle={activeArticle}
+              onOpenArticle={setActiveArticle}
+              onCloseArticle={handleCloseArticle}
+            />
+          </Suspense>
         </main>
       </div>
 
       <PortalAccountDialog
         open={accountOpen}
-        onClose={() => setAccountOpen(false)}
+        onClose={handleCloseAccount}
         jdAuth={jdAuth}
         jdAuthFailed={jdAuthFailed}
         onVerifyAuth={onVerifyAuth}

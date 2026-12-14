@@ -587,6 +587,12 @@ class FullPipelineExperimentService:
                         effective_req.exit_threshold, expected_params.exit_threshold, rel_tol=0.0, abs_tol=1e-12
                     )
                     or not math.isclose(
+                        effective_req.cost_deadband_multiplier,
+                        expected_params.cost_deadband_multiplier,
+                        rel_tol=0.0,
+                        abs_tol=1e-12,
+                    )
+                    or not math.isclose(
                         effective_req.lambda_downside, expected_params.lambda_downside, rel_tol=0.0, abs_tol=1e-12
                     )
                     or not math.isclose(

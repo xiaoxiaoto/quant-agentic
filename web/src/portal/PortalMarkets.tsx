@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import type { LiveQuoteStatus, ReferenceProduct } from "../api/types";
 import { comparableQuote, londonSpread, quoteBasis } from "../quotes";
 import type { MarketCategoryKey, PortalMarketRow } from "./portalData";
@@ -11,7 +11,7 @@ interface PortalMarketsProps {
   quotesFailed: boolean;
 }
 
-export function PortalMarkets({
+export const PortalMarkets = memo(function PortalMarkets({
   products,
   quoteStatuses,
   quotesLoaded = true,
@@ -312,4 +312,4 @@ export function PortalMarkets({
       </div>
     </section>
   );
-}
+});

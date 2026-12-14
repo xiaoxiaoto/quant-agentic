@@ -250,7 +250,7 @@ function renderPortal(overrides: Partial<Parameters<typeof PortalApp>[0]> = {}) 
 }
 
 describe("PortalApp 门户主界面", () => {
-  it("渲染完整七大板块并包含真实账号入口，无数据时不渲染伪造回退数据", () => {
+  it("渲染完整七大板块并包含真实账号入口，无数据时不渲染伪造回退数据", async () => {
     renderPortal();
 
     expect(screen.getByRole("heading", { name: "全球黄金市场" })).toBeTruthy();
@@ -258,8 +258,8 @@ describe("PortalApp 门户主界面", () => {
     expect(screen.getByRole("heading", { name: "市场行情" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "研究方法" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "宏观资讯" })).toBeTruthy();
-    expect(screen.getByRole("heading", { name: "影子账本" })).toBeTruthy();
-    expect(screen.getByRole("heading", { name: "研究洞察" })).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "影子账本" })).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "研究洞察" })).toBeTruthy();
 
     expect(screen.getByRole("link", { name: /关于本站/ })).toBeTruthy();
     expect(screen.getByRole("button", { name: /京东黄金账号/ })).toBeTruthy();
@@ -300,7 +300,7 @@ describe("PortalApp 门户主界面", () => {
     expect(screen.getByText("地缘紧张推升避险买盘")).toBeTruthy();
   });
 
-  it("影子账本支持净值区间切换与真实流水方向筛选", () => {
+  it("影子账本支持净值区间切换与真实流水方向筛选", async () => {
     renderPortal({
       orders: [
         {
@@ -332,13 +332,13 @@ describe("PortalApp 门户主界面", () => {
       ],
     });
 
-    const rangeGroup = screen.getByRole("group", { name: "选择净值区间" });
+    const rangeGroup = await screen.findByRole("group", { name: "选择净值区间" });
     fireEvent.click(within(rangeGroup).getByRole("button", { name: "近 7 日" }));
     expect(screen.getByText(/近 7 日 · 区间首日归零/)).toBeTruthy();
 
     const kindGroup = screen.getByRole("group", { name: "按流水类型筛选" });
     fireEvent.click(within(kindGroup).getByRole("button", { name: "风控拦截" }));
-    const region = screen.getByRole("region", { name: "影子账本历史流水表" });
+    const region = await screen.findByRole("region", { name: "影子账本历史流水表" });
     expect(within(region).getAllByRole("row").length).toBe(2);
     expect(within(region).getByText("BK102")).toBeTruthy();
   });
@@ -518,7 +518,7 @@ describe("PortalApp 门户主界面", () => {
     });
 
     // 签约行明细表展示
-    expect(screen.getByText("民生银行")).toBeTruthy();
+    expect(await screen.findByText("民生银行")).toBeTruthy();
     expect(screen.getByText("CMBC")).toBeTruthy();
 
     // 京东持仓对账与按实盘重置
@@ -540,7 +540,7 @@ describe("PortalApp 门户主界面", () => {
     // FIFO 仅看在持筛选（3 笔订单中 BK001 已平仓、BK003 为卖出，仅 BK002 在持）
     const holdToggle = screen.getByRole("button", { name: "仅看在持 (1)" });
     fireEvent.click(holdToggle);
-    const region = screen.getByRole("region", { name: "影子账本历史流水表" });
+    const region = await screen.findByRole("region", { name: "影子账本历史流水表" });
     expect(within(region).getByText("BK002")).toBeTruthy();
     expect(within(region).queryByText("BK001")).toBeNull();
     expect(within(region).queryByText("BK003")).toBeNull();
@@ -576,7 +576,49 @@ describe("PortalApp 门户主界面", () => {
     expect(screen.queryByRole("dialog", { name: "全球黄金市场图表全屏视图" })).toBeNull();
   });
 
-  it("影子账本历史流水默认显示 10 条并支持按 10 条步长加载更多", () => {
+  it("全息投影光束首屏计算不受入场缩放动画影响，与切换市场后的展开高度一致", async () => {
+    const makeRect = (left: number, top: number, width: number, height: number): DOMRect =>
+      ({
+        left,
+        top,
+        width,
+        height,
+        right: left + width,
+        bottom: top + height,
+        x: left,
+        y: top,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    const origRect = HTMLElement.prototype.getBoundingClientRect;
+    const rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement
+    ) {
+      if (this.classList.contains("market-scene")) return makeRect(0, 0, 1000, 440);
+      if (this.classList.contains("globe")) return makeRect(270, 5, 460, 460);
+      if (this.classList.contains("holo-wrap")) return makeRect(690, 14, 320, 160);
+      // 模拟首帧 holo-project 动画将 .holo-panel 纵向压扁至 12px
+      if (this.classList.contains("holo-panel")) return makeRect(690, 96, 70, 12);
+      return origRect.call(this);
+    });
+
+    try {
+      const { container } = renderPortal({ quoteStatuses: SAMPLE_QUOTES });
+      const lines = container.querySelectorAll(".holo-beam-svg line");
+      expect(lines.length).toBe(2);
+
+      await waitFor(() => {
+        const yTop = Number(lines[0].getAttribute("y2"));
+        const yBot = Number(lines[1].getAttribute("y2"));
+        expect(yTop).toBeCloseTo(22, 1);
+        expect(yBot).toBeCloseTo(166, 1);
+      });
+    } finally {
+      rectSpy.mockRestore();
+    }
+  });
+
+  it("影子账本历史流水默认显示 10 条并支持按 10 条步长加载更多", async () => {
     const orders = Array.from({ length: 15 }, (_, idx) => ({
       client_order_id: `ord-${idx + 1}`,
       bank_order_id: `BK${String(idx + 1).padStart(3, "0")}`,
@@ -593,7 +635,7 @@ describe("PortalApp 门户主界面", () => {
 
     renderPortal({ orders });
 
-    const region = screen.getByRole("region", { name: "影子账本历史流水表" });
+    const region = await screen.findByRole("region", { name: "影子账本历史流水表" });
     // 表头 1 行 + 默认显示 10 条流水
     expect(within(region).getAllByRole("row").length).toBe(11);
     const loadMoreBtn = within(region).getByRole("button", { name: "加载更多（已显示 10 / 15 条）" });
@@ -603,7 +645,7 @@ describe("PortalApp 门户主界面", () => {
     expect(within(region).queryByRole("button", { name: /加载更多/ })).toBeNull();
   });
 
-  it("影子账本拒绝非法委托克重与限价输入，并在取消重置确认时不触发回调", () => {
+  it("影子账本拒绝非法委托克重与限价输入，并在取消重置确认时不触发回调", async () => {
     const onSubmitPaperOrder = vi.fn(async () => ({ ok: true, message: "ok" }));
     const onInitLedgerFromJd = vi.fn(async () => ({ ok: true, message: "reset" }));
     vi.spyOn(window, "confirm").mockReturnValue(false);
@@ -640,7 +682,7 @@ describe("PortalApp 门户主界面", () => {
     });
 
     // 非法克重（<= 0）应拦截并提示
-    const gramsInput = screen.getByLabelText("委托克重");
+    const gramsInput = await screen.findByLabelText("委托克重");
     fireEvent.change(gramsInput, { target: { value: "0" } });
     fireEvent.click(screen.getByRole("button", { name: "模拟买入" }));
     expect(screen.getByRole("alert").textContent).toContain("请输入大于 0 的有效委托克重");
@@ -842,6 +884,171 @@ describe("PortalApp 门户主界面", () => {
     rerender(<PortalApp {...props} lastUpdated="2026-12-14T08:00:20Z" />);
     await Promise.resolve();
     expect(getKLinesSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it("影子账本接入真实实盘评估、急停开关、交易提醒与京东远程模拟盘", async () => {
+    vi.spyOn(api, "getKLines").mockResolvedValue([]);
+    vi.spyOn(api, "getJdPaperStatus").mockResolvedValue({
+      engine: "jd",
+      kill_switch_active: false,
+      account: { availableAmount: 82000 },
+      overview: { totalAsset: 102500.5, totalGram: 30.25 },
+      records: [],
+    });
+    vi.spyOn(api, "getJdPaperTrades").mockResolvedValue({
+      trade_date: "2026-12-14",
+      trades: [
+        {
+          trade_id: "jd_tr_1",
+          direction: "BUY",
+          bank_code: "CZB",
+          bank_name: "浙商银行",
+          executed_at: "2026-12-14T02:15:00Z",
+          grams: 2,
+          price: 621.5,
+          source_label: "模拟成交",
+        },
+      ],
+      is_complete: true,
+      incomplete_reasons: [],
+      pages_fetched: 1,
+      skipped_unrecognized: 0,
+    });
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+
+    const onRunLiveStep = vi.fn(async () => okAction("实盘信号评估完成：HOLD"));
+    const onStepPaper = vi.fn(async () => okAction("本地模拟推演完成：无新成交"));
+    const onToggleKillSwitch = vi.fn(async () => okAction("已触发实盘人工急停开关"));
+    const onConfirmAlert = vi.fn(async () => okAction("已确认交易提醒 alt_99"));
+    const onSubmitJdPaperOrder = vi.fn(async () => okAction("京东远程模拟盘已提交：CZB 买入 2g"));
+
+    render(
+      <PortalApp
+        products={[]}
+        quoteStatuses={[]}
+        quotesFailed={false}
+        referenceGoldPrice={621.5}
+        newsOverview={null}
+        liveStatus={{
+          risk_state: "NORMAL",
+          kill_switch_active: false,
+          is_trading_session: true,
+          total_alerts: 1,
+          pending_alerts: 1,
+          jd_logged_in: true,
+          jd_token_expired: false,
+          last_reconciliation: null,
+          snapshot: {
+            cash_available: 90000,
+            cash_frozen: 0,
+            gold_total_g: 10,
+            gold_available_g: 10,
+            gold_frozen_g: 0,
+            cost_basis_per_g: 615,
+            realized_pnl: 0,
+            unrealized_pnl: 65,
+            interest_pending_g: 0,
+            interest_credited_g: 0,
+            as_of: "2026-12-14T08:00:00Z",
+          },
+        }}
+        jdHoldings={null}
+        jdSimAutoStatus={{
+          enabled: true,
+          running: true,
+          interval_seconds: 60,
+          product_code: "GOLD_ACCUMULATION",
+          trade_grams: 2,
+          bank: "CZB",
+          run_count: 18,
+          trade_count: 1,
+          last_run_at: "2026-12-14T02:20:00Z",
+          last_status: "traded",
+          last_message: "自动守护已执行一笔买入",
+          last_error: null,
+          last_quant_summary: {
+            conclusion: "1w 周期满足净收益下界门槛，放行买入",
+            raw_action: "BUY",
+            approved_action: "BUY",
+            delta_g: 2,
+            horizon: "1w",
+            expected_net_return: 0.0125,
+            net_return_lcb: 0.0042,
+            win_probability: 0.64,
+            expected_cost: 0.004,
+            uncertainty: 0.008,
+            reason_codes: ["LCB_PASS"],
+            risk_flags: [],
+            risk_violations: [],
+            quote_id: "q_1",
+          },
+        }}
+        alerts={[
+          {
+            alert_id: "alt_99",
+            decision_id: "dec_99",
+            created_at: "2026-12-14T02:10:00Z",
+            expires_at: "2026-12-14T03:10:00Z",
+            action: "BUY",
+            suggested_grams: 2,
+            current_bid_price: 620.5,
+            current_ask_price: 621.5,
+            spread: 1.0,
+            break_even_price: 624.0,
+            net_exit_loss_cny: 5.0,
+            horizon_primary: "1w",
+            reason_codes: ["LCB_PASS"],
+            risk_flags: [],
+            state: "ALERT_SENT",
+            disclaimer: "研究参考",
+            user_confirmed_at: null,
+            user_executed_at: null,
+          },
+        ]}
+        orders={[]}
+        reconReports={[]}
+        jdAuth={null}
+        lastUpdated="2026-12-14T08:00:00Z"
+        onVerifyAuth={vi.fn(async () => okAction("授权有效"))}
+        onRenewAuth={vi.fn(async () => okAction("续期成功"))}
+        onStartLogin={vi.fn(async () => okAction("已启动登录"))}
+        onCompleteLogin={vi.fn(async () => okAction("登录成功"))}
+        onLogout={vi.fn(async () => okAction("已注销"))}
+        onRunLiveStep={onRunLiveStep}
+        onStepPaper={onStepPaper}
+        onToggleKillSwitch={onToggleKillSwitch}
+        onConfirmAlert={onConfirmAlert}
+        onSubmitJdPaperOrder={onSubmitJdPaperOrder}
+      />
+    );
+
+    // 验证京东远程模拟盘守护摘要、模拟账户资产与今日成交渲染
+    expect(screen.getByText("1w 周期满足净收益下界门槛，放行买入")).toBeTruthy();
+    await waitFor(() => {
+      expect(screen.getByText("¥102,500.50")).toBeTruthy();
+      expect(screen.getByText(/浙商银行/)).toBeTruthy();
+    });
+
+    // 触发实盘评估、本地模拟推演、急停开关与交易提醒确认
+    fireEvent.click(screen.getByRole("button", { name: "单步实盘评估" }));
+    await waitFor(() => expect(onRunLiveStep).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByRole("button", { name: "单步本地模拟" }));
+    await waitFor(() => expect(onStepPaper).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByRole("button", { name: "人工急停" }));
+    await waitFor(() => expect(onToggleKillSwitch).toHaveBeenCalledWith(false));
+
+    fireEvent.click(screen.getByRole("button", { name: "确认" }));
+    await waitFor(() => expect(onConfirmAlert).toHaveBeenCalledWith("alt_99"));
+
+    // 切换至京东远程模拟盘手动委托并提交买入
+    fireEvent.click(screen.getByRole("button", { name: "京东模拟盘" }));
+    fireEvent.click(screen.getByRole("button", { name: "京东模拟买入" }));
+    await waitFor(() => {
+      expect(confirmSpy).toHaveBeenCalledTimes(1);
+      expect(onSubmitJdPaperOrder).toHaveBeenCalledWith("BUY", "CZB", 2);
+    });
   });
 });
 

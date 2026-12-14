@@ -276,7 +276,7 @@ def test_paper_jd_step_and_auto_trader(tmp_path: Path) -> None:
     try:
         latest = _seed_uptrend_quotes(runtime, count=10)
 
-        # 未登录时应安全跳过，不调用远程下单
+        # 未登录时应安全跳过远程下单，但仍提供只读量化评估供面板展示
         unauth = asyncio.run(
             runtime.paper.step_jd(
                 product_code="GOLD_ACCUMULATION",
@@ -287,6 +287,11 @@ def test_paper_jd_step_and_auto_trader(tmp_path: Path) -> None:
             )
         )
         assert "JD_AUTH_REQUIRED" in unauth.risk_violations
+        assert unauth.prediction is not None
+        assert unauth.approved_decision is not None
+        assert unauth.approved_decision.action == DecisionAction.ABSTAIN
+        assert unauth.approved_decision.delta_g == 0.0
+        assert unauth.approved_decision.expected_cost is not None
 
         # 模拟有效登录态 + 京东模拟账户资产 + 强制买入信号
         valid_auth = JDGoldAuthState(
@@ -316,6 +321,7 @@ def test_paper_jd_step_and_auto_trader(tmp_path: Path) -> None:
                 target_inventory_g=2.0,
                 delta_g=2.0,
                 horizon_primary=HoldingPeriod.W1,
+                expected_cost=0.006,
                 reason_codes=["JD_AUTO_TEST_BUY"],
             )
 
@@ -347,7 +353,7 @@ def test_paper_jd_step_and_auto_trader(tmp_path: Path) -> None:
         assert status["run_count"] == 1
         assert status["last_status"] in ("traded", "evaluated")
 
-        # 触发急停后应阻断自动下单
+        # 触发急停后应阻断自动下单，同时保留只读量化评估指标供摘要面板展示
         runtime.execution.trigger_kill_switch("JD_AUTO_HALT")
         halted = asyncio.run(
             runtime.paper.step_jd(
@@ -359,6 +365,42 @@ def test_paper_jd_step_and_auto_trader(tmp_path: Path) -> None:
             )
         )
         assert "KILL_SWITCH_ACTIVE" in halted.risk_violations
+        assert halted.prediction is not None
+        assert halted.approved_decision is not None
+        assert halted.approved_decision.action == DecisionAction.ABSTAIN
+        assert halted.approved_decision.delta_g == 0.0
+        assert halted.approved_decision.expected_cost is not None
+        runtime.jd_gold.trade.execute_sim_buy.assert_awaited_once()
+
+        # 写入一条当前时点的新鲜报价后，通过 JDSimAutoTrader 在急停状态下轮询，确认摘要指标非空且结论仍为前置阻断
+        fresh_now = datetime.now(UTC)
+        runtime.quotes.save_quote(
+            QuoteRaw(
+                quote_id="seed_q_fresh_halt",
+                source_id="test_bank",
+                bid_price=600.0,
+                ask_price=600.2,
+                quote_at=fresh_now,
+                received_at=fresh_now,
+                available_at=fresh_now,
+                is_tradable=True,
+                quality_state=DataQualityState.NORMAL,
+                product_code="GOLD_ACCUMULATION",
+            )
+        )
+        halted_runner_res = asyncio.run(runtime.jd_sim_trader.run_once())
+        assert halted_runner_res is not None
+        halted_status = runtime.jd_sim_trader.status()
+        assert halted_status["last_status"] == "halted"
+        halted_summary = halted_status["last_quant_summary"]
+        assert isinstance(halted_summary, dict)
+        assert "前置阻断（KILL_SWITCH_ACTIVE）" in str(halted_summary["conclusion"])
+        assert halted_summary["horizon"] is not None
+        assert halted_summary["approved_action"] == DecisionAction.ABSTAIN.value
+        assert halted_summary["expected_net_return"] is not None
+        assert halted_summary["net_return_lcb"] is not None
+        assert halted_summary["win_probability"] is not None
+        assert halted_summary["expected_cost"] is not None
     finally:
         asyncio.run(runtime.close())
 

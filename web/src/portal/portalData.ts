@@ -21,6 +21,19 @@ export interface LedgerActionResult {
   message: string;
 }
 
+/** 单次实盘评估或本地模拟推演结果快照。 */
+export type SimulationStepFeedback =
+  | {
+      kind: "live";
+      at: string;
+      result: import("../api/types").LiveStepResult;
+    }
+  | {
+      kind: "paper";
+      at: string;
+      result: import("../api/types").PaperStepResult;
+    };
+
 export interface PortalMarketRow {
   cat: Exclude<MarketCategoryKey, "all">;
   name: string;
