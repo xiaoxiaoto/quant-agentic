@@ -83,7 +83,7 @@ def test_batch_order_execution_mechanism() -> None:
     assert res_1.is_executed is True
 
     # 情景 2：开盘批量价为 603.0 (> 602.0)，不满足买入条件未成交
-    inst2 = adapter.register_batch_instruction(
+    adapter.register_batch_instruction(
         instruction_id="inst_02",
         direction=TradeDirection.BUY,
         grams=5.0,

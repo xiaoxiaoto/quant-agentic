@@ -1,0 +1,41 @@
+name: Python 质量与架构门禁
+
+on:
+  push:
+    paths:
+      - "main.py"
+      - "src/**"
+      - "tests/**"
+      - "Makefile"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".ruff.toml"
+      - ".importlinter"
+      - ".env.example"
+      - ".github/workflows/python-quality-gates.yml"
+  pull_request:
+    paths:
+      - "main.py"
+      - "src/**"
+      - "tests/**"
+      - "Makefile"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".ruff.toml"
+      - ".importlinter"
+      - ".env.example"
+      - ".github/workflows/python-quality-gates.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  quality-gates:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --frozen
+      - name: 运行与本地一致的全量质量与架构门禁
+        run: make ci-check

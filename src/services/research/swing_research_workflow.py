@@ -1271,7 +1271,6 @@ class SwingResearchWorkflowService:
         expected_cash = initial_cash_cny
         expected_grams = 0.0
         using_real_quotes = len(real_quotes) > 0
-        half_spread = spread_pct / 2.0
 
         for idx, order in enumerate(order_intents):
             exec_ts = order["exec_time"]

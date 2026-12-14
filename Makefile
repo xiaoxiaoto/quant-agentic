@@ -1,4 +1,4 @@
-.PHONY: dev backtest paper live train base-train qlib-status qlib-export qlib-train qlib-au9999-export qlib-au9999-train qlib-au9999-backtest qlib-au9999-signal timesfm-status timesfm-prepare timesfm-train timesfm-backtest timesfm-pipeline web-install web-dev web-build web-test lint format typecheck arch-check test check-all
+.PHONY: dev backtest paper live train base-train qlib-status qlib-export qlib-train qlib-au9999-export qlib-au9999-train qlib-au9999-backtest qlib-au9999-signal timesfm-status timesfm-prepare timesfm-train timesfm-backtest timesfm-pipeline web-install web-dev web-build web-test lint format format-check typecheck arch-check test check-all ci-check
 
 dev:
 	OMP_NUM_THREADS=1 uv run uvicorn main:app --reload --port 8000
@@ -72,6 +72,9 @@ lint:
 format:
 	uv run ruff format
 
+format-check:
+	uv run ruff format --check
+
 typecheck:
 	uv run pyright
 
@@ -83,3 +86,5 @@ test:
 	uv run pytest
 
 check-all: lint format typecheck arch-check test
+
+ci-check: lint format-check typecheck arch-check test

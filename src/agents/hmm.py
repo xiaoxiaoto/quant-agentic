@@ -176,8 +176,7 @@ class HMMRegimeAgent:
 
         rng = np.random.default_rng(self._seed)
         k = self._n_states
-        # 按第一特征分位数初始化均值，加速收敛并提升确定性
-        quantiles = np.linspace(0.15, 0.85, k)
+        # 按特征向量范数排序分块初始化均值，加速收敛并提升确定性
         order_idx = np.argsort(np.linalg.norm(scaled, axis=1))
         chunks = np.array_split(scaled[order_idx], k)
         self._means = np.vstack([np.mean(chunk, axis=0) for chunk in chunks]) + rng.normal(0.0, 0.02, size=(k, d))
