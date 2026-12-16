@@ -281,7 +281,11 @@ def test_research_mode_has_no_persistence_and_rejects_auto_promote(
     assert source.hmm_model_id == hmm_entry.model_id
     aligned = BarAlignedFusionModel(fusion, market_bars, source, hmm)
     available_bars = seed_bars[:-1]
-    rows, observations = FusionFactorBuilder.build_bar_series_factors(available_bars, spread_pct=source.spread_pct)
+    rows, observations = FusionFactorBuilder.build_bar_series_factors(
+        available_bars,
+        spread_pct=source.spread_pct,
+        include_swing_factors=not report.effective_request.intraday_mode,
+    )
     rows[-1].update(
         {
             name: round(value, 6)

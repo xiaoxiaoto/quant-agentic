@@ -1,5 +1,6 @@
 """为已备案的融合模型提供与训练一致的 K 线点时输入。"""
 
+import operator
 from bisect import bisect_right
 from collections import OrderedDict
 from collections.abc import Sequence
@@ -19,6 +20,7 @@ from src.contracts.enums.trading import HoldingPeriod, SessionFactorAblation
 from src.repositories.market_bar import MarketBarRepository
 from src.services.market.session_windows import MarketSessionEngine
 from src.services.prediction.base_model_factors import BaseModelFactorService, FactorRow, SelectedBaseModels
+from src.services.prediction.cross_market_factors import CrossMarketSwingFactorEngine
 from src.services.prediction.fusion_factors import FusionFactorBuilder
 
 logger = LogManager.get_logger(__name__)
@@ -136,6 +138,29 @@ class BarAlignedFusionModel:
                 or (source.session_ablation is not None and source.session_ablation != SessionFactorAblation.BASELINE)
                 or any(name in model_features for name in FusionFactorBuilder.SESSION_FACTOR_NAMES)
             )
+            include_cross_market = any(
+                name in model_features for name in FusionFactorBuilder.CROSS_MARKET_SWING_FACTOR_NAMES
+            )
+            cross_market_series: dict[str, list[tuple[datetime, float]]] | None = None
+            if include_cross_market and availability:
+                cutoff_utc = availability[-1]
+                cross_market_series = {}
+                for prod_code, aux_src in CrossMarketSwingFactorEngine.REQUIRED_AUX_SPECS:
+                    aux_bars = self._market_bars.query_klines(
+                        prod_code, "day", source=aux_src, end_time=cutoff_utc, limit=None
+                    )
+                    pts = sorted(
+                        (
+                            (aux_bar.available_at, float(aux_bar.close_price))
+                            for aux_bar in aux_bars
+                            if aux_bar.available_at is not None
+                            and aux_bar.available_at <= cutoff_utc
+                            and aux_bar.close_price > 0.0
+                        ),
+                        key=operator.itemgetter(0),
+                    )
+                    if pts:
+                        cross_market_series[prod_code] = pts
             factors, observations = FusionFactorBuilder.build_bar_series_factors(
                 bars,
                 spread_pct=source.spread_pct,
@@ -146,6 +171,8 @@ class BarAlignedFusionModel:
                 session_ablation=source.session_ablation,
                 basis_bars=self._basis_bars,
                 session_engine=self._session_engine,
+                include_cross_market_factors=include_cross_market,
+                cross_market_series=cross_market_series,
             )
             if self._hmm is not None:
                 states = self._hmm.filter_causal(observations)

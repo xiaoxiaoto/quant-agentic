@@ -23,6 +23,7 @@ from src.agents.timesfm_multifactor import TimesFMMultiFactorAgent
 from src.clients.external_bars import ExternalBarClient
 from src.clients.fx_rate import FXRateClient
 from src.clients.http_pool import SafeAsyncHTTPClientFactory
+from src.clients.macro_bars import MacroBarClient
 from src.commons.logging import LogManager
 from src.configs.settings import Settings
 from src.contracts.domains.decision import RiskBudget
@@ -207,6 +208,10 @@ class RuntimeDependencies:
         )
         self.external_bar_http = ExternalBarClient.create_http_client()
         self.external_bar_client = ExternalBarClient(self.external_bar_http)
+        self.macro_bar_client = MacroBarClient(
+            self.external_bar_http,
+            csv_dir=settings.resolved_qlib_macro_csv_dir,
+        )
         self.market_bars = MarketBarCollector(
             self.jd_gold,
             self.data.market_bars,
@@ -216,6 +221,8 @@ class RuntimeDependencies:
             kline_intervals=settings.market_kline_intervals,
             timesharing_intervals=settings.market_timesharing_intervals,
             external_bar_client=self.external_bar_client,
+            macro_bar_client=self.macro_bar_client,
+            sync_cross_market_daily=True,
         )
         self.features = FeatureEngine(
             calendar=self.calendar,

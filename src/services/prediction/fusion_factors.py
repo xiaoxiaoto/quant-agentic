@@ -25,6 +25,7 @@ from src.contracts.domains.session import BasisReferenceBar
 from src.contracts.domains.timesfm_multifactor import TimesFMForecastDistribution
 from src.contracts.enums.trading import SessionFactorAblation, SessionMode
 from src.services.market.session_windows import MarketSessionEngine
+from src.services.prediction.cross_market_factors import CrossMarketSwingFactorEngine
 from src.services.prediction.session_factors import SessionFactorEngine
 
 logger = LogManager.get_logger(__name__)
@@ -79,6 +80,7 @@ class FusionFactorBuilder:
         "timesfm_snr",
         "timesfm_tail_asym",
     )
+    CROSS_MARKET_SWING_FACTOR_NAMES: ClassVar[tuple[str, ...]] = CrossMarketSwingFactorEngine.FACTOR_NAMES
 
     @staticmethod
     def _to_utc(dt: datetime) -> datetime:
@@ -723,6 +725,8 @@ class FusionFactorBuilder:
         max_basis_staleness_seconds: int = 86400,
         session_engine: MarketSessionEngine | None = None,
         extra_factor_names: Sequence[str] | None = None,
+        include_cross_market_factors: bool = False,
+        cross_market_series: Mapping[str, Sequence[tuple[datetime, float]]] | None = None,
     ) -> tuple[list[dict[str, float | None]], NDArray[np.float64]]:
         """为 K 线序列逐根构建严格因果基础融合因子与 2 维 HMM 观测矩阵。"""
         n = len(bars)
@@ -932,4 +936,14 @@ class FusionFactorBuilder:
                 extra_factor_names=extra_factor_names,
                 bars_per_day=cls._resolve_bars_per_day(bar_interval, timestamps),
             )
+        if include_cross_market_factors and n > 0:
+            cross_rows = CrossMarketSwingFactorEngine.build_series_factors(
+                timestamps=timestamps,
+                available_at=[b.available_at for b in bars],
+                closes=closes,
+                cross_market_series=cross_market_series,
+                bars_per_day=cls._resolve_bars_per_day(bar_interval, timestamps),
+            )
+            for row, cross_row in zip(series_factors, cross_rows, strict=True):
+                row.update(cross_row)
         return series_factors, hmm_obs

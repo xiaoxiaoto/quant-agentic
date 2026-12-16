@@ -63,6 +63,7 @@ from src.services.prediction.base_model_factors import (
     BaseModelSelector,
     SelectedBaseModels,
 )
+from src.services.prediction.cross_market_factors import CrossMarketSwingFactorEngine
 from src.services.prediction.fusion_factors import FusionFactorBuilder
 from src.services.prediction.multi_window import MultiWindowFusion
 from src.services.prediction.session_factors import SessionFactorEngine
@@ -508,6 +509,7 @@ class FullPipelineEvaluator:
         holidays: tuple[date, ...] = (),
         basis_bars: Sequence[BasisReferenceBar] | None = None,
         macro_cross_series: dict[str, list[tuple[datetime, float]]] | None = None,
+        cross_market_series: Mapping[str, Sequence[tuple[datetime, float]]] | None = None,
         series_factor_cache: dict[tuple[Any, ...], tuple[list[dict[str, float | None]], Any]] | None = None,
         series_factor_cache_key: tuple[Any, ...] | None = None,
     ) -> FoldPredictionCacheEntry:
@@ -533,6 +535,8 @@ class FullPipelineEvaluator:
                 include_basis_factors=request.include_basis_factors,
                 basis_bars=basis_bars,
                 extra_factor_names=request.extra_factor_names or None,
+                include_cross_market_factors=request.include_cross_market_factors,
+                cross_market_series=cross_market_series,
             )
             if request.include_macro_cross_factors and macro_cross_series:
                 cls._attach_causal_macro_cross_factors(window_bars, raw_feats, macro_cross_series)
@@ -2786,6 +2790,24 @@ class FullPipelineEvaluator:
                 result[product_code] = pts
         return result
 
+    def load_cross_market_series(self, *, as_of: datetime) -> dict[str, list[tuple[datetime, float]]]:
+        """严格因果加载 8 维跨市场基差与分数阶差分因子所需的 7 条辅助日线，按 available_at 升序排列。"""
+        as_of_utc = self._to_utc(as_of)
+        result: dict[str, list[tuple[datetime, float]]] = {}
+        for product_code, source in CrossMarketSwingFactorEngine.REQUIRED_AUX_SPECS:
+            raw = self._market_bars.query_klines(product_code, "day", source=source, end_time=as_of_utc, limit=None)
+            pts: list[tuple[datetime, float]] = []
+            for bar in self.dedupe_bars(raw):
+                if bar.available_at is None or bar.close_price <= 0.0:
+                    continue
+                avail = self._to_utc(bar.available_at)
+                if avail <= as_of_utc:
+                    pts.append((avail, float(bar.close_price)))
+            pts.sort(key=operator.itemgetter(0))
+            if pts:
+                result[product_code] = pts
+        return result
+
     def load_companion_ask_bars(
         self,
         *,
@@ -3066,6 +3088,7 @@ class FullPipelineEvaluator:
             ),
             basis_cache_sig,
             request.include_macro_cross_factors,
+            request.include_cross_market_factors,
             tuple(sorted(set(request.extra_factor_names))),
             tuple(sorted(set(request.excluded_factor_names))),
         )
@@ -3141,11 +3164,17 @@ class FullPipelineEvaluator:
                 ),
                 basis_cache_sig,
                 request.include_macro_cross_factors,
+                request.include_cross_market_factors,
                 tuple(sorted(set(request.extra_factor_names))),
             )
             resolved_macro_cross = (
                 self.load_macro_cross_series(as_of=self.bar_available_at_utc(bars[test_end - 1]))
                 if request.include_macro_cross_factors
+                else None
+            )
+            resolved_cross_market = (
+                self.load_cross_market_series(as_of=self.bar_available_at_utc(bars[test_end - 1]))
+                if request.include_cross_market_factors
                 else None
             )
 
@@ -3183,6 +3212,7 @@ class FullPipelineEvaluator:
                     holidays=holidays,
                     basis_bars=resolved_basis_bars,
                     macro_cross_series=resolved_macro_cross,
+                    cross_market_series=resolved_cross_market,
                     series_factor_cache=self._series_factor_cache,
                     series_factor_cache_key=series_cache_key,
                 )

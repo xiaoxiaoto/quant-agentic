@@ -977,14 +977,22 @@ class FullPipelineExperimentService:
 
         stages: list[PipelineStageSummary] = []
         enable_session_factors = request.session_mode is not None or request.session_ablation is not None
+        cross_market_series = (
+            self._evaluator.load_cross_market_series(as_of=FullPipelineEvaluator.bar_available_at_utc(bars[-1]))
+            if request.include_cross_market_factors
+            else None
+        )
         base_feats, hmm_obs = FusionFactorBuilder.build_bar_series_factors(
             bars,
             spread_pct=request.spread_pct,
             hmm_n_states=request.hmm_n_states if request.enable_hmm else None,
+            include_swing_factors=not request.intraday_mode,
             include_session_factors=enable_session_factors,
             session_mode=request.session_mode,
             session_ablation=request.session_ablation,
             include_basis_factors=request.include_basis_factors,
+            include_cross_market_factors=request.include_cross_market_factors,
+            cross_market_series=cross_market_series,
         )
         if snapshot is not None:
             split_idx, test_start, _ = self._split_snapshot(bars, request)

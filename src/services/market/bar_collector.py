@@ -12,8 +12,10 @@ from pydantic import ValidationError
 
 from src.clients.external_bars import ExternalBarClient
 from src.clients.jd_gold import JDGoldError
+from src.clients.macro_bars import MacroBarClient
 from src.commons.logging import LogManager
 from src.contracts.domains.market_bar import (
+    MACRO_DAILY_PRODUCTS,
     SGE_AU9999_PRODUCT,
     SGE_MERGED_SOURCE,
     XAUUSD_MERGED_SOURCE,
@@ -59,6 +61,13 @@ class MarketBarCollector:
         KLineType.M30.value: 1800.0,
         KLineType.M60.value: 3600.0,
     }
+    _CROSS_MARKET_DAILY_REFRESH_SECONDS: ClassVar[float] = 3600.0
+    _CROSS_MARKET_FX678_PRODUCTS: ClassVar[tuple[str, ...]] = (
+        "WG-XAUUSD",
+        "COMEX-GC",
+        "SHFE-AU0",
+        "SGE-Au(T+D)",
+    )
     _SIM_PRODUCT_CODE: ClassVar[str] = IndexSymbol.JDAU.value
     _SHANGHAI_TZ: ClassVar[ZoneInfo] = ZoneInfo("Asia/Shanghai")
     _NEW_YORK_TZ: ClassVar[ZoneInfo] = ZoneInfo("America/New_York")
@@ -85,6 +94,8 @@ class MarketBarCollector:
         kline_intervals: tuple[str, ...],
         timesharing_intervals: tuple[str, ...],
         external_bar_client: ExternalBarClient | None = None,
+        macro_bar_client: MacroBarClient | None = None,
+        sync_cross_market_daily: bool = False,
     ) -> None:
         if not kline_products or len(set(kline_products)) != len(kline_products):
             raise ValueError("K 线采集品种列表不能为空或重复")
@@ -106,6 +117,8 @@ class MarketBarCollector:
         self._gateway = gateway
         self._repository = repository
         self._external_bar_client = external_bar_client
+        self._macro_bar_client = macro_bar_client
+        self._sync_cross_market_daily = sync_cross_market_daily
         self._enabled = enabled
         self._interval = interval_seconds
         self._kline_products = kline_products
@@ -357,6 +370,8 @@ class MarketBarCollector:
             return True
         if task_key[0] in ("sge_eastmoney", "sge_fx678"):
             min_refresh = self._SGE_EASTMONEY_REFRESH_SECONDS.get(interval, 60.0)
+        elif task_key[0] in ("fx678_gold", "macro_daily"):
+            min_refresh = self._CROSS_MARKET_DAILY_REFRESH_SECONDS
         else:
             min_refresh = self._SLOW_INTERVAL_REFRESH_SECONDS.get(interval, 0.0)
         if min_refresh <= 0:
@@ -462,6 +477,45 @@ class MarketBarCollector:
                 results.append((task_key, sum(report.written.values()), None))
         return results
 
+    async def _collect_cross_market_fx678_daily(self) -> list[tuple[tuple[str, str, str], int, str | None]]:
+        """在受保护线程中增量同步跨市场波段因子所需的 4 条汇通财经黄金日线。"""
+        if self._external_bar_client is None:
+            return []
+        sync = ExternalBarSync(self._repository, self._external_bar_client)
+        reports = await SQLiteDatabase.run_shielded_write(
+            sync.sync_fx678_gold,
+            self._CROSS_MARKET_FX678_PRODUCTS,
+            (KLineType.DAY.value,),
+        )
+        results: list[tuple[tuple[str, str, str], int, str | None]] = []
+        for product in self._CROSS_MARKET_FX678_PRODUCTS:
+            task_key = ("fx678_gold", product, KLineType.DAY.value)
+            report = reports.get(f"fx678_gold/{product}/{KLineType.DAY.value}")
+            if report is None:
+                results.append((task_key, 0, f"{product}/fx678_gold-day: 同步结果缺失"))
+            elif report.error is not None:
+                results.append((task_key, 0, f"{product}/fx678_gold-day: {report.error}"))
+            else:
+                results.append((task_key, sum(report.written.values()), None))
+        return results
+
+    async def _collect_macro_daily(self) -> list[tuple[tuple[str, str, str], int, str | None]]:
+        """在受保护线程中增量同步跨市场波段因子所需的 3 条宏观日线。"""
+        if self._external_bar_client is None or self._macro_bar_client is None:
+            return []
+        sync = ExternalBarSync(self._repository, self._external_bar_client, macro_client=self._macro_bar_client)
+        reports = await SQLiteDatabase.run_shielded_write(sync.run, ("macro_daily",))
+        results: list[tuple[tuple[str, str, str], int, str | None]] = []
+        for key, report in reports.items():
+            parts = key.split("/")
+            product = parts[1] if len(parts) >= 2 else key
+            task_key = ("macro_daily", product, KLineType.DAY.value)
+            if report.error is not None:
+                results.append((task_key, 0, f"{product}/macro_daily-day: {report.error}"))
+            else:
+                results.append((task_key, sum(report.written.values()), None))
+        return results
+
     async def _poll(self) -> None:
         while True:
             try:
@@ -528,6 +582,21 @@ class MarketBarCollector:
                 ]
                 if fx678_intervals:
                     kline_results.extend(await self._collect_sge_fx678(fx678_intervals))
+            if self._sync_cross_market_daily and self._external_bar_client is not None:
+                if any(
+                    self._is_due(
+                        ("fx678_gold", prod, KLineType.DAY.value), KLineType.DAY.value, force=force, now_mono=now_mono
+                    )
+                    for prod in self._CROSS_MARKET_FX678_PRODUCTS
+                ):
+                    kline_results.extend(await self._collect_cross_market_fx678_daily())
+                if self._macro_bar_client is not None and any(
+                    self._is_due(
+                        ("macro_daily", prod, KLineType.DAY.value), KLineType.DAY.value, force=force, now_mono=now_mono
+                    )
+                    for prod in MACRO_DAILY_PRODUCTS
+                ):
+                    kline_results.extend(await self._collect_macro_daily())
             ts_tasks = [self._collect_sim_time_sharing(gran) for gran in self._timesharing_intervals] if auth_ok else []
             ts_results = await asyncio.gather(*ts_tasks) if ts_tasks else []
 

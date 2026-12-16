@@ -507,3 +507,60 @@ def test_market_bar_collector_collects_sge_eastmoney_incrementally_with_pacing(t
     assert merged_m5_bars[0].origin_source == "sge_eastmoney"
     assert m5_bars[0].close_price == pytest.approx(785.50)
     assert fx678_m5_bars[0].close_price == pytest.approx(785.50)
+
+
+def test_market_bar_collector_syncs_cross_market_and_macro_daily_with_pacing(tmp_path: Path) -> None:
+    """MarketBarCollector 启用跨市场日线同步后应增量采集 4 条汇通金价与 3 条宏观日线并按小时节流。"""
+    import httpx
+
+    from src.clients.external_bars import ExternalBarClient
+    from src.clients.macro_bars import MacroBarClient
+
+    csv_dir = tmp_path / "macro_csv"
+    csv_dir.mkdir()
+    (csv_dir / "usdcny.csv").write_text("date,close\n2026-12-01,7.25\n", encoding="utf-8")
+    (csv_dir / "dxy.csv").write_text("date,close\n2026-12-01,106.2\n", encoding="utf-8")
+    (csv_dir / "us10y.csv").write_text("date,close\n2026-12-01,4.20\n", encoding="utf-8")
+
+    fx678_calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api-q.fx678img.com":
+            fx678_calls.append(request.url.params.get("symbol", ""))
+            ts = int(datetime(2026, 12, 1, 0, 0, tzinfo=UTC).timestamp())
+            return httpx.Response(
+                200,
+                json={"t": [ts], "o": [610.0], "h": [615.0], "l": [608.0], "c": [612.5], "v": [100]},
+            )
+        return httpx.Response(503)
+
+    repo = MarketBarRepository(tmp_path / "collector_cross_market.sqlite3")
+    gateway = _make_gateway(authorized=False)
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        collector = MarketBarCollector(
+            gateway,  # type: ignore[arg-type]
+            repo,
+            enabled=True,
+            interval_seconds=60.0,
+            kline_products=("WG-XAUUSD",),
+            kline_intervals=("day",),
+            timesharing_intervals=("m1",),
+            external_bar_client=ExternalBarClient(http),
+            macro_bar_client=MacroBarClient(http, csv_dir=csv_dir),
+            sync_cross_market_daily=True,
+        )
+        first = asyncio.run(collector.collect_once(force=True))
+        calls_after_first = len(fx678_calls)
+        second = asyncio.run(collector.collect_once(force=False))
+
+    assert first.last_error is None
+    assert calls_after_first == 4
+    assert len(fx678_calls) == calls_after_first
+    assert second.kline_bars_saved == first.kline_bars_saved
+    for prod in ("WG-XAUUSD", "COMEX-GC", "SHFE-AU0", "SGE-Au(T+D)"):
+        bars = repo.query_klines(prod, "day", source="fx678_gold")
+        assert len(bars) == 1
+        assert bars[0].close_price == pytest.approx(612.5)
+    for prod in ("MACRO-USDCNY", "MACRO-DXY", "MACRO-US10Y"):
+        bars = repo.query_klines(prod, "day", source="macro_daily")
+        assert len(bars) == 1

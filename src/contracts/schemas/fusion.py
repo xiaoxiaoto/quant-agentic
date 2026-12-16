@@ -450,6 +450,10 @@ class FullPipelineExperimentRequest(BaseModel):
         default=False,
         description="是否启用宏观与跨品种联动防御因子（MACRO-DXY、MACRO-US10Y、WG-XAGUSD 金银比，严格 PIT 匹配）",
     )
+    include_cross_market_factors: bool = Field(
+        default=False,
+        description="是否启用 8 维跨市场基差与分数阶差分中短线因子（含基差/价格发现与 4 项 FFD 宏观期现锚）",
+    )
     extra_factor_names: list[str] = Field(
         default_factory=list,
         description="按盘型显式启用的 RSI 扩展因果因子名称列表（留空则不注入扩展因子）",
@@ -902,6 +906,10 @@ class FullPipelineSearchRequest(BaseModel):
     include_macro_cross_factors: bool = Field(
         default=False,
         description="是否启用宏观与跨品种联动防御因子（MACRO-DXY、MACRO-US10Y、WG-XAGUSD 金银比）",
+    )
+    include_cross_market_factors: bool = Field(
+        default=False,
+        description="是否启用 8 维跨市场基差与分数阶差分中短线因子（严格 PIT 匹配与陈旧度缺失容错）",
     )
     execution_mode: Literal["proxy_v0", "bank_quote_v1"] = Field(
         default="proxy_v0", description="日内执行回放模式：proxy_v0 代理价或 bank_quote_v1 银行双边报价"
