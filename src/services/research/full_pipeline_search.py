@@ -236,6 +236,7 @@ class FullPipelineSearchService:
             "session_mode": request.session_mode,
             "session_ablation": request.session_ablation,
             "include_basis_factors": request.include_basis_factors,
+            "include_cross_market_factors": request.include_cross_market_factors,
             "auto_promote": False,
         }
         mode_overrides = FullPipelineEvaluator.default_params_for_session_mode(
@@ -289,6 +290,7 @@ class FullPipelineSearchService:
             round(params.regime_drawdown_reentry_ratio, 4) if params.regime_drawdown_force_exit else 0.0,
             params.trend_ma_gate_days,
             params.include_macro_cross_factors,
+            params.include_cross_market_factors,
             round(params.trailing_stop_vol_mult, 6),
             round(params.take_profit_vol_mult, 6),
             (
@@ -360,6 +362,7 @@ class FullPipelineSearchService:
             session_mode=request.session_mode,
             session_ablation=request.session_ablation,
             include_basis_factors=request.include_basis_factors,
+            include_cross_market_factors=request.include_cross_market_factors,
             execution_mode=request.execution_mode,
             execution_delay_seconds=request.execution_delay_seconds,
             no_new_entry_before_close_minutes=request.no_new_entry_before_close_minutes,
@@ -421,6 +424,7 @@ class FullPipelineSearchService:
             "session_mode": request.session_mode.value if request.session_mode is not None else None,
             "session_ablation": request.session_ablation.value if request.session_ablation is not None else None,
             "include_basis_factors": bool(request.include_basis_factors),
+            "include_cross_market_factors": bool(request.include_cross_market_factors),
             "execution_time_policy": execution_time_policy,
             "enable_base_models": bool(request.enable_base_models),
             "require_interval_training_evidence": bool(request.require_interval_training_evidence),

@@ -338,6 +338,12 @@ class FusionPipelineSearchCommand:
             help="禁用境内外黄金基差因子（默认启用）",
         )
         parser.add_argument(
+            "--include-cross-market-factors",
+            action="store_true",
+            default=False,
+            help="启用 8 维跨市场基差与分数阶差分中短线因子（默认关闭）",
+        )
+        parser.add_argument(
             "--all-session-modes",
             action="store_true",
             default=False,
@@ -452,6 +458,7 @@ class FusionPipelineSearchCommand:
                 session_mode=SessionMode(args.session_mode) if args.session_mode else None,
                 session_ablation=SessionFactorAblation(args.session_ablation) if args.session_ablation else None,
                 include_basis_factors=not args.no_basis_factors,
+                include_cross_market_factors=bool(args.include_cross_market_factors),
                 execution_mode=args.execution_mode,
                 enable_base_models=bool(args.enable_base_models),
                 base_factor_group=args.base_factor_group,
