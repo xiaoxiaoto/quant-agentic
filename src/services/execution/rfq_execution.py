@@ -30,6 +30,9 @@ class RFQExecutionEngine:
         manual_delay_drift_rate: float = 0.0002,
         prog_delay_drift_rate: float = 0.00005,
         max_fill_grams: float | None = None,
+        last_look_threshold_pct: float = 0.0008,
+        last_look_penalty: float = 0.55,
+        vol_spread_widening_beta: float = 0.0,
     ) -> None:
         if max_fill_grams is not None and (not isfinite(max_fill_grams) or max_fill_grams <= 0):
             raise ValueError("单笔最大可成交克重必须为正且有限")
@@ -38,6 +41,9 @@ class RFQExecutionEngine:
         self._manual_drift = manual_delay_drift_rate
         self._prog_drift = prog_delay_drift_rate
         self._max_fill_grams = max_fill_grams
+        self._last_look_threshold_pct = max(0.0, float(last_look_threshold_pct))
+        self._last_look_penalty = max(0.0, min(1.0, float(last_look_penalty)))
+        self._vol_spread_widening_beta = max(0.0, float(vol_spread_widening_beta))
 
     def _now(self) -> datetime:
         return datetime.now(UTC)
@@ -51,8 +57,10 @@ class RFQExecutionEngine:
         quote: QuoteRaw,
         request: RFQRequest,
         spread_pct: float,
+        *,
+        external_ref_drift_pct: float | None = None,
     ) -> float:
-        """评估本次请求在当前市况下的接受成交概率。"""
+        """评估本次请求在当前市况与非对称最后审视（Last Look）机制下的接受成交概率。"""
         # 1. 基础成交率（程序化更高，人工稍低）
         base_prob = 0.98 if request.is_programmatic else 0.92
 
@@ -67,6 +75,14 @@ class RFQExecutionEngine:
         if spread_pct > 0.002:  # 点差大于 20bp
             base_prob -= 0.15
 
+        # 4. 非对称 Last-Look 逆向选择检查：若延迟窗口内国际金价朝有利于客户方向突破阈值，做市商触发拒单惩罚
+        if external_ref_drift_pct is not None and isfinite(external_ref_drift_pct):
+            favorable_for_taker = (
+                external_ref_drift_pct if request.direction == TradeDirection.BUY else -external_ref_drift_pct
+            )
+            if favorable_for_taker > self._last_look_threshold_pct:
+                base_prob -= self._last_look_penalty
+
         return max(min(base_prob, 1.0), 0.0)
 
     def _estimate_slippage(
@@ -74,11 +90,16 @@ class RFQExecutionEngine:
         base_price: float,
         is_programmatic: bool,
         latency_drift_pct: float = 0.0,
+        *,
+        spread_pct: float = 0.0,
+        realized_vol_ratio: float = 1.0,
     ) -> float:
-        """根据执行路径情景与执行延迟窗口波动率估计不利漂移与滑点偏差。"""
+        """根据执行路径、延迟漂移与波动率条件点差扩张估计不利滑点偏差。"""
         drift_rate = self._prog_drift if is_programmatic else self._manual_drift
         extra_drift = max(latency_drift_pct, 0.0) if isfinite(latency_drift_pct) else 0.0
-        slippage = base_price * (drift_rate + extra_drift)
+        vol_excess = max(0.0, realized_vol_ratio - 1.0) if isfinite(realized_vol_ratio) else 0.0
+        vol_spread_widen = 0.5 * spread_pct * self._vol_spread_widening_beta * vol_excess
+        slippage = base_price * (drift_rate + extra_drift + vol_spread_widen)
         return round(slippage, 4)
 
     def simulate_execution(
@@ -87,6 +108,8 @@ class RFQExecutionEngine:
         candidate_quotes: list[QuoteRaw],
         *,
         allow_prior_quote: bool = False,
+        external_ref_drift_pct: float | None = None,
+        realized_vol_ratio: float = 1.0,
     ) -> RFQFillResult:
         """在报价流中撮合执行 RFQ 请求。
 
@@ -130,8 +153,13 @@ class RFQExecutionEngine:
         spread = target_quote.ask_price - target_quote.bid_price
         spread_pct = spread / mid if mid > 0 else 0.0
 
-        # 2. 评估成交概率
-        fill_prob = self._compute_fill_probability(target_quote, request, spread_pct)
+        # 2. 评估成交概率（含非对称 Last-Look 逆向选择检查）
+        fill_prob = self._compute_fill_probability(
+            target_quote,
+            request,
+            spread_pct,
+            external_ref_drift_pct=external_ref_drift_pct,
+        )
         if fill_prob < 0.5:
             return RFQFillResult(
                 fill_id=fill_id,
@@ -142,7 +170,13 @@ class RFQExecutionEngine:
 
         # 3. 计算实际成交价（客户买入看 ask_price，客户卖出看 bid_price）
         base_price = target_quote.ask_price if request.direction == TradeDirection.BUY else target_quote.bid_price
-        slippage = self._estimate_slippage(base_price, request.is_programmatic, request.latency_drift_pct)
+        slippage = self._estimate_slippage(
+            base_price,
+            request.is_programmatic,
+            request.latency_drift_pct,
+            spread_pct=spread_pct,
+            realized_vol_ratio=realized_vol_ratio,
+        )
 
         if request.direction == TradeDirection.BUY:
             final_price = base_price + slippage

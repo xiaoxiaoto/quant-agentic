@@ -22,6 +22,7 @@ from src.agents.timesfm import TimesFMAgent
 from src.agents.timesfm_multifactor import TimesFMMultiFactorAgent
 from src.clients.external_bars import ExternalBarClient
 from src.clients.fx_rate import FXRateClient
+from src.clients.http_pool import SafeAsyncHTTPClientFactory
 from src.commons.logging import LogManager
 from src.configs.settings import Settings
 from src.contracts.domains.decision import RiskBudget
@@ -170,7 +171,7 @@ class RuntimeDependencies:
             if settings.news_enabled
             else None
         )
-        self.jd_http = httpx.AsyncClient(
+        self.jd_http = SafeAsyncHTTPClientFactory.create(
             timeout=settings.jd_timeout_seconds,
             limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
         )

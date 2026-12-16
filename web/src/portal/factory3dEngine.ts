@@ -1,6 +1,30 @@
-/** 五段式量化研究三维智能工厂 WebGL PBR 渲染引擎（无外部依赖，支持完整清理）。 */
+/** 五段式量化研究三维智能工厂 WebGL PBR 渲染引擎（与全球黄金市场三维地球共享 webglPbrEngine 渲染管线）。 */
 
 import type { ResearchSceneKey } from "./portalData";
+import {
+  attachOrbitPointerControls,
+  bindPbrMesh,
+  buildBeveledBoxMesh,
+  buildBeveledCylinderMesh,
+  buildDishMesh,
+  buildGoldBarMesh,
+  clamp,
+  createSharedPbrPipeline,
+  disposeSharedPbrPipeline,
+  drawPbrMesh,
+  lerp,
+  mat4LookAt,
+  mat4Mul,
+  mat4Perspective,
+  mat4Pipe,
+  mat4TRS,
+  projectWorldToScreen,
+  uploadPbrMesh,
+  type GpuMesh,
+  type PbrMaterialSpec,
+  type SharedPbrPipeline,
+  type Vec3,
+} from "./webglPbrEngine";
 
 export type PitCutoff = "before" | "after";
 
@@ -12,8 +36,6 @@ export interface Factory3DController {
   dispose: () => void;
 }
 
-type Vec3 = [number, number, number];
-
 interface CameraPreset {
   yaw: number;
   pitch: number;
@@ -22,45 +44,14 @@ interface CameraPreset {
   panY: number;
 }
 
-interface MeshGeometry {
-  pos: Float32Array;
-  norm: Float32Array;
-  idx: Uint16Array;
-}
-
-interface GpuMesh {
-  vb: WebGLBuffer | null;
-  nb: WebGLBuffer | null;
-  ib: WebGLBuffer | null;
-  count: number;
-}
-
-interface PbrPipeline {
-  prog: WebGLProgram;
+interface FactoryPbrResources extends SharedPbrPipeline {
   box: GpuMesh;
   cyl: GpuMesh;
   ingot: GpuMesh;
   dish: GpuMesh;
-  aPos: number;
-  aNorm: number;
-  uModel: WebGLUniformLocation | null;
-  uVP: WebGLUniformLocation | null;
-  uCamPos: WebGLUniformLocation | null;
-  uAlbedo: WebGLUniformLocation | null;
-  uMetallic: WebGLUniformLocation | null;
-  uRoughness: WebGLUniformLocation | null;
-  uEmissive: WebGLUniformLocation | null;
-  uWarmLightPos: WebGLUniformLocation | null;
-  uWarmLightColor: WebGLUniformLocation | null;
-  uIsFloor: WebGLUniformLocation | null;
 }
 
-interface MaterialSpec {
-  a: Vec3;
-  m: number;
-  r: number;
-  e?: Vec3;
-}
+type MaterialSpec = PbrMaterialSpec;
 
 interface AuditState {
   scene: ResearchSceneKey;
@@ -156,13 +147,6 @@ export function mountFactory3D(
     rafId: 0,
   };
 
-  function clamp(v: number, min: number, max: number): number {
-    return Math.max(min, Math.min(max, v));
-  }
-  function lerp(a: number, b: number, t: number): number {
-    return a + (b - a) * t;
-  }
-
   function resizeAuditCanvas(): void {
     const rect = auditCanvas.getBoundingClientRect();
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -176,427 +160,20 @@ export function mountFactory3D(
     }
   }
 
-  // WebGL PBR 相机与实例变换所需的轻量 4x4 矩阵运算
-  function mat4Mul(a: Float32Array, b: Float32Array): Float32Array {
-    const o = new Float32Array(16);
-    for (let c = 0; c < 4; c++) {
-      for (let r = 0; r < 4; r++) {
-        o[c * 4 + r] =
-          a[0 * 4 + r] * b[c * 4 + 0] +
-          a[1 * 4 + r] * b[c * 4 + 1] +
-          a[2 * 4 + r] * b[c * 4 + 2] +
-          a[3 * 4 + r] * b[c * 4 + 3];
-      }
-    }
-    return o;
-  }
-  function mat4Perspective(fovRad: number, aspect: number, near: number, far: number): Float32Array {
-    const f = 1 / Math.tan(fovRad / 2);
-    const nf = 1 / (near - far);
-    return new Float32Array([
-      f / aspect, 0, 0, 0,
-      0, f, 0, 0,
-      0, 0, (far + near) * nf, -1,
-      0, 0, 2 * far * near * nf, 0,
-    ]);
-  }
-  function mat4LookAt(eye: Vec3, target: Vec3, up: Vec3): Float32Array {
-    let zx = eye[0] - target[0], zy = eye[1] - target[1], zz = eye[2] - target[2];
-    const zl = Math.hypot(zx, zy, zz) || 1;
-    zx /= zl; zy /= zl; zz /= zl;
-    let xx = up[1] * zz - up[2] * zy;
-    let xy = up[2] * zx - up[0] * zz;
-    let xz = up[0] * zy - up[1] * zx;
-    const xl = Math.hypot(xx, xy, xz) || 1;
-    xx /= xl; xy /= xl; xz /= xl;
-    const yx = zy * xz - zz * xy;
-    const yy = zz * xx - zx * xz;
-    const yz = zx * xy - zy * xx;
-    return new Float32Array([
-      xx, yx, zx, 0,
-      xy, yy, zy, 0,
-      xz, yz, zz, 0,
-      -(xx * eye[0] + xy * eye[1] + xz * eye[2]),
-      -(yx * eye[0] + yy * eye[1] + yz * eye[2]),
-      -(zx * eye[0] + zy * eye[1] + zz * eye[2]),
-      1,
-    ]);
-  }
-  function mat4TRS(
-    tx: number,
-    ty: number,
-    tz: number,
-    sx: number,
-    sy: number,
-    sz: number,
-    rotX = 0,
-    rotZ = 0
-  ): Float32Array {
-    const cx = Math.cos(rotX), sxr = Math.sin(rotX);
-    const cz = Math.cos(rotZ), szr = Math.sin(rotZ);
-    // 先计算旋转矩阵 R = Rz * Rx，再叠加缩放与平移
-    const m00 = cz * sx, m01 = szr * sx, m02 = 0;
-    const m10 = (-szr * cx) * sy, m11 = (cz * cx) * sy, m12 = sxr * sy;
-    const m20 = (szr * sxr) * sz, m21 = (-cz * sxr) * sz, m22 = cx * sz;
-    return new Float32Array([
-      m00, m01, m02, 0,
-      m10, m11, m12, 0,
-      m20, m21, m22, 0,
-      tx, ty, tz, 1,
-    ]);
-  }
-  function mat4Pipe(p1: Vec3, p2: Vec3, radius: number): Float32Array {
-    const dx = p2[0] - p1[0], dy = p2[1] - p1[1], dz = p2[2] - p1[2];
-    const len = Math.hypot(dx, dy, dz) || 0.0001;
-    const uy: Vec3 = [dx / len, dy / len, dz / len];
-    const ref: Vec3 = Math.abs(uy[1]) < 0.92 ? [0, 1, 0] : [1, 0, 0];
-    let ux: Vec3 = [
-      uy[1] * ref[2] - uy[2] * ref[1],
-      uy[2] * ref[0] - uy[0] * ref[2],
-      uy[0] * ref[1] - uy[1] * ref[0],
-    ];
-    const uxl = Math.hypot(ux[0], ux[1], ux[2]) || 1;
-    ux = [ux[0] / uxl, ux[1] / uxl, ux[2] / uxl];
-    const uz: Vec3 = [
-      ux[1] * uy[2] - ux[2] * uy[1],
-      ux[2] * uy[0] - ux[0] * uy[2],
-      ux[0] * uy[1] - ux[1] * uy[0],
-    ];
-    const d = radius * 2;
-    const mx = (p1[0] + p2[0]) * 0.5, my = (p1[1] + p2[1]) * 0.5, mz = (p1[2] + p2[2]) * 0.5;
-    return new Float32Array([
-      ux[0] * d, ux[1] * d, ux[2] * d, 0,
-      uy[0] * len, uy[1] * len, uy[2] * len, 0,
-      uz[0] * d, uz[1] * d, uz[2] * d, 0,
-      mx, my, mz, 1,
-    ]);
-  }
-  function projectWorldToScreen(
-    pt: Vec3,
-    vp: Float32Array,
-    width: number,
-    height: number
-  ): { x: number; y: number } {
-    const x = pt[0], y = pt[1], z = pt[2];
-    const cx = vp[0] * x + vp[4] * y + vp[8] * z + vp[12];
-    const cy = vp[1] * x + vp[5] * y + vp[9] * z + vp[13];
-    const cw = vp[3] * x + vp[7] * y + vp[11] * z + vp[15];
-    const invW = cw > 0.001 ? 1 / cw : 1;
-    return {
-      x: (cx * invW * 0.5 + 0.5) * width,
-      y: (0.5 - cy * invW * 0.5) * height,
-    };
-  }
-
-  // 程序化三维雕塑网格（倒角圆润金属块与精加工圆柱体）
-  function buildBeveledBoxMesh(): MeshGeometry {
-    const p: number[] = [], n: number[] = [], idx: number[] = [];
-    // 通过球面网格映射生成类超椭球倒角方块，使弧面倒角呈现细腻的机加工金属高光
-    const pow = 0.24; // 方圆倒角紧致度（越小倒角越锐利）
-    function spow(v: number, e: number): number {
-      return Math.sign(v) * Math.pow(Math.abs(v), e);
-    }
-    const rings = 18, slices = 28;
-    for (let i = 0; i <= rings; i++) {
-      const v = (i / rings) * Math.PI - Math.PI / 2;
-      const cv = Math.cos(v), sv = Math.sin(v);
-      for (let j = 0; j <= slices; j++) {
-        const u = (j / slices) * Math.PI * 2;
-        const cu = Math.cos(u), su = Math.sin(u);
-        const x = 0.5 * spow(cv, pow) * spow(cu, pow);
-        const y = 0.5 * spow(sv, pow);
-        const z = 0.5 * spow(cv, pow) * spow(su, pow);
-        // 超椭球解析平滑法线
-        const nx = spow(cv, 2 - pow) * spow(cu, 2 - pow);
-        const ny = spow(sv, 2 - pow);
-        const nz = spow(cv, 2 - pow) * spow(su, 2 - pow);
-        const nl = Math.hypot(nx, ny, nz) || 1;
-        p.push(x, y, z);
-        n.push(nx / nl, ny / nl, nz / nl);
-      }
-    }
-    const stride = slices + 1;
-    for (let i = 0; i < rings; i++) {
-      for (let j = 0; j < slices; j++) {
-        const a = i * stride + j;
-        const b1 = a + 1;
-        const c = a + stride;
-        const d = c + 1;
-        idx.push(a, c, b1, b1, c, d);
-      }
-    }
-    return { pos: new Float32Array(p), norm: new Float32Array(n), idx: new Uint16Array(idx) };
-  }
-
-  function buildBeveledCylinderMesh(segs?: number): MeshGeometry {
-    const S = segs || 32;
-    const p: number[] = [], n: number[] = [], idx: number[] = [];
-    // 带上下倒角的精加工圆柱截面轮廓环（y、半径、法线 y 分量、法线径向分量）
-    const profile: [number, number, number, number][] = [
-      [-0.5, 0.0, -1, 0],
-      [-0.5, 0.43, -1, 0],
-      [-0.45, 0.5, -0.5, 0.86],
-      [0.43, 0.5, 0, 1],
-      [0.48, 0.46, 0.6, 0.8],
-      [0.5, 0.41, 1, 0],
-      [0.5, 0.0, 1, 0],
-    ];
-    for (let r = 0; r < profile.length; r++) {
-      const [y, rad, ny, nr] = profile[r];
-      for (let s = 0; s <= S; s++) {
-        const a = (s / S) * Math.PI * 2;
-        const ca = Math.cos(a), sa = Math.sin(a);
-        p.push(ca * rad, y, sa * rad);
-        const nl = Math.hypot(ca * nr, ny, sa * nr) || 1;
-        n.push((ca * nr) / nl, ny / nl, (sa * nr) / nl);
-      }
-    }
-    const stride = S + 1;
-    for (let r = 0; r < profile.length - 1; r++) {
-      for (let s = 0; s < S; s++) {
-        const a = r * stride + s;
-        const b = a + 1;
-        const c = a + stride;
-        const d = c + 1;
-        idx.push(a, b, c, b, d, c);
-      }
-    }
-    return { pos: new Float32Array(p), norm: new Float32Array(n), idx: new Uint16Array(idx) };
-  }
-
-  function buildGoldBarMesh(): MeshGeometry {
-    // 梯形倒角浇铸金条网格（宽底座、斜侧壁、平顶倒角）
-    const p: number[] = [], n: number[] = [], idx: number[] = [];
-    const rings = [
-      { y: -0.5, sx: 0.50, sz: 0.50, ny: -1.0, nr: 0.0 },
-      { y: -0.46, sx: 0.50, sz: 0.50, ny: -0.35, nr: 0.93 },
-      { y: 0.40, sx: 0.36, sz: 0.32, ny: 0.28, nr: 0.96 },
-      { y: 0.50, sx: 0.31, sz: 0.27, ny: 0.85, nr: 0.52 },
-      { y: 0.50, sx: 0.0, sz: 0.0, ny: 1.0, nr: 0.0 },
-    ];
-    const S = 24;
-    function spow(v: number, e: number): number {
-      return Math.sign(v) * Math.pow(Math.abs(v), e);
-    }
-    for (let r = 0; r < rings.length; r++) {
-      const { y, sx, sz, ny, nr } = rings[r];
-      for (let s = 0; s <= S; s++) {
-        const a = (s / S) * Math.PI * 2;
-        const ca = spow(Math.cos(a), 0.32), sa = spow(Math.sin(a), 0.32);
-        p.push(ca * sx, y, sa * sz);
-        const nx = Math.cos(a) * nr, nz = Math.sin(a) * nr;
-        const nl = Math.hypot(nx, ny, nz) || 1;
-        n.push(nx / nl, ny / nl, nz / nl);
-      }
-    }
-    const stride = S + 1;
-    for (let r = 0; r < rings.length - 1; r++) {
-      for (let s = 0; s < S; s++) {
-        const a = r * stride + s, b = a + 1, c = a + stride, d = c + 1;
-        idx.push(a, b, c, b, d, c);
-      }
-    }
-    return { pos: new Float32Array(p), norm: new Float32Array(n), idx: new Uint16Array(idx) };
-  }
-
-  function buildDishMesh(): MeshGeometry {
-    // 抛物面卫星接收天线网格（凹面反射盘与凸面背壳）
-    const p: number[] = [], n: number[] = [], idx: number[] = [];
-    const S = 28;
-    const rings: [number, number, number, number][] = [
-      [0.0, -0.18, 0, 1],
-      [0.18, -0.14, 0.25, 0.96],
-      [0.36, -0.02, 0.52, 0.85],
-      [0.50, 0.16, 0.72, 0.69],
-      [0.50, 0.21, 0.95, 0.3],
-      [0.36, 0.04, 0.5, -0.86],
-      [0.18, -0.08, 0.25, -0.96],
-      [0.0, -0.12, 0, -1],
-    ];
-    for (let r = 0; r < rings.length; r++) {
-      const [rad, y, nr, ny] = rings[r];
-      for (let s = 0; s <= S; s++) {
-        const a = (s / S) * Math.PI * 2;
-        const ca = Math.cos(a), sa = Math.sin(a);
-        p.push(ca * rad, y, sa * rad);
-        const nl = Math.hypot(ca * nr, ny, sa * nr) || 1;
-        n.push((ca * nr) / nl, ny / nl, (sa * nr) / nl);
-      }
-    }
-    const stride = S + 1;
-    for (let r = 0; r < rings.length - 1; r++) {
-      for (let s = 0; s < S; s++) {
-        const a = r * stride + s, b = a + 1, c = a + stride, d = c + 1;
-        idx.push(a, c, b, b, c, d);
-      }
-    }
-    return { pos: new Float32Array(p), norm: new Float32Array(n), idx: new Uint16Array(idx) };
-  }
-
-  // 初始化 WebGL PBR 渲染管线（影棚柔光箱环境贴图 + 暖琥珀边缘补光 + GGX 镜面高光）
-  let pbr: PbrPipeline | null = null;
-  if (gl) {
-    const glCtx = gl;
-    const vsSrc = `
-      attribute vec3 aPos;
-      attribute vec3 aNorm;
-      uniform mat4 uModel;
-      uniform mat4 uVP;
-      varying vec3 vWorldPos;
-      varying vec3 vWorldNorm;
-      void main() {
-        vec4 wp = uModel * vec4(aPos, 1.0);
-        vWorldPos = wp.xyz;
-        // 针对非均匀缩放校正法线矩阵（左上 3x3 逆转置）
-        vec3 n0 = (uModel * vec4(aNorm, 0.0)).xyz;
-        vec3 col0 = uModel[0].xyz;
-        vec3 col1 = uModel[1].xyz;
-        vec3 col2 = uModel[2].xyz;
-        vec3 invScale2 = vec3(1.0 / max(dot(col0, col0), 0.0001), 1.0 / max(dot(col1, col1), 0.0001), 1.0 / max(dot(col2, col2), 0.0001));
-        vec3 nCorr = mat3(col0 * invScale2.x, col1 * invScale2.y, col2 * invScale2.z) * aNorm;
-        vWorldNorm = normalize(nCorr);
-        gl_Position = uVP * wp;
-      }
-    `;
-    const fsSrc = `
-      precision highp float;
-      varying vec3 vWorldPos;
-      varying vec3 vWorldNorm;
-      uniform vec3 uCamPos;
-      uniform vec3 uAlbedo;
-      uniform float uMetallic;
-      uniform float uRoughness;
-      uniform vec3 uEmissive;
-      uniform vec3 uWarmLightPos;
-      uniform vec3 uWarmLightColor;
-      uniform float uIsFloor;
-
-      // 程序化影棚柔光箱环境光照（高对比银铬反射与黑曜石地平线）
-      vec3 sampleStudioEnv(vec3 dir, float rough) {
-        float y = clamp(dir.y, -1.0, 1.0);
-        // 基础影棚渐变：底部深黑曜石、中景冷钢地平线、顶部银冰柔光顶
-        vec3 env = mix(vec3(0.015, 0.03, 0.045), vec3(0.11, 0.16, 0.21), smoothstep(-0.25, 0.35, y));
-        env = mix(env, vec3(0.78, 0.87, 0.94), smoothstep(0.42, 0.88, y));
-        // 顶部矩形柔光条带，形成锐利的液态金属高光
-        float sb1 = smoothstep(0.55 - rough * 0.25, 0.92, dot(dir, normalize(vec3(-0.35, 0.88, 0.32))));
-        float sb2 = smoothstep(0.62 - rough * 0.22, 0.95, dot(dir, normalize(vec3(0.55, 0.72, -0.42))));
-        env += vec3(0.95, 0.98, 1.0) * sb1 * (1.25 - rough * 0.6);
-        env += vec3(0.32, 0.64, 0.78) * sb2 * (0.65 - rough * 0.3);
-        // 地平线附近暗反射带，增强阳极氧化金属层次对比
-        float band = exp(-pow((y - 0.04) * 7.5, 2.0));
-        env *= (1.0 - band * 0.58 * (1.0 - rough));
-        return env;
-      }
-
-      float ggx(float ndh, float rough) {
-        float a = rough * rough;
-        float a2 = a * a;
-        float d = ndh * ndh * (a2 - 1.0) + 1.0;
-        return a2 / max(3.14159 * d * d, 0.0005);
-      }
-
-      void main() {
-        vec3 N = normalize(vWorldNorm);
-        vec3 V = normalize(uCamPos - vWorldPos);
-        float ndv = max(dot(N, V), 0.001);
-        vec3 R = reflect(-V, N);
-
-        vec3 F0 = mix(vec3(0.04), uAlbedo, uMetallic);
-        vec3 F = F0 + (1.0 - F0) * pow(1.0 - ndv, 4.5);
-
-        // 1. 影棚环境光反射与拉丝金属光泽
-        vec3 envSpec = sampleStudioEnv(R, uRoughness);
-        vec3 envDiff = sampleStudioEnv(N, 0.85) * uAlbedo * (1.0 - uMetallic);
-
-        // 2. 顶部冷银主平行光
-        vec3 L1 = normalize(vec3(-0.38, 0.86, 0.36));
-        vec3 H1 = normalize(L1 + V);
-        float ndl1 = max(dot(N, L1), 0.0);
-        float spec1 = ggx(max(dot(N, H1), 0.0), max(uRoughness, 0.08));
-        vec3 keyLight = (envDiff * 0.25 + F * spec1 * 0.42) * ndl1 * vec3(0.92, 0.97, 1.0);
-
-        // 3. 暖熔琥珀/金色边缘点光源（工位高亮焦散泛光）
-        vec3 toWarm = uWarmLightPos - vWorldPos;
-        float dist = length(toWarm);
-        vec3 L2 = toWarm / max(dist, 0.001);
-        vec3 H2 = normalize(L2 + V);
-        float ndl2 = max(dot(N, L2), 0.0);
-        float atten = 1.0 / (1.0 + 0.34 * dist + 0.28 * dist * dist);
-        float spec2 = ggx(max(dot(N, H2), 0.0), max(uRoughness * 0.9, 0.09));
-        vec3 warmBounce = (uAlbedo * (1.0 - uMetallic) * 0.45 + F * spec2 * 1.15 + uAlbedo * uMetallic * 0.38) * ndl2 * atten * uWarmLightColor * 3.1;
-
-        // 基于高度的轻量环境光遮蔽（强化底部接缝阴影）
-        float ao = clamp(smoothstep(-0.98, 0.25, vWorldPos.y) * 0.72 + 0.28, 0.22, 1.0);
-
-        vec3 color = (envDiff * 0.42 + envSpec * F * (0.95 - uRoughness * 0.45) + keyLight) * ao + warmBounce + uEmissive;
-
-        if (uIsFloor > 0.5) {
-          // 抛光深钛影棚地面：径向暗角与传送带下方柔和遮蔽
-          float r = length(vWorldPos.xz * vec2(0.24, 0.44));
-          float vig = smoothstep(1.25, 0.15, r);
-          float beltAO = 1.0 - 0.62 * exp(-pow(vWorldPos.z * 1.65, 2.0)) * smoothstep(3.4, 2.5, abs(vWorldPos.x));
-          color = color * beltAO * vig;
-          float alpha = clamp(vig * 0.88, 0.0, 0.88);
-          // 类 ACES 电影感色调映射
-          color = (color * (2.51 * color + 0.03)) / (color * (2.43 * color + 0.59) + 0.14);
-          color = pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2));
-          gl_FragColor = vec4(color, alpha);
-          return;
-        }
-
-        // ACES 色调映射与伽马校正，呈现饱满金属质感
-        color = (color * (2.51 * color + 0.03)) / (color * (2.43 * color + 0.59) + 0.14);
-        color = pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2));
-        gl_FragColor = vec4(color, 1.0);
-      }
-    `;
-    function compile(type: number, src: string): WebGLShader {
-      const s = glCtx.createShader(type);
-      if (!s) throw new Error("无法创建 WebGL 着色器");
-      glCtx.shaderSource(s, src);
-      glCtx.compileShader(s);
-      if (!glCtx.getShaderParameter(s, glCtx.COMPILE_STATUS)) {
-        throw new Error(glCtx.getShaderInfoLog(s) || "着色器编译失败");
-      }
-      return s;
-    }
-    const prog = glCtx.createProgram();
-    if (!prog) throw new Error("无法创建 WebGL 着色器程序");
-    glCtx.attachShader(prog, compile(glCtx.VERTEX_SHADER, vsSrc));
-    glCtx.attachShader(prog, compile(glCtx.FRAGMENT_SHADER, fsSrc));
-    glCtx.linkProgram(prog);
-    function uploadMesh(m: MeshGeometry): GpuMesh {
-      const vb = glCtx.createBuffer();
-      glCtx.bindBuffer(glCtx.ARRAY_BUFFER, vb);
-      glCtx.bufferData(glCtx.ARRAY_BUFFER, m.pos, glCtx.STATIC_DRAW);
-      const nb = glCtx.createBuffer();
-      glCtx.bindBuffer(glCtx.ARRAY_BUFFER, nb);
-      glCtx.bufferData(glCtx.ARRAY_BUFFER, m.norm, glCtx.STATIC_DRAW);
-      const ib = glCtx.createBuffer();
-      glCtx.bindBuffer(glCtx.ELEMENT_ARRAY_BUFFER, ib);
-      glCtx.bufferData(glCtx.ELEMENT_ARRAY_BUFFER, m.idx, glCtx.STATIC_DRAW);
-      return { vb, nb, ib, count: m.idx.length };
-    }
+  // 初始化共享 WebGL PBR 渲染管线（与全球黄金市场地球共享同一套着色器与网格上传机制）
+  let pbr: FactoryPbrResources | null = null;
+  function initFactoryGpu(): void {
+    if (!gl) return;
+    const shared = createSharedPbrPipeline(gl);
     pbr = {
-      prog,
-      box: uploadMesh(buildBeveledBoxMesh()),
-      cyl: uploadMesh(buildBeveledCylinderMesh(32)),
-      ingot: uploadMesh(buildGoldBarMesh()),
-      dish: uploadMesh(buildDishMesh()),
-      aPos: glCtx.getAttribLocation(prog, "aPos"),
-      aNorm: glCtx.getAttribLocation(prog, "aNorm"),
-      uModel: glCtx.getUniformLocation(prog, "uModel"),
-      uVP: glCtx.getUniformLocation(prog, "uVP"),
-      uCamPos: glCtx.getUniformLocation(prog, "uCamPos"),
-      uAlbedo: glCtx.getUniformLocation(prog, "uAlbedo"),
-      uMetallic: glCtx.getUniformLocation(prog, "uMetallic"),
-      uRoughness: glCtx.getUniformLocation(prog, "uRoughness"),
-      uEmissive: glCtx.getUniformLocation(prog, "uEmissive"),
-      uWarmLightPos: glCtx.getUniformLocation(prog, "uWarmLightPos"),
-      uWarmLightColor: glCtx.getUniformLocation(prog, "uWarmLightColor"),
-      uIsFloor: glCtx.getUniformLocation(prog, "uIsFloor"),
+      ...shared,
+      box: uploadPbrMesh(gl, shared, buildBeveledBoxMesh()),
+      cyl: uploadPbrMesh(gl, shared, buildBeveledCylinderMesh(32)),
+      ingot: uploadPbrMesh(gl, shared, buildGoldBarMesh()),
+      dish: uploadPbrMesh(gl, shared, buildDishMesh()),
     };
   }
+  initFactoryGpu();
 
   function samplePolyline(pts: Vec3[], t: number): Vec3 {
     const segs = pts.length - 1;
@@ -694,21 +271,9 @@ export function mountFactory3D(
     function drawMeshMat(mesh: GpuMesh, modelMat: Float32Array, mat: MaterialSpec, isFloor = false): void {
       if (boundMesh !== mesh) {
         boundMesh = mesh;
-        glCtx.bindBuffer(glCtx.ARRAY_BUFFER, mesh.vb);
-        glCtx.enableVertexAttribArray(pipeline.aPos);
-        glCtx.vertexAttribPointer(pipeline.aPos, 3, glCtx.FLOAT, false, 0, 0);
-        glCtx.bindBuffer(glCtx.ARRAY_BUFFER, mesh.nb);
-        glCtx.enableVertexAttribArray(pipeline.aNorm);
-        glCtx.vertexAttribPointer(pipeline.aNorm, 3, glCtx.FLOAT, false, 0, 0);
-        glCtx.bindBuffer(glCtx.ELEMENT_ARRAY_BUFFER, mesh.ib);
+        bindPbrMesh(glCtx, pipeline, mesh);
       }
-      glCtx.uniformMatrix4fv(pipeline.uModel, false, modelMat);
-      glCtx.uniform3fv(pipeline.uAlbedo, mat.a);
-      glCtx.uniform1f(pipeline.uMetallic, mat.m);
-      glCtx.uniform1f(pipeline.uRoughness, mat.r);
-      glCtx.uniform3fv(pipeline.uEmissive, mat.e || [0, 0, 0]);
-      glCtx.uniform1f(pipeline.uIsFloor, isFloor ? 1.0 : 0.0);
-      glCtx.drawElements(glCtx.TRIANGLES, mesh.count, glCtx.UNSIGNED_SHORT, 0);
+      drawPbrMesh(glCtx, pipeline, mesh, modelMat, { ...mat, isFloor });
     }
     function drawMesh(
       mesh: GpuMesh,
@@ -1383,37 +948,25 @@ export function mountFactory3D(
     }
   }
 
-  let dragPointerId: number | null = null;
-  let dragLastX = 0;
-  let dragLastY = 0;
-
-  const onPointerDown = (e: PointerEvent): void => {
-    dragPointerId = e.pointerId;
-    dragLastX = e.clientX;
-    dragLastY = e.clientY;
-    auditCanvas.setPointerCapture(e.pointerId);
-    auditCanvas.setAttribute("data-dragging", "");
-  };
-  const onPointerMove = (e: PointerEvent): void => {
-    if (dragPointerId !== e.pointerId) return;
-    const dx = e.clientX - dragLastX;
-    const dy = e.clientY - dragLastY;
-    dragLastX = e.clientX;
-    dragLastY = e.clientY;
+  const detachOrbit = attachOrbitPointerControls(auditCanvas, (dx, dy) => {
     auditState.userYawOffset += dx * 0.0085;
     auditState.userPitchOffset = clamp(auditState.userPitchOffset + dy * 0.0055, -0.35, 0.45);
     renderAuditModel(performance.now());
-  };
-  const onPointerUp = (e: PointerEvent): void => {
-    if (dragPointerId !== e.pointerId) return;
-    dragPointerId = null;
-    auditCanvas.removeAttribute("data-dragging");
-  };
+  });
+
   const onResize = (): void => renderAuditModel(performance.now());
   const onMotionChange = (): void => {
     if (reduceMotionQuery.matches) {
       stopAuditLoop();
       renderAuditModel(performance.now());
+    } else if (auditState.visible) {
+      startAuditLoop();
+    }
+  };
+
+  const onVisibilityChange = (): void => {
+    if (document.hidden) {
+      stopAuditLoop();
     } else if (auditState.visible) {
       startAuditLoop();
     }
@@ -1426,17 +979,17 @@ export function mountFactory3D(
   };
   const onContextRestored = (): void => {
     auditCanvas.removeAttribute("data-webgl-lost");
+    initFactoryGpu();
     if (auditState.visible) startAuditLoop();
     renderAuditModel(performance.now());
   };
 
-  auditCanvas.addEventListener("pointerdown", onPointerDown);
-  auditCanvas.addEventListener("pointermove", onPointerMove);
-  auditCanvas.addEventListener("pointerup", onPointerUp);
-  auditCanvas.addEventListener("pointercancel", onPointerUp);
   auditCanvas.addEventListener("webglcontextlost", onContextLost);
   auditCanvas.addEventListener("webglcontextrestored", onContextRestored);
   window.addEventListener("resize", onResize);
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onVisibilityChange);
+  }
   reduceMotionQuery.addEventListener("change", onMotionChange);
 
   let labObserver: IntersectionObserver | null = null;
@@ -1493,15 +1046,17 @@ export function mountFactory3D(
     },
     dispose(): void {
       stopAuditLoop();
+      detachOrbit();
       if (labObserver) labObserver.disconnect();
-      auditCanvas.removeEventListener("pointerdown", onPointerDown);
-      auditCanvas.removeEventListener("pointermove", onPointerMove);
-      auditCanvas.removeEventListener("pointerup", onPointerUp);
-      auditCanvas.removeEventListener("pointercancel", onPointerUp);
       auditCanvas.removeEventListener("webglcontextlost", onContextLost);
       auditCanvas.removeEventListener("webglcontextrestored", onContextRestored);
       window.removeEventListener("resize", onResize);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
       reduceMotionQuery.removeEventListener("change", onMotionChange);
+      disposeSharedPbrPipeline(gl, pbr);
+      pbr = null;
     },
   };
 }

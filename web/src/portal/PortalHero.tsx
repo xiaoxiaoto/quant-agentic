@@ -1,8 +1,10 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api/client";
 import type { KLineBar, KLineInterval, LiveQuoteStatus } from "../api/types";
+import { mountGlobe3D, type Globe3DController } from "./globe3dEngine";
 import type { HeroMarketKey, HoloTimeframe } from "./portalData";
 import { formatBjtDateTime, formatBjtMonthDayTime, formatBjtTime } from "./portalTime";
+import type { Vec3 } from "./webglPbrEngine";
 
 interface PortalHeroProps {
   quoteStatuses: LiveQuoteStatus[];
@@ -19,7 +21,11 @@ interface OhlcBar {
   vwap: number;
 }
 
-const DIAL_CIRCUMFERENCE = 2 * Math.PI * 44;
+const SAT_SPRITE_SRC: Record<HeroMarketKey, string> = {
+  london: "/sat-london.webp",
+  shanghai: "/sat-shanghai.webp",
+  bank: "/sat-bank.webp",
+};
 
 const TF_TO_INTERVAL: Record<HoloTimeframe, KLineInterval> = {
   "1m": "m1",
@@ -41,6 +47,7 @@ const HOLO_META: Record<
     fill: string;
     lat: number;
     lon: number;
+    lonOffset: number;
   }
 > = {
   london: {
@@ -54,6 +61,7 @@ const HOLO_META: Record<
     fill: "rgba(140,231,242,0.18)",
     lat: 51.5,
     lon: -0.1,
+    lonOffset: 16,
   },
   shanghai: {
     name: "上金所黄金",
@@ -66,6 +74,7 @@ const HOLO_META: Record<
     fill: "rgba(240,190,116,0.18)",
     lat: 31.2,
     lon: 121.5,
+    lonOffset: -14,
   },
   bank: {
     name: "民生积存金",
@@ -78,6 +87,7 @@ const HOLO_META: Record<
     fill: "rgba(180,185,255,0.18)",
     lat: 39.9,
     lon: 116.4,
+    lonOffset: -14,
   },
 };
 
@@ -111,29 +121,11 @@ function mapBarsToOhlc(bars: KLineBar[], tf: HoloTimeframe): OhlcBar[] {
   });
 }
 
-function latLonToVec3(latDeg: number, lonDeg: number): [number, number, number] {
-  const lat = (latDeg * Math.PI) / 180;
-  const lon = (lonDeg * Math.PI) / 180;
-  return [Math.cos(lat) * Math.sin(lon), Math.sin(lat), Math.cos(lat) * Math.cos(lon)];
-}
-
-function projectCity(
-  latDeg: number,
-  lonDeg: number,
-  rotLonRad: number,
-  rotLatRad: number
-): { x: number; y: number; visible: boolean; depth: number } {
-  const [vx, vy, vz] = latLonToVec3(latDeg, lonDeg);
-  const cY = Math.cos(-rotLonRad);
-  const sY = Math.sin(-rotLonRad);
-  const x1 = vx * cY + vz * sY;
-  const z1 = -vx * sY + vz * cY;
-  const cX = Math.cos(-rotLatRad);
-  const sX = Math.sin(-rotLatRad);
-  const y2 = vy * cX - z1 * sX;
-  const z2 = vy * sX + z1 * cX;
-  return { x: 50 + x1 * 48.2, y: 50 - y2 * 48.2, visible: z2 > 0.08, depth: z2 };
-}
+const MARKET_RIM_COLORS: Record<HeroMarketKey, Vec3> = {
+  london: [0.32, 0.86, 0.98],
+  shanghai: [0.94, 0.74, 0.45],
+  bank: [0.68, 0.72, 1.0],
+};
 
 const COMPACT_PAD = { left: 4, right: 46, top: 8, bottom: 16 };
 const FULLSCREEN_PAD = { left: 12, right: 68, top: 16, bottom: 28 };
@@ -355,7 +347,7 @@ function drawHoloChart(
 }
 
 export const PortalHero = memo(function PortalHero({ quoteStatuses, lastUpdated }: PortalHeroProps) {
-  const [activeMarket, setActiveMarket] = useState<HeroMarketKey>("london");
+  const [activeMarket, setActiveMarket] = useState<HeroMarketKey>("bank");
   const [activeTf, setActiveTf] = useState<HoloTimeframe>("1m");
   const [hoverIdx, setHoverIdx] = useState<number>(-1);
   const [holoPopping, setHoloPopping] = useState(false);
@@ -366,13 +358,47 @@ export const PortalHero = memo(function PortalHero({ quoteStatuses, lastUpdated 
 
   const globeCanvasRef = useRef<HTMLCanvasElement>(null);
   const globeBoxRef = useRef<HTMLDivElement>(null);
+  const clusterBoxRef = useRef<HTMLDivElement>(null);
   const sceneBoxRef = useRef<HTMLDivElement>(null);
   const holoCanvasRef = useRef<HTMLCanvasElement>(null);
   const holoFsCanvasRef = useRef<HTMLCanvasElement>(null);
   const holoWrapRef = useRef<HTMLDivElement>(null);
+  const holoStageRef = useRef<HTMLDivElement>(null);
+  const beamSvgRef = useRef<SVGSVGElement>(null);
+  const beamGradRef = useRef<SVGLinearGradientElement>(null);
+  const beamCoreGradRef = useRef<SVGLinearGradientElement>(null);
   const beamPolyRef = useRef<SVGPolygonElement>(null);
+  const beamCorePolyRef = useRef<SVGPolygonElement>(null);
+  const beamEmitterHaloRef = useRef<SVGCircleElement>(null);
+  const beamEmitterCoreRef = useRef<SVGCircleElement>(null);
   const beamTopRef = useRef<SVGLineElement>(null);
   const beamBotRef = useRef<SVGLineElement>(null);
+  const dialRefs = useRef<Record<HeroMarketKey, HTMLButtonElement | null>>({
+    london: null,
+    shanghai: null,
+    bank: null,
+  });
+  const satBeamRef = useRef<SVGPolygonElement>(null);
+  const satOrbitFrontRefs = useRef<Record<HeroMarketKey, SVGPathElement | null>>({
+    london: null,
+    shanghai: null,
+    bank: null,
+  });
+  const satOrbitBackRefs = useRef<Record<HeroMarketKey, SVGPathElement | null>>({
+    london: null,
+    shanghai: null,
+    bank: null,
+  });
+  const satTetherRefs = useRef<Record<HeroMarketKey, SVGLineElement | null>>({
+    london: null,
+    shanghai: null,
+    bank: null,
+  });
+  const satAnchorRefs = useRef<Record<HeroMarketKey, SVGCircleElement | null>>({
+    london: null,
+    shanghai: null,
+    bank: null,
+  });
 
   const [pinStates, setPinStates] = useState<
     Record<HeroMarketKey, { x: number; y: number; visible: boolean }>
@@ -482,31 +508,19 @@ export const PortalHero = memo(function PortalHero({ quoteStatuses, lastUpdated 
     return `${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%`;
   }, [series]);
 
-  const activePriceRatio = useMemo(() => {
-    if (series.length === 0) return 0.5;
-    let lo = Infinity;
-    let hi = -Infinity;
-    for (const b of series) {
-      if (b.l < lo) lo = b.l;
-      if (b.h > hi) hi = b.h;
-    }
-    const span = hi - lo;
-    if (span <= 0) return 0.5;
-    const cur = liveMarketInfo[activeMarket].price ?? series[series.length - 1].c;
-    return Math.max(0.12, Math.min(0.92, (cur - lo) / span));
-  }, [series, liveMarketInfo, activeMarket]);
-
   // 动态更新全息光束连接活跃城市锚点与图表左侧（基于未受入场缩放动画影响的布局盒计算）
   const updateBeam = useCallback(
     (pins: Record<HeroMarketKey, { x: number; y: number; visible: boolean }>, mKey: HeroMarketKey) => {
       const sceneEl = sceneBoxRef.current;
+      const clusterEl = clusterBoxRef.current;
       const globeEl = globeBoxRef.current;
       const wrapEl = holoWrapRef.current;
       const poly = beamPolyRef.current;
       const topL = beamTopRef.current;
       const botL = beamBotRef.current;
-      if (!sceneEl || !globeEl || !wrapEl || !poly || !topL || !botL) return;
+      if (!sceneEl || !clusterEl || !globeEl || !wrapEl || !poly || !topL || !botL) return;
       const sceneRect = sceneEl.getBoundingClientRect();
+      const clusterRect = clusterEl.getBoundingClientRect();
       const globeRect = globeEl.getBoundingClientRect();
       const panelRect = wrapEl.getBoundingClientRect();
       const gw = globeEl.offsetWidth > 0 ? globeEl.offsetWidth : globeRect.width;
@@ -514,307 +528,297 @@ export const PortalHero = memo(function PortalHero({ quoteStatuses, lastUpdated 
       const gLeft = globeRect.left + (globeRect.width - gw) / 2;
       const gTop = globeRect.top + (globeRect.height - gh) / 2;
       const pin = pins[mKey];
-      const px = gLeft - sceneRect.left + (pin.x / 100) * gw;
-      const py = gTop - sceneRect.top + (pin.y / 100) * gh;
-      const tx = panelRect.left - sceneRect.left + 2;
-      const ty1 = panelRect.top - sceneRect.top + 8;
-      const ty2 = Math.max(ty1, panelRect.bottom - sceneRect.top - 8);
-      poly.setAttribute("points", `${px.toFixed(1)},${py.toFixed(1)} ${tx.toFixed(1)},${ty1.toFixed(1)} ${tx.toFixed(1)},${ty2.toFixed(1)}`);
-      topL.setAttribute("x1", px.toFixed(1));
-      topL.setAttribute("y1", py.toFixed(1));
-      topL.setAttribute("x2", tx.toFixed(1));
-      topL.setAttribute("y2", ty1.toFixed(1));
-      botL.setAttribute("x1", px.toFixed(1));
-      botL.setAttribute("y1", py.toFixed(1));
-      botL.setAttribute("x2", tx.toFixed(1));
-      botL.setAttribute("y2", ty2.toFixed(1));
+      // 在星群局部坐标系下同步计算三颗卫星的前/后半环 3D 倾斜轨道、天底对地姿态与星地遥测连线
+      const gcx = gLeft - clusterRect.left + gw / 2;
+      const gcy = gTop - clusterRect.top + gh / 2;
+      const gr = gw / 2;
+      const satKeys: HeroMarketKey[] = ["london", "shanghai", "bank"];
+      let activeSatX = gLeft - sceneRect.left + (pin.x / 100) * gw;
+      let activeSatY = gTop - sceneRect.top + (pin.y / 100) * gh;
+
+      for (const key of satKeys) {
+        const dialEl = dialRefs.current[key];
+        const tetherEl = satTetherRefs.current[key];
+        const anchorEl = satAnchorRefs.current[key];
+        const frontArcEl = satOrbitFrontRefs.current[key];
+        const backArcEl = satOrbitBackRefs.current[key];
+        if (!dialEl || !tetherEl || !anchorEl) continue;
+        const spriteEl = dialEl.querySelector<HTMLElement>(".sat-sprite");
+        const dRect = (spriteEl ?? dialEl).getBoundingClientRect();
+        if (dRect.width <= 0 || dRect.height <= 0) continue;
+        const sx = dRect.left - clusterRect.left + dRect.width / 2;
+        const sy = dRect.top - clusterRect.top + dRect.height / 2;
+        const dx = sx - gcx;
+        const dy = sy - gcy;
+        const dist = Math.hypot(dx, dy);
+        const angle = Math.atan2(dy, dx);
+        const cityPin = pins[key];
+        const cityX = gLeft - clusterRect.left + (cityPin.x / 100) * gw;
+        const cityY = gTop - clusterRect.top + (cityPin.y / 100) * gh;
+
+        // 星地通视判定：城市位于正面半球时直连地面站坐标，转至背面时降级至地平线切点
+        const aimX = cityPin.visible ? cityX : gcx;
+        const aimY = cityPin.visible ? cityY : gcy;
+
+        // 精确机身主轴角（28.8°）与前端发光天线口相对中心偏移（实测自 sat-london.webp）
+        const w0 = spriteEl && spriteEl.offsetWidth > 0 ? spriteEl.offsetWidth : dRect.width;
+        const h0 = spriteEl && spriteEl.offsetHeight > 0 ? spriteEl.offsetHeight : dRect.height;
+        const toTargetDeg = dist > 1 ? (Math.atan2(aimY - sy, aimX - sx) * 180) / Math.PI : 0;
+        const rotDegSat = toTargetDeg - 28.8;
+        if (spriteEl && dist > 1) {
+          spriteEl.style.transform = `rotate(${rotDegSat.toFixed(1)}deg)`;
+        }
+
+        // 计算旋转后前端发光天线口在星群坐标系中的精确坐标 (nx, ny)
+        const rotRadSat = (rotDegSat * Math.PI) / 180;
+        const dx0 = w0 * 0.3075;
+        const dy0 = h0 * 0.1006;
+        const nx = sx + dx0 * Math.cos(rotRadSat) - dy0 * Math.sin(rotRadSat);
+        const ny = sy + dx0 * Math.sin(rotRadSat) + dy0 * Math.cos(rotRadSat);
+
+        if (key === mKey) {
+          activeSatX = sx + (clusterRect.left - sceneRect.left);
+          activeSatY = sy + (clusterRect.top - sceneRect.top);
+        }
+
+        // 将每条倾斜椭圆轨道沿长轴拆分为前景弧段（经过地球前方）与背面弧段（穿过地球后方被球体自然遮挡）
+        if (frontArcEl && backArcEl && dist > gr + 8) {
+          const rotDeg = (angle * 180) / Math.PI;
+          const ry = Math.min(gr * 0.84, Math.max(gr * 0.52, dist * 0.42));
+          const rxStr = dist.toFixed(1);
+          const ryStr = ry.toFixed(1);
+          const xL = (gcx - dist).toFixed(1);
+          const xR = (gcx + dist).toFixed(1);
+          const yM = gcy.toFixed(1);
+          const transformStr = `rotate(${rotDeg.toFixed(2)} ${gcx.toFixed(1)} ${yM})`;
+          const frontSweep = Math.cos(angle) >= 0 ? 0 : 1;
+          const backSweep = frontSweep === 0 ? 1 : 0;
+
+          frontArcEl.setAttribute("d", `M ${xL} ${yM} A ${rxStr} ${ryStr} 0 0 ${frontSweep} ${xR} ${yM}`);
+          frontArcEl.setAttribute("rx", rxStr);
+          frontArcEl.setAttribute("ry", ryStr);
+          frontArcEl.setAttribute("transform", transformStr);
+          frontArcEl.setAttribute("opacity", key === mKey ? "0.92" : "0.48");
+
+          backArcEl.setAttribute("d", `M ${xL} ${yM} A ${rxStr} ${ryStr} 0 0 ${backSweep} ${xR} ${yM}`);
+          backArcEl.setAttribute("transform", transformStr);
+          backArcEl.setAttribute("opacity", key === mKey ? "0.52" : "0.24");
+        } else {
+          if (frontArcEl) {
+            frontArcEl.setAttribute("opacity", "0");
+            frontArcEl.setAttribute("rx", "0");
+            frontArcEl.setAttribute("ry", "0");
+          }
+          if (backArcEl) {
+            backArcEl.setAttribute("opacity", "0");
+          }
+        }
+
+        const txTarget = cityPin.visible ? cityX : gcx + (dx / Math.max(1, dist)) * (gr + 4);
+        const tyTarget = cityPin.visible ? cityY : gcy + (dy / Math.max(1, dist)) * (gr + 4);
+        const ldx = txTarget - nx;
+        const ldy = tyTarget - ny;
+        const lDist = Math.hypot(ldx, ldy);
+        if (lDist > 6) {
+          const lux = ldx / lDist;
+          const luy = ldy / lDist;
+          const x1 = nx;
+          const y1 = ny;
+          const x2 = txTarget;
+          const y2 = tyTarget;
+          tetherEl.setAttribute("x1", x1.toFixed(1));
+          tetherEl.setAttribute("y1", y1.toFixed(1));
+          tetherEl.setAttribute("x2", x2.toFixed(1));
+          tetherEl.setAttribute("y2", y2.toFixed(1));
+          tetherEl.setAttribute("opacity", key === mKey ? "0.95" : cityPin.visible ? "0.45" : "0.22");
+          anchorEl.setAttribute("cx", x2.toFixed(1));
+          anchorEl.setAttribute("cy", y2.toFixed(1));
+          anchorEl.setAttribute("r", key === mKey ? "3.4" : cityPin.visible ? "2.4" : "1.8");
+          anchorEl.setAttribute("opacity", key === mKey ? "1" : cityPin.visible ? "0.68" : "0.3");
+          if (key === mKey && satBeamRef.current) {
+            const perpX = -luy * 9;
+            const perpY = lux * 9;
+            satBeamRef.current.setAttribute(
+              "points",
+              `${x1.toFixed(1)},${y1.toFixed(1)} ${(x2 + perpX).toFixed(1)},${(y2 + perpY).toFixed(1)} ${(x2 - perpX).toFixed(1)},${(y2 - perpY).toFixed(1)}`
+            );
+            satBeamRef.current.setAttribute("opacity", "1");
+          }
+        } else {
+          tetherEl.setAttribute("opacity", "0");
+          anchorEl.setAttribute("opacity", "0");
+          if (key === mKey && satBeamRef.current) {
+            satBeamRef.current.setAttribute("opacity", "0");
+          }
+        }
+      }
+
+      // 几何驱动双模全息光锥路由：图表在右侧走左缘入射，图表在下方走顶缘入射
+      const px = activeSatX;
+      const py = activeSatY;
+      const isHorizontal = panelRect.left >= globeRect.left + globeRect.width * 0.55;
+
+      if (beamSvgRef.current) {
+        // 地理重排后：桌面端左侧伦敦卫星跨球投影，移动端上方卫星跨球投影
+        const crossGlobe = isHorizontal ? mKey === "london" : mKey !== "shanghai";
+        if (crossGlobe) {
+          beamSvgRef.current.setAttribute("data-cross-globe", "true");
+        } else {
+          beamSvgRef.current.removeAttribute("data-cross-globe");
+        }
+      }
+
+      if (isHorizontal) {
+        const tx = panelRect.left - sceneRect.left + 2;
+        const ty1 = panelRect.top - sceneRect.top + 8;
+        const ty2 = Math.max(ty1, panelRect.bottom - sceneRect.top - 8);
+        const midY = (ty1 + ty2) / 2;
+        const coreInset = Math.max(14, (ty2 - ty1) * 0.24);
+        poly.setAttribute(
+          "points",
+          `${px.toFixed(1)},${py.toFixed(1)} ${tx.toFixed(1)},${ty1.toFixed(1)} ${tx.toFixed(1)},${ty2.toFixed(1)}`
+        );
+        if (beamCorePolyRef.current) {
+          beamCorePolyRef.current.setAttribute(
+            "points",
+            `${px.toFixed(1)},${py.toFixed(1)} ${tx.toFixed(1)},${(ty1 + coreInset).toFixed(1)} ${tx.toFixed(1)},${(ty2 - coreInset).toFixed(1)}`
+          );
+        }
+        for (const grad of [beamGradRef.current, beamCoreGradRef.current]) {
+          if (!grad) continue;
+          grad.setAttribute("x1", px.toFixed(1));
+          grad.setAttribute("y1", py.toFixed(1));
+          grad.setAttribute("x2", tx.toFixed(1));
+          grad.setAttribute("y2", midY.toFixed(1));
+        }
+        if (holoStageRef.current && panelRect.height > 0) {
+          const originY = Math.max(8, Math.min(92, ((py - (panelRect.top - sceneRect.top)) / panelRect.height) * 100));
+          holoStageRef.current.style.transformOrigin = `0% ${originY.toFixed(1)}%`;
+        }
+        topL.setAttribute("x1", px.toFixed(1));
+        topL.setAttribute("y1", py.toFixed(1));
+        topL.setAttribute("x2", tx.toFixed(1));
+        topL.setAttribute("y2", ty1.toFixed(1));
+        botL.setAttribute("x1", px.toFixed(1));
+        botL.setAttribute("y1", py.toFixed(1));
+        botL.setAttribute("x2", tx.toFixed(1));
+        botL.setAttribute("y2", ty2.toFixed(1));
+      } else {
+        const tx1 = panelRect.left - sceneRect.left + 12;
+        const tx2 = Math.max(tx1, panelRect.right - sceneRect.left - 12);
+        const ty = panelRect.top - sceneRect.top + 2;
+        const midX = (tx1 + tx2) / 2;
+        const coreInset = Math.max(18, (tx2 - tx1) * 0.24);
+        poly.setAttribute(
+          "points",
+          `${px.toFixed(1)},${py.toFixed(1)} ${tx1.toFixed(1)},${ty.toFixed(1)} ${tx2.toFixed(1)},${ty.toFixed(1)}`
+        );
+        if (beamCorePolyRef.current) {
+          beamCorePolyRef.current.setAttribute(
+            "points",
+            `${px.toFixed(1)},${py.toFixed(1)} ${(tx1 + coreInset).toFixed(1)},${ty.toFixed(1)} ${(tx2 - coreInset).toFixed(1)},${ty.toFixed(1)}`
+          );
+        }
+        for (const grad of [beamGradRef.current, beamCoreGradRef.current]) {
+          if (!grad) continue;
+          grad.setAttribute("x1", px.toFixed(1));
+          grad.setAttribute("y1", py.toFixed(1));
+          grad.setAttribute("x2", midX.toFixed(1));
+          grad.setAttribute("y2", ty.toFixed(1));
+        }
+        if (holoStageRef.current && panelRect.width > 0) {
+          const originX = Math.max(8, Math.min(92, ((px - (panelRect.left - sceneRect.left)) / panelRect.width) * 100));
+          holoStageRef.current.style.transformOrigin = `${originX.toFixed(1)}% 0%`;
+        }
+        topL.setAttribute("x1", px.toFixed(1));
+        topL.setAttribute("y1", py.toFixed(1));
+        topL.setAttribute("x2", tx1.toFixed(1));
+        topL.setAttribute("y2", ty.toFixed(1));
+        botL.setAttribute("x1", px.toFixed(1));
+        botL.setAttribute("y1", py.toFixed(1));
+        botL.setAttribute("x2", tx2.toFixed(1));
+        botL.setAttribute("y2", ty.toFixed(1));
+      }
+      if (beamEmitterHaloRef.current) {
+        beamEmitterHaloRef.current.setAttribute("cx", px.toFixed(1));
+        beamEmitterHaloRef.current.setAttribute("cy", py.toFixed(1));
+      }
+      if (beamEmitterCoreRef.current) {
+        beamEmitterCoreRef.current.setAttribute("cx", px.toFixed(1));
+        beamEmitterCoreRef.current.setAttribute("cy", py.toFixed(1));
+      }
     },
     []
   );
 
-  // WebGL 3D 旋转地球引擎
-  const targetRotRef = useRef({
-    lon: (HOLO_META.london.lon * Math.PI) / 180,
-    lat: (HOLO_META.london.lat * 0.45 * Math.PI) / 180,
-  });
-  const curRotRef = useRef({
-    lon: (HOLO_META.london.lon * Math.PI) / 180,
-    lat: (HOLO_META.london.lat * 0.45 * Math.PI) / 180,
-  });
+  // 共享 WebGL PBR 3D 旋转地球引擎（与研究方法三维工厂使用同一套 webglPbrEngine 管线）
+  const globeCtrlRef = useRef<Globe3DController | null>(null);
   const activeMarketRef = useRef<HeroMarketKey>(activeMarket);
   activeMarketRef.current = activeMarket;
 
   useEffect(() => {
     const cfg = HOLO_META[activeMarket];
-    targetRotRef.current = {
-      lon: (cfg.lon * Math.PI) / 180,
-      lat: (cfg.lat * 0.45 * Math.PI) / 180,
-    };
-    wakeGlobeRef.current?.(true);
+    const lon = ((cfg.lon + cfg.lonOffset) * Math.PI) / 180;
+    const lat = (cfg.lat * 0.45 * Math.PI) / 180;
+    globeCtrlRef.current?.setTarget(lon, lat, MARKET_RIM_COLORS[activeMarket]);
   }, [activeMarket]);
 
   useEffect(() => {
     const canvas = globeCanvasRef.current;
     if (!canvas) return;
-    const gl = canvas.getContext("webgl", { alpha: true, antialias: true, premultipliedAlpha: true });
-    let rafId = 0;
-    let alive = true;
-    let vs: WebGLShader | null = null;
-    let fs: WebGLShader | null = null;
-    let prog: WebGLProgram | null = null;
-    let buf: WebGLBuffer | null = null;
-    let tex: WebGLTexture | null = null;
-    let img: HTMLImageElement | null = null;
-    let uRotLoc: WebGLUniformLocation | null = null;
-    let uReadyLoc: WebGLUniformLocation | null = null;
-    let texReady = 0;
 
-    let inViewport = true;
-    let docHidden = typeof document !== "undefined" ? document.hidden : false;
-    const motionQuery =
-      typeof window !== "undefined" && typeof window.matchMedia === "function"
-        ? window.matchMedia("(prefers-reduced-motion: reduce)")
-        : null;
-    let reducedMotion = motionQuery?.matches ?? false;
-    let needsRender = true;
-    let beamDirty = true;
     let lastBeamMarket: HeroMarketKey | null = null;
     let lastBeamPin: { x: number; y: number; visible: boolean } | null = null;
 
-    const stopLoop = () => {
-      if (rafId !== 0) {
-        cancelAnimationFrame(rafId);
-        rafId = 0;
-      }
-    };
-
-    const step = () => {
-      rafId = 0;
-      if (!alive || !inViewport || docHidden) return;
-
-      const cur = curRotRef.current;
-      const tgt = targetRotRef.current;
-      let dLon = tgt.lon - cur.lon;
-      while (dLon > Math.PI) dLon -= Math.PI * 2;
-      while (dLon < -Math.PI) dLon += Math.PI * 2;
-      const dLat = tgt.lat - cur.lat;
-
-      // 偏好减弱动效或旋转角已收敛时直接吸附目标角度并停止 rAF 空转
-      const converged =
-        reducedMotion || (Math.abs(dLon) < 0.0005 && Math.abs(dLat) < 0.0005);
-      if (converged) {
-        cur.lon = tgt.lon;
-        cur.lat = tgt.lat;
-      } else {
-        cur.lon += dLon * 0.1;
-        cur.lat += dLat * 0.1;
-      }
-
-      if (gl && prog && uRotLoc && uReadyLoc) {
-        const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        const sz = Math.max(200, Math.round(canvas.clientWidth * dpr));
-        if (canvas.width !== sz || canvas.height !== sz) {
-          canvas.width = sz;
-          canvas.height = sz;
+    const initCfg = HOLO_META[activeMarketRef.current];
+    const ctrl = mountGlobe3D({
+      canvas,
+      observeTarget: sceneBoxRef.current ?? canvas,
+      cities: [
+        { key: "london", lat: HOLO_META.london.lat, lon: HOLO_META.london.lon },
+        { key: "shanghai", lat: HOLO_META.shanghai.lat, lon: HOLO_META.shanghai.lon },
+        { key: "bank", lat: HOLO_META.bank.lat, lon: HOLO_META.bank.lon },
+      ],
+      initialLon: ((initCfg.lon + initCfg.lonOffset) * Math.PI) / 180,
+      initialLat: (initCfg.lat * 0.45 * Math.PI) / 180,
+      onFrame: (nextPins, forceBeam) => {
+        const prevPins = pinStatesRef.current;
+        const pinsChanged = (["london", "shanghai", "bank"] as const).some((k) => {
+          const a = prevPins[k];
+          const b = nextPins[k];
+          return (
+            Math.abs(a.x - b.x) > 0.15 ||
+            Math.abs(a.y - b.y) > 0.15 ||
+            a.visible !== b.visible
+          );
+        });
+        if (pinsChanged) {
+          pinStatesRef.current = nextPins;
+          setPinStates(nextPins);
         }
-        gl.viewport(0, 0, canvas.width, canvas.height);
-        gl.clearColor(0, 0, 0, 0);
-        gl.clear(gl.COLOR_BUFFER_BIT);
-        gl.useProgram(prog);
-        gl.uniform2f(uRotLoc, cur.lon, cur.lat);
-        gl.uniform1f(uReadyLoc, texReady);
-        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-      }
 
-      const nextPins: Record<HeroMarketKey, { x: number; y: number; visible: boolean }> = {
-        london: projectCity(HOLO_META.london.lat, HOLO_META.london.lon, cur.lon, cur.lat),
-        shanghai: projectCity(HOLO_META.shanghai.lat, HOLO_META.shanghai.lon, cur.lon, cur.lat),
-        bank: projectCity(HOLO_META.bank.lat, HOLO_META.bank.lon, cur.lon, cur.lat),
-      };
-
-      const prevPins = pinStatesRef.current;
-      const pinsChanged = (["london", "shanghai", "bank"] as const).some((k) => {
-        const a = prevPins[k];
-        const b = nextPins[k];
-        return (
-          Math.abs(a.x - b.x) > 0.15 ||
-          Math.abs(a.y - b.y) > 0.15 ||
-          a.visible !== b.visible
-        );
-      });
-      if (pinsChanged) {
-        pinStatesRef.current = nextPins;
-        setPinStates(nextPins);
-      }
-
-      // 仅在活跃锚点位置/可见性变化、切换市场或布局变更时更新光束，避免每帧触发回流
-      const curMarket = activeMarketRef.current;
-      const curPin = nextPins[curMarket];
-      const activePinMoved =
-        !lastBeamPin ||
-        Math.abs(lastBeamPin.x - curPin.x) > 0.05 ||
-        Math.abs(lastBeamPin.y - curPin.y) > 0.05 ||
-        lastBeamPin.visible !== curPin.visible;
-      if (beamDirty || lastBeamMarket !== curMarket || activePinMoved) {
-        updateBeam(nextPins, curMarket);
-        beamDirty = false;
-        lastBeamMarket = curMarket;
-        lastBeamPin = curPin;
-      }
-
-      needsRender = !converged;
-      if (!converged) {
-        rafId = requestAnimationFrame(step);
-      }
-    };
-
-    const scheduleRender = (forceBeam = false) => {
-      if (!alive) return;
-      needsRender = true;
-      if (forceBeam) beamDirty = true;
-      if (rafId !== 0 || !inViewport || docHidden) return;
-      rafId = requestAnimationFrame(step);
-    };
-
-    wakeGlobeRef.current = scheduleRender;
-
-    if (gl) {
-      const vsSrc = `attribute vec2 p; varying vec2 v; void main(){ v=p; gl_Position=vec4(p,0.,1.); }`;
-      const fsSrc = `precision highp float;
-        varying vec2 v;
-        uniform sampler2D uTex;
-        uniform vec2 uRot;
-        uniform float uReady;
-        const float PI = 3.14159265359;
-        void main(){
-          float r2 = dot(v, v);
-          if(r2 > 1.0) discard;
-          float z = sqrt(1.0 - r2);
-          vec3 n = vec3(v.x, v.y, z);
-          float edgeAA = smoothstep(1.0, 0.982, sqrt(r2));
-          float cX = cos(uRot.y), sX = sin(uRot.y);
-          vec3 p1 = vec3(n.x, n.y * cX - n.z * sX, n.y * sX + n.z * cX);
-          float cY = cos(uRot.x), sY = sin(uRot.x);
-          vec3 p2 = vec3(p1.x * cY + p1.z * sY, p1.y, -p1.x * sY + p1.z * cY);
-          float lon = atan(p2.x, p2.z);
-          float lat = asin(clamp(p2.y, -1.0, 1.0));
-          vec2 uv = vec2(lon / (2.0 * PI) + 0.5, 0.5 - lat / PI);
-          vec3 tex = uReady > 0.5 ? texture2D(uTex, uv).rgb : vec3(0.08, 0.22, 0.30);
-          float lum = dot(tex, vec3(0.299, 0.587, 0.114));
-          tex = mix(vec3(lum) * vec3(0.76, 0.92, 1.0), tex, 0.85);
-          vec3 L = normalize(vec3(-0.36, 0.54, 0.76));
-          float diff = max(dot(n, L), 0.0);
-          float shade = 0.26 + 0.88 * pow(diff, 0.85);
-          float fres = pow(1.0 - z, 3.0);
-          vec3 rim = vec3(0.32, 0.86, 0.98) * fres * 0.95;
-          vec3 col = tex * shade + rim;
-          float a = edgeAA;
-          gl_FragColor = vec4(col * a, a);
-        }`;
-      const compile = (type: number, src: string) => {
-        const sh = gl.createShader(type);
-        if (!sh) return null;
-        gl.shaderSource(sh, src);
-        gl.compileShader(sh);
-        if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
-          gl.deleteShader(sh);
-          return null;
+        const curMarket = activeMarketRef.current;
+        const curPin = nextPins[curMarket];
+        const activePinMoved =
+          !lastBeamPin ||
+          Math.abs(lastBeamPin.x - curPin.x) > 0.05 ||
+          Math.abs(lastBeamPin.y - curPin.y) > 0.05 ||
+          lastBeamPin.visible !== curPin.visible;
+        if (forceBeam || lastBeamMarket !== curMarket || activePinMoved) {
+          updateBeam(nextPins, curMarket);
+          lastBeamMarket = curMarket;
+          lastBeamPin = curPin;
         }
-        return sh;
-      };
-      vs = compile(gl.VERTEX_SHADER, vsSrc);
-      fs = compile(gl.FRAGMENT_SHADER, fsSrc);
-      if (vs && fs) {
-        prog = gl.createProgram();
-        if (prog) {
-          gl.attachShader(prog, vs);
-          gl.attachShader(prog, fs);
-          gl.linkProgram(prog);
-          buf = gl.createBuffer();
-          gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-          gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
-          const loc = gl.getAttribLocation(prog, "p");
-          gl.enableVertexAttribArray(loc);
-          gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
-          uRotLoc = gl.getUniformLocation(prog, "uRot");
-          uReadyLoc = gl.getUniformLocation(prog, "uReady");
-          tex = gl.createTexture();
-          gl.bindTexture(gl.TEXTURE_2D, tex);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-          img = new Image();
-          img.onload = () => {
-            if (!alive || !tex || !img) return;
-            gl.bindTexture(gl.TEXTURE_2D, tex);
-            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
-            texReady = 1;
-            scheduleRender();
-          };
-          img.src = "/earth-blue-marble.jpg";
-        }
-      }
-    }
+      },
+    });
 
-    // 监听视口可见性、页面前后台切换与减弱动效偏好，暂停不可见或静止帧
-    let observer: IntersectionObserver | null = null;
-    const observeTarget = sceneBoxRef.current ?? canvas;
-    if (typeof IntersectionObserver !== "undefined" && observeTarget) {
-      observer = new IntersectionObserver((entries) => {
-        const visible = entries.some((entry) => entry.isIntersecting);
-        inViewport = visible;
-        if (!visible) {
-          stopLoop();
-        } else if (needsRender) {
-          scheduleRender();
-        }
-      });
-      observer.observe(observeTarget);
-    }
-
-    const onVisibilityChange = () => {
-      docHidden = document.hidden;
-      if (docHidden) {
-        stopLoop();
-      } else if (needsRender) {
-        scheduleRender();
-      }
-    };
-    if (typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", onVisibilityChange);
-    }
-
-    const onMotionChange = (e: MediaQueryListEvent) => {
-      reducedMotion = e.matches;
-      if (reducedMotion && needsRender) {
-        scheduleRender();
-      }
-    };
-    motionQuery?.addEventListener?.("change", onMotionChange);
-
-    scheduleRender(true);
+    globeCtrlRef.current = ctrl;
+    wakeGlobeRef.current = ctrl.invalidate;
 
     return () => {
-      alive = false;
-      stopLoop();
+      globeCtrlRef.current = null;
       wakeGlobeRef.current = null;
-      observer?.disconnect();
-      if (typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", onVisibilityChange);
-      }
-      motionQuery?.removeEventListener?.("change", onMotionChange);
-      if (img) {
-        img.onload = null;
-        img.onerror = null;
-      }
-      if (gl) {
-        if (tex) gl.deleteTexture(tex);
-        if (buf) gl.deleteBuffer(buf);
-        if (prog) gl.deleteProgram(prog);
-        if (vs) gl.deleteShader(vs);
-        if (fs) gl.deleteShader(fs);
-      }
+      ctrl.dispose();
     };
   }, [updateBeam]);
 
@@ -854,6 +858,7 @@ export const PortalHero = memo(function PortalHero({ quoteStatuses, lastUpdated 
     if (typeof ResizeObserver !== "undefined") {
       resizeObserver = new ResizeObserver(syncBeam);
       if (holoWrapRef.current) resizeObserver.observe(holoWrapRef.current);
+      if (clusterBoxRef.current) resizeObserver.observe(clusterBoxRef.current);
       if (sceneBoxRef.current) resizeObserver.observe(sceneBoxRef.current);
     }
     return () => {
@@ -942,63 +947,181 @@ export const PortalHero = memo(function PortalHero({ quoteStatuses, lastUpdated 
       </div>
 
       <div className="market-scene" ref={sceneBoxRef}>
-        <div className="orbits" aria-hidden="true">
-          <i className="orbit" style={{ ["--ratio" as string]: 1.11 }} />
-          <i className="orbit" style={{ ["--ratio" as string]: 1.22 }} />
-          <i className="orbit" style={{ ["--ratio" as string]: 1.46 }} />
-          <i className="orbit-ticks" />
-          <i className="orbit-sweep" />
-          <i className="axis" />
-        </div>
-
-        <div
-          className="globe"
-          id="hero-globe"
-          ref={globeBoxRef}
-          onAnimationEnd={() => wakeGlobeRef.current?.(true)}
-        >
-          <canvas className="globe-canvas" id="globe-canvas" ref={globeCanvasRef} aria-hidden="true" />
-          {(["london", "shanghai", "bank"] as const).map((key) => {
-            const pin = pinStates[key];
-            const label = key === "london" ? "伦敦" : key === "shanghai" ? "上海" : "北京";
-            return (
-              <span
-                key={key}
-                className="venue"
-                data-active={activeMarket === key ? "" : undefined}
-                aria-hidden="true"
-                style={{
-                  ["--x" as string]: `${pin.x.toFixed(2)}%`,
-                  ["--y" as string]: `${pin.y.toFixed(2)}%`,
-                  opacity: pin.visible ? 1 : 0,
+        <div className="orbital-cluster" ref={clusterBoxRef}>
+          <svg className="sat-orbit-svg sat-orbit-back" data-market={activeMarket} aria-hidden="true">
+            {(["london", "shanghai", "bank"] as const).map((key) => (
+              <path
+                key={`orbit-back-${key}`}
+                ref={(el) => {
+                  satOrbitBackRefs.current[key] = el;
                 }}
-              >
-                <span>{label}</span>
-              </span>
-            );
-          })}
+                className="sat-orbit-arc-back"
+                fill="none"
+                stroke={activeMarket === key ? HOLO_META[key].color : "rgba(182, 224, 240, 0.62)"}
+                strokeWidth={activeMarket === key ? 1.25 : 0.95}
+                strokeLinecap="round"
+                opacity="0"
+              />
+            ))}
+          </svg>
+
+          <div
+            className="globe"
+            id="hero-globe"
+            ref={globeBoxRef}
+            onAnimationEnd={() => wakeGlobeRef.current?.(true)}
+          >
+            <canvas className="globe-canvas" id="globe-canvas" ref={globeCanvasRef} aria-hidden="true" />
+            {(["london", "shanghai", "bank"] as const).map((key) => {
+              const pin = pinStates[key];
+              const label = key === "london" ? "伦敦" : key === "shanghai" ? "上海" : "北京";
+              return (
+                <span
+                  key={key}
+                  className="venue"
+                  data-market={key}
+                  data-active={activeMarket === key ? "" : undefined}
+                  aria-hidden="true"
+                  style={{
+                    ["--x" as string]: `${pin.x.toFixed(2)}%`,
+                    ["--y" as string]: `${pin.y.toFixed(2)}%`,
+                    opacity: pin.visible ? 1 : 0,
+                  }}
+                >
+                  <span>{label}</span>
+                </span>
+              );
+            })}
+          </div>
+
+          <svg className="sat-orbit-svg sat-orbit-front" data-market={activeMarket} aria-hidden="true">
+            <defs>
+              <linearGradient id="sat-downlink-grad" x1="0" y1="0.5" x2="1" y2="0.5">
+                <stop offset="0%" stopColor="currentColor" stopOpacity="0.34" />
+                <stop offset="100%" stopColor="currentColor" stopOpacity="0.04" />
+              </linearGradient>
+            </defs>
+            {(["london", "shanghai", "bank"] as const).map((key) => (
+              <path
+                key={`orbit-front-${key}`}
+                ref={(el) => {
+                  satOrbitFrontRefs.current[key] = el;
+                }}
+                className="sat-orbit-ellipse sat-orbit-arc-front"
+                fill="none"
+                stroke={activeMarket === key ? HOLO_META[key].color : "rgba(182, 224, 240, 0.78)"}
+                strokeWidth={activeMarket === key ? 1.6 : 1.1}
+                strokeLinecap="round"
+                opacity="0"
+              />
+            ))}
+            <polygon ref={satBeamRef} fill="url(#sat-downlink-grad)" points="0,0 0,0 0,0" opacity="0" />
+            {(["london", "shanghai", "bank"] as const).map((key) => {
+              const color = HOLO_META[key].color;
+              return (
+                <g key={key}>
+                  <line
+                    ref={(el) => {
+                      satTetherRefs.current[key] = el;
+                    }}
+                    stroke={color}
+                    strokeWidth={activeMarket === key ? 1.4 : 1}
+                    strokeDasharray={activeMarket === key ? "none" : "3 3"}
+                    opacity="0"
+                  />
+                  <circle
+                    ref={(el) => {
+                      satAnchorRefs.current[key] = el;
+                    }}
+                    fill={color}
+                    r="2.4"
+                    opacity="0"
+                  />
+                </g>
+              );
+            })}
+          </svg>
+
+          <div className="dial-row" role="group" aria-label="切换参考行情">
+            {(["london", "shanghai", "bank"] as const).map((key, idx) => {
+              const cfg = HOLO_META[key];
+              const info = liveMarketInfo[key];
+              return (
+                <button
+                  key={key}
+                  ref={(el) => {
+                    dialRefs.current[key] = el;
+                  }}
+                  className="dial"
+                  type="button"
+                  data-market={key}
+                  aria-pressed={activeMarket === key}
+                  aria-controls="market-detail"
+                  style={{ ["--delay" as string]: `${60 + idx * 90}ms` }}
+                  onClick={() => handleSelectMarket(key)}
+                >
+                  <img
+                    className="sat-sprite"
+                    src={SAT_SPRITE_SRC[key]}
+                    alt=""
+                    aria-hidden="true"
+                    draggable={false}
+                  />
+                  <span className="sat-callout">
+                    <span className="sat-callout-head">
+                      <span className="dial-label">{cfg.name}</span>
+                      <span className="dial-unit">{cfg.unit}</span>
+                    </span>
+                    <span className="dial-value">{formatPrice(info.price)}</span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
         </div>
 
-        <svg className="holo-beam-svg" data-market={activeMarket} aria-hidden="true">
+        <svg
+          ref={beamSvgRef}
+          className="holo-beam-svg"
+          data-market={activeMarket}
+          aria-hidden="true"
+        >
           <defs>
-            <linearGradient id="holo-beam-grad" x1="0" y1="0.5" x2="1" y2="0.5">
-              <stop offset="0%" stopColor="currentColor" stopOpacity="0.46" />
-              <stop offset="60%" stopColor="currentColor" stopOpacity="0.14" />
-              <stop offset="100%" stopColor="currentColor" stopOpacity="0.03" />
+            <linearGradient ref={beamGradRef} id="holo-beam-grad" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="100" y2="0">
+              <stop offset="0%" stopColor="currentColor" stopOpacity="0.52" />
+              <stop offset="45%" stopColor="currentColor" stopOpacity="0.18" />
+              <stop offset="100%" stopColor="currentColor" stopOpacity="0.04" />
             </linearGradient>
+            <linearGradient ref={beamCoreGradRef} id="holo-beam-core-grad" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="100" y2="0">
+              <stop offset="0%" stopColor="currentColor" stopOpacity="0.64" />
+              <stop offset="55%" stopColor="currentColor" stopOpacity="0.16" />
+              <stop offset="100%" stopColor="currentColor" stopOpacity="0.02" />
+            </linearGradient>
+            <filter id="holo-emitter-glow" x="-80%" y="-80%" width="260%" height="260%">
+              <feGaussianBlur stdDeviation="4.5" result="blur" />
+              <feMerge>
+                <feMergeNode in="blur" />
+                <feMergeNode in="SourceGraphic" />
+              </feMerge>
+            </filter>
           </defs>
           <polygon ref={beamPolyRef} fill="url(#holo-beam-grad)" points="0,0 0,0 0,0" />
-          <line ref={beamTopRef} stroke="currentColor" strokeOpacity="0.52" strokeWidth="1" strokeDasharray="3 3" />
-          <line ref={beamBotRef} stroke="currentColor" strokeOpacity="0.52" strokeWidth="1" strokeDasharray="3 3" />
+          <polygon ref={beamCorePolyRef} fill="url(#holo-beam-core-grad)" points="0,0 0,0 0,0" />
+          <line ref={beamTopRef} stroke="currentColor" strokeOpacity="0.58" strokeWidth="1" strokeDasharray="4 3" />
+          <line ref={beamBotRef} stroke="currentColor" strokeOpacity="0.58" strokeWidth="1" strokeDasharray="4 3" />
+          <circle ref={beamEmitterHaloRef} cx="0" cy="0" r="9" fill="currentColor" fillOpacity="0.34" filter="url(#holo-emitter-glow)" />
+          <circle ref={beamEmitterCoreRef} cx="0" cy="0" r="3.2" fill="#f4fdff" filter="url(#holo-emitter-glow)" />
         </svg>
 
         <div className="holo-wrap" data-market={activeMarket} ref={holoWrapRef}>
           <div
             className="holo-stage"
+            ref={holoStageRef}
             data-pop={holoPopping ? "1" : undefined}
             onAnimationEnd={() => wakeGlobeRef.current?.(true)}
           >
             <div className="holo-panel">
+              <span className="holo-reticle" aria-hidden="true" />
               <div className="holo-top">
                 <div className="holo-title-group">
                   <strong>{activeCfg.name}</strong>
@@ -1073,50 +1196,6 @@ export const PortalHero = memo(function PortalHero({ quoteStatuses, lastUpdated 
               />
             </div>
           </div>
-        </div>
-
-        <div className="dial-row" role="group" aria-label="切换参考行情">
-          {(["london", "shanghai", "bank"] as const).map((key, idx) => {
-            const cfg = HOLO_META[key];
-            const info = liveMarketInfo[key];
-            const ratio = info.isLive ? (activeMarket === key ? activePriceRatio : 0.5) : 0;
-            const arcLen = DIAL_CIRCUMFERENCE * 0.75 * ratio;
-            const dotAngle = -135 + 270 * ratio;
-            return (
-              <button
-                key={key}
-                className="dial"
-                type="button"
-                data-market={key}
-                aria-pressed={activeMarket === key}
-                aria-controls="market-detail"
-                style={{ ["--delay" as string]: `${60 + idx * 90}ms` }}
-                onClick={() => handleSelectMarket(key)}
-              >
-                <svg className="dial-gauge" viewBox="0 0 100 100" aria-hidden="true">
-                  <circle className="dial-track" cx="50" cy="50" r="44" />
-                  <circle
-                    className="dial-arc"
-                    cx="50"
-                    cy="50"
-                    r="44"
-                    transform="rotate(-135 50 50)"
-                    style={{ strokeDasharray: `${arcLen.toFixed(2)} ${DIAL_CIRCUMFERENCE.toFixed(2)}` }}
-                  />
-                  <circle
-                    className="dial-dot"
-                    cx="50"
-                    cy="6"
-                    r="2.6"
-                    style={{ transform: `rotate(${dotAngle.toFixed(1)}deg)` }}
-                  />
-                </svg>
-                <span className="dial-label">{cfg.name}</span>
-                <span className="dial-value">{formatPrice(info.price)}</span>
-                <span className="dial-unit">{cfg.unit}</span>
-              </button>
-            );
-          })}
         </div>
       </div>
 

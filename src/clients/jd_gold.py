@@ -282,7 +282,8 @@ class JDGoldClient:
                 headers=headers,
                 follow_redirects=False,
             )
-        except httpx.HTTPError:
+        except httpx.HTTPError as exc:
+            logger.warning("京东上游 HTTP 请求异常（%s）", type(exc).__name__)
             raise JDGoldError("NETWORK_ERROR") from None
         if not response.is_success:
             raise JDGoldError(str(response.status_code))

@@ -15,8 +15,11 @@ import httpx
 
 from src.commons.logging import LogManager
 from src.contracts.domains.market_bar import (
+    MACRO_BREAKEVEN10Y_PRODUCT,
+    MACRO_COT_GOLD_MM_PRODUCT,
     MACRO_DXY_PRODUCT,
     MACRO_US10Y_PRODUCT,
+    MACRO_US10Y_REAL_PRODUCT,
     MACRO_USDCNY_PRODUCT,
     ExternalCandle,
 )
@@ -45,11 +48,16 @@ class MacroBarClient:
         MACRO_USDCNY_PRODUCT: "usdcny.csv",
         MACRO_DXY_PRODUCT: "dxy.csv",
         MACRO_US10Y_PRODUCT: "us10y.csv",
+        MACRO_US10Y_REAL_PRODUCT: "us10y_real.csv",
+        MACRO_BREAKEVEN10Y_PRODUCT: "t10yie.csv",
+        MACRO_COT_GOLD_MM_PRODUCT: "cot_gold_mm.csv",
     }
     _AVAILABLE_HOUR_UTC: ClassVar[int] = 22
     FRED_SERIES_MAP: ClassVar[dict[str, str]] = {
         MACRO_DXY_PRODUCT: "DTWEXBGS",
         MACRO_US10Y_PRODUCT: "DGS10",
+        MACRO_US10Y_REAL_PRODUCT: "DFII10",
+        MACRO_BREAKEVEN10Y_PRODUCT: "T10YIE",
     }
     FX678_SERIES_MAP: ClassVar[dict[str, tuple[str, str]]] = {
         MACRO_USDCNY_PRODUCT: ("USDCNY", "8100"),
@@ -82,14 +90,20 @@ class MacroBarClient:
         if product_code == MACRO_DXY_PRODUCT:
             # FRED DTWEXBGS 按周发布（通常于次周一美东收盘后更新上周每日观测值）
             return day + timedelta(days=7 - day.weekday())
-        if product_code == MACRO_US10Y_PRODUCT:
-            # FRED DGS10 经 H.15 报告在 T+1 工作日发布，跨周末顺延至下周一
+        if product_code in (MACRO_US10Y_PRODUCT, MACRO_US10Y_REAL_PRODUCT, MACRO_BREAKEVEN10Y_PRODUCT):
+            # FRED DGS10 / DFII10 / T10YIE 经 H.15 报告在 T+1 工作日发布，跨周末顺延至下周一
             next_day = day + timedelta(days=1)
             if next_day.weekday() == 5:
                 return next_day + timedelta(days=2)
             if next_day.weekday() == 6:
                 return next_day + timedelta(days=1)
             return next_day
+        if product_code == MACRO_COT_GOLD_MM_PRODUCT:
+            # CFTC 分拆持仓报告（COT）统计周二收盘头寸，固定于当周五美东 15:30（UTC 20:30）发布
+            days_to_friday = (4 - day.weekday()) % 7
+            if days_to_friday == 0 and day.weekday() == 4:
+                return day
+            return day + timedelta(days=days_to_friday if days_to_friday > 0 else 7)
         return day
 
     @classmethod

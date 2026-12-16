@@ -125,7 +125,7 @@ class FXRateClient:
                         logger.info("成功刷新实时 USD/CNY 汇率 rate=%.4f source=%s", rate, url)
                         return rate
                 except (httpx.HTTPError, ValueError) as exc:
-                    logger.warning("实时汇率接口请求失败（%s）：%s", url, exc)
+                    logger.warning("实时汇率接口请求失败（%s）：%s(%s)", url, type(exc).__name__, exc)
 
             try:
                 resp = await self._http.get(self._FX678_USDCNY_URL, headers=self._FX678_HEADERS)
@@ -138,7 +138,7 @@ class FXRateClient:
                     logger.info("双源实时汇率失败，已降级使用汇通财经 USDCNY 汇率 rate=%.4f", rate)
                     return rate
             except (httpx.HTTPError, ValueError) as exc:
-                logger.warning("汇通财经实时汇率降级请求失败：%s", exc)
+                logger.warning("汇通财经实时汇率降级请求失败：%s(%s)", type(exc).__name__, exc)
 
             fallback = self.cached_usd_cny()
             if fallback is not None:

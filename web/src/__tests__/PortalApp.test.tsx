@@ -1102,4 +1102,33 @@ describe("App 根组件并发锁与异常处理", () => {
       expect(screen.getByRole("alert").textContent).toContain("账本服务不可用");
     });
   });
+
+  it("卫星轨道在星群容器内拆分为地球前后双层弧段，形成真实环绕遮挡层级", () => {
+    const { container } = renderPortal({
+      products: SAMPLE_PRODUCTS,
+      quoteStatuses: SAMPLE_QUOTES,
+      lastUpdated: "2026-12-14T03:20:00Z",
+    });
+
+    const cluster = container.querySelector(".orbital-cluster");
+    expect(cluster).toBeTruthy();
+
+    const children = Array.from(cluster!.children);
+    const backIdx = children.findIndex((el) => el.classList.contains("sat-orbit-back"));
+    const globeIdx = children.findIndex((el) => el.classList.contains("globe"));
+    const frontIdx = children.findIndex((el) => el.classList.contains("sat-orbit-front"));
+    const dialIdx = children.findIndex((el) => el.classList.contains("dial-row"));
+
+    expect(backIdx).toBeGreaterThanOrEqual(0);
+    expect(globeIdx).toBeGreaterThan(backIdx);
+    expect(frontIdx).toBeGreaterThan(globeIdx);
+    expect(dialIdx).toBeGreaterThan(frontIdx);
+
+    expect(cluster!.querySelectorAll(".sat-orbit-arc-back")).toHaveLength(3);
+    expect(cluster!.querySelectorAll(".sat-orbit-ellipse.sat-orbit-arc-front")).toHaveLength(3);
+    expect(cluster!.querySelectorAll(".sat-orbit-front line")).toHaveLength(3);
+
+    const bankDial = container.querySelector('.dial[data-market="bank"]');
+    expect(bankDial?.getAttribute("aria-pressed")).toBe("true");
+  });
 });

@@ -442,10 +442,14 @@ def browser(request: pytest.FixtureRequest) -> Iterator[Browser]:
 
 @contextmanager
 def workspace_case(
-    browser: Browser, test_name: str, tmp_path: Path
+    browser: Browser,
+    test_name: str,
+    tmp_path: Path,
+    *,
+    reduced_motion: str = "reduce",
 ) -> Generator[tuple[Page, WorkspaceApi], None, None]:
     """创建隔离上下文并在失败时保存截图与 trace。"""
-    context = browser.new_context(locale="zh-CN", reduced_motion="reduce")
+    context = browser.new_context(locale="zh-CN", reduced_motion=reduced_motion)  # type: ignore[arg-type]
     page = context.new_page()
     api = WorkspaceApi()
     context.route("**/*", api.handle)
@@ -502,6 +506,272 @@ def test_portal_layout_and_sections(
 
         for title in ("全球黄金市场", "融合盘", "市场行情", "研究方法", "宏观资讯", "影子账本", "研究洞察"):
             expect(page.get_by_role("heading", name=title, exact=True)).to_be_visible()
+
+
+@pytest.mark.parametrize(
+    ("width", "height"),
+    [
+        (1440, 900),
+        (1366, 768),
+        (1024, 768),
+        (961, 768),
+        (960, 768),
+        (390, 844),
+    ],
+)
+def test_hero_satellite_layout_geometry_and_zero_shift(
+    workspace: AbstractContextManager[tuple[Page, WorkspaceApi]],
+    width: int,
+    height: int,
+) -> None:
+    """验证全球黄金市场首屏卫星轨道布局零碰撞、完整落屏且交互零抖动。"""
+    geom_script = """() => {
+      const box = (sel) => {
+        const r = document.querySelector(sel).getBoundingClientRect();
+        return { x: r.x, y: r.y, w: r.width, h: r.height, right: r.right, bottom: r.bottom };
+      };
+      const ov = (a, b) => Math.max(0, Math.min(a.right, b.right) - Math.max(a.x, b.x))
+        * Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.y, b.y));
+      const circleOv = (a, b) => {
+        const ax = a.x + a.w / 2;
+        const ay = a.y + a.h / 2;
+        const bx = b.x + b.w / 2;
+        const by = b.y + b.h / 2;
+        const dist = Math.hypot(ax - bx, ay - by);
+        return Math.max(0, (a.w / 2 + b.w / 2) - dist);
+      };
+      const hero = box(".hero");
+      const intro = box(".hero-intro");
+      const detail = box(".market-detail");
+      const scene = box(".market-scene");
+      const cluster = box(".orbital-cluster");
+      const globe = box(".globe");
+      const holo = box(".holo-panel");
+      const dials = box(".dial-row");
+      const dialNodes = Array.from(document.querySelectorAll(".dial"));
+      const dialItems = dialNodes.map((el) => {
+        const r = el.getBoundingClientRect();
+        return { x: r.x, y: r.y, w: r.width, h: r.height, right: r.right, bottom: r.bottom };
+      });
+      const calloutItems = dialNodes.map((el) => {
+        const r = el.querySelector(".sat-callout").getBoundingClientRect();
+        return { el, x: r.x, y: r.y, w: r.width, h: r.height, right: r.right, bottom: r.bottom };
+      });
+      const venueSpans = Array.from(document.querySelectorAll(".venue"))
+        .filter((el) => parseFloat(getComputedStyle(el).opacity) > 0.2)
+        .map((el) => {
+          const r = el.querySelector("span").getBoundingClientRect();
+          return { x: r.x, y: r.y, w: r.width, h: r.height, right: r.right, bottom: r.bottom };
+        });
+      const spriteItems = Array.from(document.querySelectorAll(".sat-sprite")).map((el) => {
+        const r = el.getBoundingClientRect();
+        const rad = Math.min(r.width, r.height) * 0.42;
+        return { x: r.x + r.width / 2 - rad, y: r.y + r.height / 2 - rad, w: rad * 2, h: rad * 2 };
+      });
+      const satLines = Array.from(document.querySelectorAll(".sat-orbit-svg line"))
+        .filter((el) => Number(el.getAttribute("opacity") || "0") > 0).length;
+      const satEllipses = Array.from(document.querySelectorAll(".sat-orbit-ellipse"))
+        .filter((el) => Number(el.getAttribute("rx") || "0") > 0 && Number(el.getAttribute("ry") || "0") > 0).length;
+      let ovDialDial = 0;
+      for (let i = 0; i < dialItems.length; i++) {
+        for (let j = i + 1; j < dialItems.length; j++) {
+          ovDialDial += ov(dialItems[i], dialItems[j]);
+        }
+      }
+      let ovVenueVenue = 0;
+      for (let i = 0; i < venueSpans.length; i++) {
+        for (let j = i + 1; j < venueSpans.length; j++) {
+          ovVenueVenue += ov(venueSpans[i], venueSpans[j]);
+        }
+      }
+      const ovVenueDial = venueSpans.reduce(
+        (acc, v) => acc + dialItems.reduce((inner, d) => inner + ov(v, d), 0),
+        0,
+      );
+      let stackOccluded = 0;
+      for (const c of calloutItems) {
+        const pts = [
+          [c.x + c.w / 2, c.y + c.h / 2],
+          [c.x + 4, c.y + 4],
+          [c.right - 4, c.bottom - 4],
+        ];
+        for (const [px, py] of pts) {
+          const stack = document.elementsFromPoint(px, py);
+          const idx = stack.findIndex((el) => el === c.el || c.el.contains(el));
+          if (idx > 0) {
+            const blockers = stack.slice(0, idx).filter(
+              (el) => !el.classList.contains("holo-beam-svg") && el.closest(".holo-beam-svg") === null,
+            );
+            if (blockers.length > 0) stackOccluded += 1;
+          }
+        }
+      }
+      const dialOverflowCluster = dialItems.some(
+        (d) =>
+          d.x < cluster.x - 1.5
+          || d.right > cluster.right + 1.5
+          || d.y < cluster.y - 1.5
+          || d.bottom > cluster.bottom + 1.5,
+      );
+      return {
+        hero,
+        scene,
+        cluster,
+        globe,
+        holo,
+        dials,
+        ovHoloGlobe: ov(holo, globe),
+        ovHoloDials: dialItems.reduce((acc, d) => acc + ov(holo, d), 0),
+        ovDialsGlobe: spriteItems.reduce((acc, s) => acc + circleOv(s, globe), 0),
+        ovCalloutGlobe: calloutItems.reduce((acc, c) => acc + ov(c, globe), 0),
+        ovDialDial,
+        ovDialIntro: dialItems.reduce((acc, d) => acc + ov(d, intro), 0),
+        ovDialDetail: dialItems.reduce((acc, d) => acc + ov(d, detail), 0),
+        ovVenueVenue,
+        ovVenueDial,
+        dialOverflowCluster,
+        stackOccluded,
+        satLines,
+        satEllipses,
+      };
+    }"""
+    with workspace as (page, _):
+        open_workspace(page, width, height)
+        base = page.evaluate(geom_script)
+
+        # 关键容器零碰撞、全息面板不超出视口、主视口完整落于首屏
+        assert base["ovHoloGlobe"] == 0
+        assert base["ovHoloDials"] == 0
+        assert base["ovDialsGlobe"] == 0
+        assert base["ovCalloutGlobe"] == 0
+        assert base["ovDialDial"] == 0
+        assert base["ovDialIntro"] == 0
+        assert base["ovDialDetail"] == 0
+        assert base["ovVenueVenue"] == 0
+        assert base["ovVenueDial"] == 0
+        assert not base["dialOverflowCluster"]
+        assert base["stackOccluded"] == 0
+        assert base["holo"]["x"] >= 0
+        assert base["holo"]["right"] <= width + 0.5
+        assert base["hero"]["bottom"] <= height + 0.5
+
+        # 桌面与移动端统一保留 3 条椭圆轨道与 3 条星地遥测连线；地球在星群舞台居中，窄屏单列时同步居中于整页视口
+        assert base["satLines"] == 3
+        assert base["satEllipses"] == 3
+        globe_center_x = base["globe"]["x"] + base["globe"]["w"] / 2
+        cluster_center_x = base["cluster"]["x"] + base["cluster"]["w"] / 2
+        assert abs(globe_center_x - cluster_center_x) <= 2.0
+        if width < 960:
+            assert abs(globe_center_x - width / 2) <= 2.0
+
+        # 切换三市场与图表周期时不引发容器布局偏移
+        if (width, height) in {(1440, 900), (390, 844)}:
+            for market in ("shanghai", "bank", "london"):
+                page.locator(f".dial[data-market='{market}']").click()
+                cur = page.evaluate(geom_script)
+                for key in ("hero", "scene", "holo", "dials"):
+                    for field in ("x", "y", "w", "h"):
+                        assert abs(base[key][field] - cur[key][field]) <= 0.5
+
+            for tf_label in ("5m", "15m", "60m", "分时"):
+                page.locator(".holo-tf").first.get_by_role("button", name=tf_label, exact=True).click()
+                cur = page.evaluate(geom_script)
+                for key in ("hero", "scene", "holo", "dials"):
+                    for field in ("x", "y", "w", "h"):
+                        assert abs(base[key][field] - cur[key][field]) <= 0.5
+
+
+@pytest.mark.parametrize(
+    ("width", "height"),
+    [
+        (1440, 900),
+        (1280, 720),
+        (390, 844),
+    ],
+)
+def test_hero_real_motion_no_occlusion_or_stack_trap(
+    browser: Browser,
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    width: int,
+    height: int,
+) -> None:
+    """开启动画（非 reduced-motion）验证首屏入场动画结束态无元素错位、碰撞或层叠遮挡。"""
+    audit_script = """() => {
+      const box = (sel) => {
+        const r = document.querySelector(sel).getBoundingClientRect();
+        return { x: r.x, y: r.y, w: r.width, h: r.height, right: r.right, bottom: r.bottom };
+      };
+      const ov = (a, b) => Math.max(0, Math.min(a.right, b.right) - Math.max(a.x, b.x))
+        * Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.y, b.y));
+      const globe = box(".globe");
+      const cluster = box(".orbital-cluster");
+      const intro = box(".hero-intro");
+      const detail = box(".market-detail");
+      const holo = box(".holo-panel");
+      const dials = Array.from(document.querySelectorAll(".dial")).map((el) => ({
+        el,
+        box: el.getBoundingClientRect(),
+        callout: el.querySelector(".sat-callout").getBoundingClientRect(),
+      }));
+      const venues = Array.from(document.querySelectorAll(".venue"))
+        .filter((el) => parseFloat(getComputedStyle(el).opacity) > 0.2)
+        .map((el) => el.querySelector("span").getBoundingClientRect());
+      let ovVenueVenue = 0;
+      for (let i = 0; i < venues.length; i++) {
+        for (let j = i + 1; j < venues.length; j++) {
+          ovVenueVenue += ov(venues[i], venues[j]);
+        }
+      }
+      let stackOccluded = 0;
+      for (const d of dials) {
+        const c = d.callout;
+        for (const [px, py] of [
+          [c.x + c.width / 2, c.y + c.height / 2],
+          [c.x + 4, c.y + 4],
+          [c.right - 4, c.bottom - 4],
+        ]) {
+          const stack = document.elementsFromPoint(px, py);
+          const idx = stack.findIndex((el) => el === d.el || d.el.contains(el));
+          if (idx > 0) {
+            const blockers = stack.slice(0, idx).filter(
+              (el) => !el.classList.contains("holo-beam-svg") && el.closest(".holo-beam-svg") === null,
+            );
+            if (blockers.length > 0) stackOccluded += 1;
+          }
+        }
+      }
+      return {
+        ovCalloutGlobe: dials.reduce((acc, d) => acc + ov(d.callout, globe), 0),
+        ovDialIntro: dials.reduce((acc, d) => acc + ov(d.box, intro), 0),
+        ovDialDetail: dials.reduce((acc, d) => acc + ov(d.box, detail), 0),
+        ovDialHolo: dials.reduce((acc, d) => acc + ov(d.box, holo), 0),
+        ovVenueVenue,
+        dialOverflowCluster: dials.some(
+          (d) =>
+            d.box.x < cluster.x - 1.5
+            || d.box.right > cluster.right + 1.5
+            || d.box.y < cluster.y - 1.5
+            || d.box.bottom > cluster.bottom + 1.5,
+        ),
+        stackOccluded,
+      };
+    }"""
+    with workspace_case(browser, request.node.name, tmp_path, reduced_motion="no-preference") as (page, _):
+        open_workspace(page, width, height)
+        # 等待入场动画（dial-arrive / globe-arrive / holo-project）彻底结束
+        page.wait_for_timeout(950)
+        for market in ("london", "shanghai", "bank"):
+            page.locator(f".dial[data-market='{market}']").click()
+            page.wait_for_timeout(350)
+            res = page.evaluate(audit_script)
+            assert res["ovCalloutGlobe"] == 0
+            assert res["ovDialIntro"] == 0
+            assert res["ovDialDetail"] == 0
+            assert res["ovDialHolo"] == 0
+            assert res["ovVenueVenue"] == 0
+            assert not res["dialOverflowCluster"]
+            assert res["stackOccluded"] == 0
 
 
 def test_hero_fullscreen_chart_and_market_filtering(

@@ -14,6 +14,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import ClassVar
+from zoneinfo import ZoneInfo
 
 from src.commons.logging import LogManager
 from src.contracts.domains.gold_unified import (
@@ -74,10 +75,74 @@ class GoldUnifiedSnapshotBuilder:
         "day": 1,
         "week": 1,
     }
+    _GRAMS_PER_TROY_OUNCE: ClassVar[float] = 31.1034768
+    _LONDON_TZ: ClassVar[ZoneInfo] = ZoneInfo("Europe/London")
+    _SHANGHAI_TZ: ClassVar[ZoneInfo] = ZoneInfo("Asia/Shanghai")
+    _CNY_GOLD_INSTRUMENTS: ClassVar[frozenset[str]] = frozenset({"CZBANK_GOLD", "SGE_AU9999", "GOLD_ACCUMULATION"})
 
     @staticmethod
     def _to_utc(dt: datetime) -> datetime:
         return dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+    @classmethod
+    def _compute_fixing_features(cls, decision_at: datetime) -> dict[str, float]:
+        """计算距离 LBMA（伦敦 10:30/15:00）与 SHAU（上海 10:15/14:15）定盘价窗口的因果微结构特征。"""
+        utc_dt = cls._to_utc(decision_at)
+        ldn = utc_dt.astimezone(cls._LONDON_TZ)
+        sha = utc_dt.astimezone(cls._SHANGHAI_TZ)
+        ldn_min = ldn.hour * 60 + ldn.minute + ldn.second / 60.0
+        sha_min = sha.hour * 60 + sha.minute + sha.second / 60.0
+
+        def _circ_dist(now_m: float, target_m: float) -> float:
+            diff = abs(now_m - target_m)
+            return round(min(diff, 1440.0 - diff), 3)
+
+        lbma_am = _circ_dist(ldn_min, 10 * 60 + 30)
+        lbma_pm = _circ_dist(ldn_min, 15 * 60)
+        shau_am = _circ_dist(sha_min, 10 * 60 + 15)
+        shau_pm = _circ_dist(sha_min, 14 * 60 + 15)
+        in_win = 1.0 if min(lbma_am, lbma_pm, shau_am, shau_pm) <= 15.0 else 0.0
+        return {
+            "fixing_lbma_am_dist_min": lbma_am,
+            "fixing_lbma_pm_dist_min": lbma_pm,
+            "fixing_shau_am_dist_min": shau_am,
+            "fixing_shau_pm_dist_min": shau_pm,
+            "fixing_in_window": in_win,
+        }
+
+    @staticmethod
+    def _rolling_zscore(series: Sequence[float], window: int = 20) -> float | None:
+        """计算序列尾值相对最近 window 期的因果 Z 分数。"""
+        if len(series) < 3:
+            return None
+        tail = series[-window:]
+        mean_v = sum(tail) / len(tail)
+        var_v = sum((v - mean_v) ** 2 for v in tail) / max(1, len(tail) - 1)
+        std_v = math.sqrt(var_v)
+        if std_v <= 1e-12:
+            return 0.0
+        return round((tail[-1] - mean_v) / std_v, 6)
+
+    @staticmethod
+    def _resolve_aux_closes(
+        aux_visible_by_time: dict[str, dict[datetime, KLineBar]],
+        aux_visible_times: dict[str, list[datetime]],
+        candidates: Sequence[str],
+        *,
+        limit: int = 25,
+    ) -> list[float]:
+        """按候选别名查找首个已有可见历史柱的辅助序列，返回最近 limit 根收盘价。"""
+        lower_map = {k.lower(): k for k in aux_visible_times}
+        for alias in candidates:
+            key = lower_map.get(alias.lower())
+            if key is None:
+                continue
+            times = aux_visible_times[key]
+            if not times:
+                continue
+            vis_map = aux_visible_by_time[key]
+            return [float(vis_map[ts].close_price) for ts in times[-limit:]]
+        return []
 
     @classmethod
     def _sha256_bytes(cls, payload: bytes) -> str:
@@ -439,14 +504,25 @@ class GoldUnifiedSnapshotBuilder:
                 if len(window_rets) >= 2
                 else 0.0
             )
+            rets_5 = window_rets[-5:]
+            mean_r5 = sum(rets_5) / len(rets_5) if rets_5 else 0.0
+            vol_5 = (
+                math.sqrt(sum((r - mean_r5) ** 2 for r in rets_5) / max(1, len(rets_5) - 1))
+                if len(rets_5) >= 2
+                else 0.0
+            )
+            vol_ratio_5_20 = (vol_5 / vol_20) if vol_20 > 1e-12 else 1.0
             bar_range = (float(bar.high_price) - float(bar.low_price)) / max(close_now, 1e-8)
 
             feat_map: dict[str, float | None] = {
                 "target_ret_1": round(ret_1, 6),
                 "target_ret_5": round(ret_5, 6),
                 "target_ret_20": round(ret_20, 6),
+                "target_vol_5": round(vol_5, 6),
                 "target_vol_20": round(vol_20, 6),
+                "target_vol_ratio_5_20": round(vol_ratio_5_20, 6),
                 "target_bar_range": round(bar_range, 6),
+                **cls._compute_fixing_features(decision_at),
             }
             ages: dict[str, float | None] = {"target": 0.0}
             missing: dict[str, bool] = {"target": False}
@@ -506,6 +582,63 @@ class GoldUnifiedSnapshotBuilder:
                 ages[aux_name] = aux_age
                 missing[aux_name] = False
                 selected[aux_name] = latest_aux.source
+
+            # 全球黄金结构化跨市场特征（严格仅基于当前 PIT 可见辅助序列构建）
+            xau_closes = cls._resolve_aux_closes(
+                aux_visible_by_time, aux_visible_times, ("xauusd", "wg-xauusd", "intl_gold")
+            )
+            gc_closes = cls._resolve_aux_closes(aux_visible_by_time, aux_visible_times, ("comex_gc", "comex-gc"))
+            xag_closes = cls._resolve_aux_closes(aux_visible_by_time, aux_visible_times, ("xagusd", "wg-xagusd"))
+            fx_closes = cls._resolve_aux_closes(aux_visible_by_time, aux_visible_times, ("usdcny", "macro-usdcny"))
+            real_y_closes = cls._resolve_aux_closes(
+                aux_visible_by_time, aux_visible_times, ("us10y_real", "macro-us10y-real", "dfii10")
+            )
+            nom_y_closes = cls._resolve_aux_closes(aux_visible_by_time, aux_visible_times, ("us10y", "macro-us10y"))
+            be_closes = cls._resolve_aux_closes(
+                aux_visible_by_time, aux_visible_times, ("breakeven_10y", "macro-t10yie", "t10yie")
+            )
+
+            if xau_closes and gc_closes:
+                pair_len = min(len(xau_closes), len(gc_closes))
+                efp_hist = [
+                    (gc_closes[-pair_len + k] / xau_closes[-pair_len + k] - 1.0)
+                    for k in range(pair_len)
+                    if xau_closes[-pair_len + k] > 0.0
+                ]
+                if efp_hist:
+                    feat_map["efp_pct"] = round(efp_hist[-1], 6)
+                    feat_map["efp_zscore_20"] = cls._rolling_zscore(efp_hist, 20)
+            if xau_closes and xag_closes:
+                pair_len = min(len(xau_closes), len(xag_closes))
+                gsr_hist = [
+                    (xau_closes[-pair_len + k] / xag_closes[-pair_len + k])
+                    for k in range(pair_len)
+                    if xag_closes[-pair_len + k] > 0.0
+                ]
+                if gsr_hist:
+                    feat_map["gsr_level"] = round(gsr_hist[-1], 4)
+                    if len(gsr_hist) >= 6 and gsr_hist[-6] > 0.0:
+                        feat_map["gsr_ret_5"] = round(gsr_hist[-1] / gsr_hist[-6] - 1.0, 6)
+                    feat_map["gsr_zscore_20"] = cls._rolling_zscore(gsr_hist, 20)
+            if instrument_id in cls._CNY_GOLD_INSTRUMENTS and xau_closes and fx_closes:
+                pair_len = min(len(win_tail), len(xau_closes), len(fx_closes))
+                prem_hist: list[float] = []
+                for k in range(pair_len):
+                    imp_cny = xau_closes[-pair_len + k] * fx_closes[-pair_len + k] / cls._GRAMS_PER_TROY_OUNCE
+                    cny_px = float(win_tail[-pair_len + k].close_price)
+                    if imp_cny > 0.0:
+                        prem_hist.append(cny_px / imp_cny - 1.0)
+                if prem_hist:
+                    feat_map["sge_premium_pct"] = round(prem_hist[-1], 6)
+                    feat_map["sge_premium_zscore_20"] = cls._rolling_zscore(prem_hist, 20)
+            if real_y_closes:
+                feat_map["real_yield_10y"] = round(real_y_closes[-1], 6)
+                if len(real_y_closes) >= 6:
+                    feat_map["real_yield_diff_5"] = round(real_y_closes[-1] - real_y_closes[-6], 6)
+                if be_closes:
+                    feat_map["breakeven_10y"] = round(be_closes[-1], 6)
+                elif nom_y_closes:
+                    feat_map["breakeven_10y"] = round(nom_y_closes[-1] - real_y_closes[-1], 6)
 
             snap_key = f"{instrument_id}|{decision_at.isoformat()}|{feature_version}"
             features_out.append(

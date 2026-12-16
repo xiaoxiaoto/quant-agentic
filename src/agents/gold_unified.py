@@ -44,6 +44,7 @@ class GoldUnifiedAgent:
         self._instrument_vocab: list[str] = []
         self._boosters: dict[str, dict[str, lgb.Booster]] = {}
         self._calibration: dict[str, dict[str, Any]] = {}
+        self._aci_alpha_state: dict[str, float] = {}
         self._load_artifacts(verify_checksum=verify_checksum)
 
     @staticmethod
@@ -214,8 +215,21 @@ class GoldUnifiedAgent:
 
             expected = slope * raw_mean + intercept
             q50 = slope * raw_q50 + intercept
-            q10 = min(q50, slope * raw_q10 + intercept + q10_shift)
-            q90 = max(q50, slope * raw_q90 + intercept + q90_shift)
+            base_q10 = min(q50, slope * raw_q10 + intercept)
+            base_q90 = max(q50, slope * raw_q90 + intercept)
+            if calibrated and cal.get("calibration_method") == "cqr_aci":
+                percentiles = cal.get("cqr_score_percentiles")
+                alpha_t = self._aci_alpha_state.get(cal_key, float(cal.get("aci_target_alpha", 0.20)))
+                if isinstance(percentiles, list) and len(percentiles) == 99:
+                    pct_idx = max(0, min(98, int(round((1.0 - max(0.01, min(0.99, alpha_t))) * 100.0)) - 1))
+                    radius = float(percentiles[pct_idx])
+                else:
+                    radius = float(cal.get("cqr_radius", 0.0))
+                q10 = min(q50, base_q10 - radius)
+                q90 = max(q50, base_q90 + radius)
+            else:
+                q10 = min(q50, slope * raw_q10 + intercept + q10_shift)
+                q90 = max(q50, slope * raw_q90 + intercept + q90_shift)
             downside = min(q10, expected - max(0.0, q50 - q10))
 
             forecasts.append(
@@ -241,6 +255,26 @@ class GoldUnifiedAgent:
             data_coverage={k: not v for k, v in snapshot.missing_mask.items()},
             forecasts=forecasts,
         )
+
+    def update_aci_feedback(
+        self,
+        *,
+        instrument_id: str,
+        horizon: HoldingPeriod,
+        realized_return: float,
+        q10_return: float,
+        q90_return: float,
+    ) -> float:
+        """根据已实现收益对在线自适应共形推理（ACI）置信水平 alpha_t 执行一步因果更新。"""
+        cal_key = f"{instrument_id}|{horizon.value}"
+        cal = self._calibration.get(cal_key) or self._calibration.get(f"__global__|{horizon.value}") or {}
+        target_alpha = float(cal.get("aci_target_alpha", 0.20))
+        gamma = float(cal.get("aci_gamma", 0.05))
+        cur_alpha = self._aci_alpha_state.get(cal_key, target_alpha)
+        miscovered = 1.0 if (realized_return < q10_return or realized_return > q90_return) else 0.0
+        next_alpha = max(0.01, min(0.99, cur_alpha + gamma * (target_alpha - miscovered)))
+        self._aci_alpha_state[cal_key] = round(next_alpha, 6)
+        return self._aci_alpha_state[cal_key]
 
     def predict(
         self,

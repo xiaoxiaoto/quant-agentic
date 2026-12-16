@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -122,18 +123,28 @@ class GoldUnifiedJointTrainer:
         else:
             slope = 1.0
         intercept = float(np.mean(y_true) - slope * np.mean(pred_mean))
-        cal_q10 = slope * pred_q10 + intercept
-        cal_q90 = slope * pred_q90 + intercept
+        cal_q10 = np.minimum(slope * pred_q10 + intercept, slope * pred_mean + intercept)
+        cal_q90 = np.maximum(slope * pred_q90 + intercept, slope * pred_mean + intercept)
         q10_shift = float(np.quantile(y_true - cal_q10, 0.10))
         q90_shift = float(np.quantile(y_true - cal_q90, 0.90))
+        # 计算共形分位回归（CQR）非一致性得分及其分位表，供在线自适应共形推理（ACI）使用
+        cqr_scores = np.maximum(cal_q10 - y_true, y_true - cal_q90)
+        q_level = min(1.0, math.ceil(0.80 * (n + 1)) / n)
+        cqr_radius = float(np.quantile(cqr_scores, q_level))
+        score_grid = [round(float(np.quantile(cqr_scores, p / 100.0)), 6) for p in range(1, 100)]
         return {
+            "calibration_method": "cqr_aci",
             "slope": round(slope, 6),
             "intercept": round(intercept, 6),
             "q10_shift": round(q10_shift, 6),
             "q90_shift": round(q90_shift, 6),
+            "cqr_radius": round(cqr_radius, 6),
+            "cqr_score_percentiles": score_grid,
+            "aci_target_alpha": 0.20,
+            "aci_gamma": 0.05,
             "sample_count": n,
             "calibrated": True,
-            "note": f"已基于 {n} 条折外样本完成均值与 10%/90% 分位残差校准",
+            "note": f"已基于 {n} 条折外样本完成均值线性校准与 CQR/ACI 共形分位校准",
         }
 
     @classmethod
