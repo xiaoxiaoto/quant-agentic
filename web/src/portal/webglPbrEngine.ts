@@ -22,6 +22,8 @@ export interface PbrMaterialSpec {
   m: number;
   r: number;
   e?: Vec3;
+  alpha?: number;
+  unlit?: boolean;
   hasTex?: boolean;
   tex?: WebGLTexture | null;
   rimColor?: Vec3;
@@ -43,6 +45,8 @@ export interface SharedPbrPipeline {
   uMetallic: WebGLUniformLocation | null;
   uRoughness: WebGLUniformLocation | null;
   uEmissive: WebGLUniformLocation | null;
+  uAlpha: WebGLUniformLocation | null;
+  uUnlit: WebGLUniformLocation | null;
   uWarmLightPos: WebGLUniformLocation | null;
   uWarmLightColor: WebGLUniformLocation | null;
   uIsFloor: WebGLUniformLocation | null;
@@ -453,6 +457,31 @@ export function buildDishMesh(): MeshGeometry {
   };
 }
 
+/** 构建面向 +Z 轴的单位平面矩形网格（用于全息玻璃屏、观察窗与监视器画面，UV 原点位于左上角匹配 Canvas2D）。 */
+export function buildQuadMesh(): MeshGeometry {
+  return {
+    pos: new Float32Array([
+      -0.5, -0.5, 0,
+       0.5, -0.5, 0,
+       0.5,  0.5, 0,
+      -0.5,  0.5, 0,
+    ]),
+    norm: new Float32Array([
+      0, 0, 1,
+      0, 0, 1,
+      0, 0, 1,
+      0, 0, 1,
+    ]),
+    uv: new Float32Array([
+      0, 1,
+      1, 1,
+      1, 0,
+      0, 0,
+    ]),
+    idx: new Uint16Array([0, 1, 2, 0, 2, 3]),
+  };
+}
+
 /** 共享 PBR 着色器管线：支持纯色金属/粗糙度材质、可选纹理贴图、大气边缘光与 ACES 色调映射。 */
 export function createSharedPbrPipeline(gl: WebGLRenderingContext): SharedPbrPipeline {
   const vsSrc = `
@@ -499,6 +528,8 @@ export function createSharedPbrPipeline(gl: WebGLRenderingContext): SharedPbrPip
     uniform sampler2D uTex;
     uniform vec3 uRimColor;
     uniform float uRimStrength;
+    uniform float uAlpha;
+    uniform float uUnlit;
 
     vec3 sampleStudioEnv(vec3 dir, float rough) {
       float y = clamp(dir.y, -1.0, 1.0);
@@ -575,9 +606,16 @@ export function createSharedPbrPipeline(gl: WebGLRenderingContext): SharedPbrPip
         return;
       }
 
+      if (uUnlit > 0.5) {
+        vec4 texVal = uHasTex > 0.5 ? texture2D(uTex, vUv) : vec4(1.0);
+        vec3 outCol = texVal.rgb * uAlbedo + uEmissive;
+        gl_FragColor = vec4(clamp(outCol, 0.0, 1.0), clamp(texVal.a * uAlpha, 0.0, 1.0));
+        return;
+      }
+
       color = (color * (2.51 * color + 0.03)) / (color * (2.43 * color + 0.59) + 0.14);
       color = pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2));
-      gl_FragColor = vec4(color, 1.0);
+      gl_FragColor = vec4(color, clamp(uAlpha, 0.0, 1.0));
     }
   `;
 
@@ -623,6 +661,8 @@ export function createSharedPbrPipeline(gl: WebGLRenderingContext): SharedPbrPip
     uMetallic: gl.getUniformLocation(prog, "uMetallic"),
     uRoughness: gl.getUniformLocation(prog, "uRoughness"),
     uEmissive: gl.getUniformLocation(prog, "uEmissive"),
+    uAlpha: gl.getUniformLocation(prog, "uAlpha"),
+    uUnlit: gl.getUniformLocation(prog, "uUnlit"),
     uWarmLightPos: gl.getUniformLocation(prog, "uWarmLightPos"),
     uWarmLightColor: gl.getUniformLocation(prog, "uWarmLightColor"),
     uIsFloor: gl.getUniformLocation(prog, "uIsFloor"),
@@ -699,6 +739,12 @@ export function drawPbrMesh(
   gl.uniform1f(pipeline.uRoughness, mat.r);
   const em = mat.e || [0, 0, 0];
   gl.uniform3f(pipeline.uEmissive, em[0], em[1], em[2]);
+  if (pipeline.uAlpha) {
+    gl.uniform1f(pipeline.uAlpha, mat.alpha ?? 1.0);
+  }
+  if (pipeline.uUnlit) {
+    gl.uniform1f(pipeline.uUnlit, mat.unlit ? 1.0 : 0.0);
+  }
   gl.uniform1f(pipeline.uIsFloor, mat.isFloor ? 1.0 : 0.0);
 
   const useTex = Boolean(mat.hasTex && mat.tex);

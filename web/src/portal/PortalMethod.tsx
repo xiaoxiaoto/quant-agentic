@@ -64,7 +64,9 @@ export const PortalMethod = memo(function PortalMethod({
         .then(({ mountFactory3D }) => {
           if (cancelled) return;
           try {
-            ctrlRef.current = mountFactory3D(canvas, hud, lab);
+            ctrlRef.current = mountFactory3D(canvas, hud, lab, (nextScene) => {
+              setSceneKey(nextScene);
+            });
           } catch {
             // jsdom 测试环境或无 WebGL 上下文时静默降级
             ctrlRef.current = null;
@@ -232,16 +234,20 @@ export const PortalMethod = memo(function PortalMethod({
           data-cutoff={cutoff}
         >
           <figure className="lab-figure">
-            <figcaption>
-              <span className="lab-step-badge">{liveSceneData.step}</span>
-              <span className="lab-scene-title">{liveSceneData.caption}</span>
-              <button
-                type="button"
-                className="lab-replay"
-                onClick={() => ctrlRef.current?.replay()}
-              >
-                重播视角
-              </button>
+            <figcaption className="lab-caption">
+              <div className="lab-caption-meta">
+                <span className="lab-step-badge">{liveSceneData.step}</span>
+                <span className="lab-scene-title">{liveSceneData.caption}</span>
+              </div>
+              <div className="lab-caption-actions">
+                <button
+                  type="button"
+                  className="lab-replay"
+                  onClick={() => ctrlRef.current?.replay()}
+                >
+                  重播视角
+                </button>
+              </div>
             </figcaption>
 
             <div className="audit-viewer" id="research-scenes">
@@ -257,7 +263,7 @@ export const PortalMethod = memo(function PortalMethod({
 
               <div className="audit-toolbar">
                 <div className="audit-rotation" role="group" aria-label="控制三维模型视角">
-                  <span aria-hidden="true">拖动旋转</span>
+                  <span aria-hidden="true">点击设备 / 拖动浏览</span>
                   <button type="button" aria-label="向左旋转" onClick={() => ctrlRef.current?.turn(-1)}>
                     ↶
                   </button>

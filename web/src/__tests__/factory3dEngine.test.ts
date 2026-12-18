@@ -154,4 +154,26 @@ describe("factory3dEngine", () => {
     expect(() => ctrl.setScene("fusion")).not.toThrow();
     ctrl.dispose();
   });
+
+  it("点击画布中不同设备热区时同步触发场景切换回调，点击空白返回全景", () => {
+    const gl = createMockWebGLContext();
+    const hudCtx = createMockHudContext();
+    const auditCanvas = createCanvasMock(gl);
+    const auditHud = createCanvasMock(hudCtx);
+    const onSelect = vi.fn();
+
+    const ctrl = mountFactory3D(auditCanvas, auditHud, null, onSelect);
+
+    // 点击 04 Qlib 准入长机台中心附近（画布 640x360，x=54% -> 346, y=62% -> 223）
+    auditCanvas.dispatchEvent(new MouseEvent("pointerdown", { clientX: 346, clientY: 223, bubbles: true }));
+    window.dispatchEvent(new MouseEvent("pointerup", { clientX: 346, clientY: 223, bubbles: true }));
+    expect(onSelect).toHaveBeenLastCalledWith("admission");
+
+    // 聚焦状态下点击洁净室空白区域（右上角洁净墙面）返回全景
+    auditCanvas.dispatchEvent(new MouseEvent("pointerdown", { clientX: 610, clientY: 20, bubbles: true }));
+    window.dispatchEvent(new MouseEvent("pointerup", { clientX: 610, clientY: 20, bubbles: true }));
+    expect(onSelect).toHaveBeenLastCalledWith("overview");
+
+    ctrl.dispose();
+  });
 });

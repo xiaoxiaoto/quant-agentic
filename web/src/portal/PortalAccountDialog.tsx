@@ -223,8 +223,7 @@ export const PortalAccountDialog = memo(function PortalAccountDialog({
       {feedback && (
         <p
           role="status"
-          className="account-note"
-          style={{ color: feedback.ok ? "#84f2cb" : "#ffb0a2" }}
+          className={`account-note account-feedback ${feedback.ok ? "is-ok" : "is-error"}`}
         >
           {feedback.text}
         </p>

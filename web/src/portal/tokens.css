@@ -1,0 +1,224 @@
+/* ==========================================================================
+ * 黄金量化研究门户 · 三层设计令牌系统（Primitive → Semantic → Component）
+ * 作用域隔离在 .portal-root 下，所有组件与页面样式统一通过 var(--token) 引用
+ * ========================================================================== */
+
+.portal-root {
+  color-scheme: dark;
+
+  /* ------------------------------------------------------------------------
+   * Layer 1 · Primitive Tokens（原始色阶、字阶、间距、圆角、阴影与动效）
+   * ------------------------------------------------------------------------ */
+
+  /* 中性深海色阶 */
+  --color-abyss-950: #040b11;
+  --color-abyss-900: #050d14;
+  --color-abyss-850: #060e15;
+  --color-abyss-800: #061019;
+  --color-abyss-750: #07121a;
+  --color-abyss-700: #07141f;
+  --color-abyss-650: #081622;
+  --color-abyss-600: #091a27;
+  --color-abyss-550: #0b1823;
+  --color-abyss-500: #0d2230;
+  --color-abyss-450: #0e212e;
+  --color-abyss-400: #143244;
+  --color-abyss-350: #1b3340;
+
+  /* 边框与文字中性灰蓝 */
+  --color-slate-700: #182d3a;
+  --color-slate-650: #1e3746;
+  --color-slate-600: #223c4a;
+  --color-slate-550: #263d49;
+  --color-slate-500: #2b4a5a;
+  --color-slate-450: #315263;
+  --color-slate-400: #3c6072;
+  --color-slate-350: #4d7e94;
+  --color-slate-300: #7fa0b0;
+  --color-slate-200: #a4bbc8;
+  --color-slate-150: #b6d4e2;
+  --color-slate-100: #cde2ec;
+  --color-slate-50: #edf7fb;
+  --color-white-ice: #f2fdff;
+
+  /* 品牌与强调色 */
+  --color-cyan-300: #cef5fa;
+  --color-cyan-400: #a0e7f1;
+  --color-cyan-500: #8ce3f1;
+  --color-cyan-600: #6bd8e6;
+  --color-cyan-700: #2a4a58;
+
+  --color-gold-300: #ffe4b0;
+  --color-gold-400: #f0be74;
+  --color-gold-500: #e9c68c;
+  --color-gold-800: #2b2114;
+
+  --color-indigo-300: #c9cffc;
+  --color-indigo-400: #b4b9ff;
+  --color-indigo-500: #9ba5e9;
+  --color-indigo-800: #1c1f38;
+
+  /* 金融语义状态色 */
+  --color-emerald-300: #84f2cb;
+  --color-emerald-400: #6ef0c4;
+  --color-emerald-500: #5be0b5;
+  --color-emerald-800: #0e2e24;
+  --color-emerald-900: #0d2b23;
+
+  --color-coral-300: #ffd4cc;
+  --color-coral-400: #ffb0a2;
+  --color-coral-500: #f48b78;
+  --color-coral-800: #311715;
+  --color-coral-900: #2e1714;
+
+  --color-amber-300: #ffda98;
+  --color-amber-500: #f0be74;
+  --color-amber-800: #2c2112;
+
+  /* 字体家族 */
+  --font-sans: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  /* 等宽数字字体：macOS 显式回退到 Menlo，避免落到 Courier */
+  --font-mono: "SF Mono", "SFMono-Regular", ui-monospace, Menlo, "Cascadia Mono", Consolas, "Roboto Mono", "Liberation Mono", monospace;
+
+  /* 字阶比例（正文/辅助字阶保持高可读性） */
+  --text-2xs: 10px;
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-base: 14px;
+  --text-md: 16px;
+  --text-lg: 20px;
+  --text-xl: clamp(19px, 2.2vw, 24px);
+  --text-2xl: clamp(23px, 3.05vw, 34px);
+  --text-hero: clamp(26px, 3.6vw, 46px);
+
+  /* 4px / 8px 基线间距节奏 */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-section: clamp(28px, 4.4vw, 56px);
+  --pad-inline: clamp(14px, 4.2vw, 68px);
+
+  /* 圆角层级 */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 11px;
+  --radius-xl: 14px;
+  --radius-pill: 999px;
+
+  /* 阴影层级 */
+  --shadow-subtle: inset 0 1px 0 rgba(168, 237, 250, 0.10);
+  --shadow-card: inset 0 1px 0 rgba(168, 237, 250, 0.15), 0 22px 54px rgba(0, 0, 0, 0.45);
+  --shadow-card-hover: inset 0 1px 0 rgba(168, 237, 250, 0.22), 0 18px 42px rgba(0, 0, 0, 0.48);
+  --shadow-dialog: inset 0 1px 0 rgba(184, 244, 255, 0.18), 0 28px 80px rgba(0, 0, 0, 0.72);
+  --shadow-focus: 0 0 0 3px rgba(107, 216, 230, 0.22);
+
+  /* 动效时长与缓动 */
+  --duration-fast: 140ms;
+  --duration-base: 180ms;
+  --duration-slow: 240ms;
+  --ease-standard: cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  /* ------------------------------------------------------------------------
+   * Layer 2 · Semantic Tokens（语义层映射）
+   * ------------------------------------------------------------------------ */
+  --bg-canvas: var(--color-abyss-850);
+  --bg-surface: var(--color-abyss-550);
+  --bg-surface-raised: var(--color-abyss-450);
+  --bg-surface-card: linear-gradient(180deg, var(--color-abyss-650), var(--color-abyss-800));
+  --bg-surface-subcard: linear-gradient(180deg, var(--color-abyss-600), #06121b);
+  --bg-toolbar: var(--color-abyss-700);
+  --bg-input: #06111a;
+  --bg-row-hover: rgba(13, 34, 48, 0.52);
+
+  --border-default: var(--color-slate-550);
+  --border-card: var(--color-slate-400);
+  --border-subtle: rgba(84, 138, 162, 0.34);
+  --border-divider: rgba(116, 162, 184, 0.14);
+  --border-focus: var(--color-cyan-500);
+
+  --text-primary: var(--color-slate-50);
+  --text-strong: var(--color-white-ice);
+  --text-secondary: var(--color-slate-100);
+  --text-muted: var(--color-slate-200);
+  --text-subtle: var(--color-slate-300);
+  --text-accent: var(--color-cyan-500);
+  --text-gold: var(--color-gold-500);
+  --text-on-accent: #061d27;
+
+  /* 状态语义（上涨/正常、下跌/错误、警示/待确认） */
+  --status-up: var(--color-emerald-500);
+  --status-up-fg: var(--color-emerald-300);
+  --status-up-bg: var(--color-emerald-900);
+  --status-up-border: rgba(70, 200, 158, 0.48);
+
+  --status-down: var(--color-coral-500);
+  --status-down-fg: var(--color-coral-400);
+  --status-down-bg: var(--color-coral-900);
+  --status-down-border: rgba(244, 139, 120, 0.5);
+
+  --status-warn: var(--color-amber-500);
+  --status-warn-fg: var(--color-amber-300);
+  --status-warn-bg: var(--color-amber-800);
+  --status-warn-border: rgba(240, 190, 116, 0.5);
+
+  --status-info-fg: #c7eaf5;
+  --status-info-bg: var(--color-abyss-500);
+  --status-info-border: #35586a;
+
+  /* 盘段与图表语义色 */
+  --session-asia: #6bd8e6;
+  --session-asia-fill: rgba(87, 207, 224, 0.53);
+  --session-europe: #9ba5e9;
+  --session-europe-fill: rgba(138, 150, 232, 0.53);
+  --session-us: #f0be74;
+  --session-us-fill: rgba(231, 186, 122, 0.53);
+
+  /* ------------------------------------------------------------------------
+   * Layer 3 · Component Tokens（组件级令牌）
+   * ------------------------------------------------------------------------ */
+  --focus-ring: 2px solid var(--border-focus);
+
+  --btn-bg: var(--color-abyss-500);
+  --btn-bg-hover: var(--color-abyss-400);
+  --btn-border: #35586a;
+  --btn-border-hover: #78c4d6;
+  --btn-fg: #dff4fb;
+  --btn-primary-bg: var(--color-cyan-400);
+  --btn-primary-bg-hover: var(--color-cyan-300);
+  --btn-primary-fg: var(--text-on-accent);
+
+  --input-bg: var(--bg-input);
+  --input-border: var(--color-slate-450);
+  --input-border-focus: #78c4d6;
+  --input-placeholder: #7a9bad;
+
+  --pill-group-bg: #081520;
+  --pill-group-border: var(--color-slate-500);
+  --pill-active-bg: linear-gradient(180deg, #1a3d4e, #122c3a);
+  --pill-active-border: rgba(120, 196, 214, 0.66);
+  --pill-active-fg: #e8fcff;
+
+  /* 兼容既有变量别名（平滑过渡，防止外部引用断裂） */
+  --night: var(--bg-canvas);
+  --surface: var(--bg-surface);
+  --surface-raised: var(--bg-surface-raised);
+  --surface-card: var(--bg-surface-card);
+  --surface-subcard: var(--bg-surface-subcard);
+  --line: var(--border-default);
+  --radius-card: var(--radius-xl);
+  --radius-subcard: var(--radius-lg);
+  --ink: var(--text-primary);
+  --quiet: var(--text-muted);
+  --cyan: var(--text-accent);
+  --gold: var(--text-gold);
+  --up: var(--status-up);
+  --down: var(--status-down);
+  --warn: var(--status-warn);
+  --sans: var(--font-sans);
+  --mono: var(--font-mono);
+}

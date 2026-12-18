@@ -131,7 +131,7 @@ export const PortalNews = memo(function PortalNews({
               {isLocked ? `宏观事件已锁定 · ${newsOverview?.lock_reason ?? "保护期"}` : "宏观日程窗口开放"}
             </span>
             <span className={`tel-pill ${macros[0] ? "warn" : ""}`}>
-              <i aria-hidden="true" />
+              {macros[0] && <i aria-hidden="true" />}
               {macros[0] ? `临近锁窗：${macros[0].title}（${macros[0].time}）` : "暂无临近宏观锁窗"}
             </span>
             <span className="tel-pill">

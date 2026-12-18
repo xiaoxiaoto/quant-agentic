@@ -298,7 +298,7 @@ export const PortalMarkets = memo(function PortalMarkets({
                       <td className={`num ${r.spreadTone === "pos" ? "mkt-spread-pos" : r.spreadTone === "neg" ? "mkt-spread-neg" : ""}`}>
                         {r.spread}
                       </td>
-                      <td style={{ fontFamily: "var(--mono)", fontSize: 11, color: "var(--quiet)" }}>{r.time}</td>
+                      <td className="mkt-time">{r.time}</td>
                       <td className="num">
                         <span className={`mkt-tag ${r.qTone}`}>{r.quality}</span>
                       </td>

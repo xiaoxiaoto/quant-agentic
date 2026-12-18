@@ -25,6 +25,7 @@ import type {
   LedgerActionResult,
   SimulationStepFeedback,
 } from "./portalData";
+import "./tokens.css";
 import "./portal.css";
 
 const PortalLedger = lazy(() => import("./PortalLedger"));
@@ -165,30 +166,70 @@ export function PortalApp({
 
   // 随页面滚动平滑同步顶部导航激活态（Scroll-Spy）
   useEffect(() => {
-    const ids = ["top", "markets", "method", "news", "ledger", "research"];
-    const targets = ids
-      .map((id) => ({
-        id,
-        el: id === "top" ? document.querySelector(".portal-root .hero") : document.getElementById(id),
-      }))
-      .filter((item): item is { id: string; el: Element } => item.el !== null);
+    const ids = ["top", "markets", "method", "news", "ledger", "research"] as const;
+    if (typeof IntersectionObserver === "undefined") return;
 
-    if (typeof IntersectionObserver === "undefined" || targets.length === 0) return;
+    const observed = new Map<string, Element>();
+    const ratios = new Map<string, number>();
 
     const observer = new IntersectionObserver(
       (entries) => {
-        const visible = entries
-          .filter((e) => e.isIntersecting)
-          .sort((a, b) => b.intersectionRatio - a.intersectionRatio);
-        if (visible[0]) {
-          const matched = targets.find((t) => t.el === visible[0].target);
-          if (matched) setActiveHash(`#${matched.id}`);
+        for (const entry of entries) {
+          for (const [id, el] of observed) {
+            if (el === entry.target) {
+              ratios.set(id, entry.isIntersecting ? entry.intersectionRatio : 0);
+            }
+          }
         }
+        let bestId: string | null = null;
+        let bestRatio = 0;
+        for (const id of ids) {
+          const ratio = ratios.get(id) ?? 0;
+          if (ratio > bestRatio) {
+            bestRatio = ratio;
+            bestId = id;
+          }
+        }
+        if (bestId) setActiveHash(`#${bestId}`);
       },
-      { rootMargin: "-20% 0px -55% 0px", threshold: [0.1, 0.35, 0.6] }
+      { rootMargin: "-20% 0px -55% 0px", threshold: [0.05, 0.2, 0.45, 0.7] }
     );
-    for (const item of targets) observer.observe(item.el);
-    return () => observer.disconnect();
+
+    const syncTargets = () => {
+      for (const id of ids) {
+        const el =
+          id === "top"
+            ? document.querySelector(".portal-root .hero")
+            : document.getElementById(id);
+        const prev = observed.get(id);
+        if (prev === el) continue;
+        if (prev) {
+          observer.unobserve(prev);
+          observed.delete(id);
+          ratios.delete(id);
+        }
+        if (el) {
+          observed.set(id, el);
+          observer.observe(el);
+        }
+      }
+    };
+
+    syncTargets();
+
+    const mainEl = document.querySelector(".portal-root main");
+    const mutationObserver =
+      typeof MutationObserver !== "undefined" && mainEl
+        ? new MutationObserver(syncTargets)
+        : null;
+    if (mutationObserver && mainEl) {
+      mutationObserver.observe(mainEl, { childList: true });
+    }
+
+    return () => {
+      mutationObserver?.disconnect();
+      observer.disconnect();
+    };
   }, []);
 
   const authLoggedIn = jdAuth ? jdAuth.logged_in : false;
@@ -240,12 +281,12 @@ export function PortalApp({
                 aria-controls="account-dialog"
                 onClick={handleOpenAccount}
               >
-                <span className="account-avatar" aria-hidden="true">
+                <span className="account-avatar" data-auth={authLoggedIn ? "on" : "off"} aria-hidden="true">
                   京
                 </span>
                 <span className="account-chip-text">
                   <b>京东黄金账号</b>
-                  <small style={{ color: authLoggedIn ? undefined : "#ffb0a2" }}>
+                  <small className={authLoggedIn ? undefined : "is-unauth"}>
                     {authLabel}
                   </small>
                 </span>

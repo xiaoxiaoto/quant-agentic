@@ -434,15 +434,15 @@ export const PortalFusion = memo(function PortalFusion(_props: PortalFusionProps
             </div>
             <div className="fusion-legend" aria-label="盘段颜色图例">
               <span>
-                <i style={{ background: "#57cfe088", border: "1px solid #6bd8e6" }} />
+                <i className="legend-asia" />
                 亚盘 08:00–15:00
               </span>
               <span>
-                <i style={{ background: "#8a96e888", border: "1px solid #9ba5e9" }} />
+                <i className="legend-europe" />
                 欧盘 15:00–20:00
               </span>
               <span>
-                <i style={{ background: "#e7ba7a88", border: "1px solid #f0be74" }} />
+                <i className="legend-us" />
                 美盘 20:00–05:00
               </span>
             </div>

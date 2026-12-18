@@ -1045,11 +1045,11 @@ export const PortalLedger = memo(function PortalLedger({
               </div>
               <div className="nav-legend" aria-hidden="true">
                 <span>
-                  <i style={{ background: "#6bd8e6" }} />
+                  <i className="nav-legend-shadow" />
                   影子账本净值
                 </span>
                 <span>
-                  <i style={{ background: "#f0be74" }} />
+                  <i className="nav-legend-bench" />
                   买入持有基准 (CMBC-JCJ)
                 </span>
               </div>
@@ -1230,7 +1230,7 @@ export const PortalLedger = memo(function PortalLedger({
                         const filledGrams = ord.filled_grams ?? ord.requested_grams;
                         return (
                           <tr key={ord.client_order_id} className={isOpen ? "ledger-row-open" : undefined}>
-                            <td title={ord.client_order_id} style={{ fontFamily: "var(--mono)", fontSize: 11 }}>
+                            <td title={ord.client_order_id} className="ledger-order-id">
                               {ord.bank_order_id || ord.client_order_id}
                             </td>
                             <td>
@@ -1267,7 +1267,7 @@ export const PortalLedger = memo(function PortalLedger({
                             >
                               {lotPnl !== null ? formatCny(lotPnl, true) : "—"}
                             </td>
-                            <td className="num" style={{ color: "var(--quiet)", fontSize: 11 }}>
+                            <td className="num ledger-order-time">
                               {formatBjtDateTime(ord.bank_event_at ?? ord.received_at)}
                             </td>
                           </tr>
